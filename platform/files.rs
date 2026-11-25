@@ -74,12 +74,21 @@ extern "C" fn roc_file_append(path: RocStr, contents: RocStr) -> abi::FileAppend
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn roc_file_list_files(path: RocStr) -> abi::FileListFilesResult {
+extern "C" fn roc_file_list_files(path: RocStr) -> abi::FileListDirectoriesResult {
+    list_entries(path, fs::FileType::is_file)
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn roc_file_list_directories(path: RocStr) -> abi::FileListDirectoriesResult {
+    list_entries(path, fs::FileType::is_dir)
+}
+
+fn list_entries(path: RocStr, include: fn(&fs::FileType) -> bool) -> abi::FileListDirectoriesResult {
     use abi::{
-        FileListFilesResult as Result, FileListFilesResultPayload as Payload,
-        FileListFilesResultTag as Tag,
+        FileListDirectoriesResult as Result, FileListDirectoriesResultPayload as Payload,
+        FileListDirectoriesResultTag as Tag,
     };
-    match list_files(&take_string(path)) {
+    match entry_names(&take_string(path), include) {
         Ok(names) => Result {
             tag: Tag::Ok,
             payload: Payload {
@@ -95,11 +104,11 @@ extern "C" fn roc_file_list_files(path: RocStr) -> abi::FileListFilesResult {
     }
 }
 
-fn list_files(path: &str) -> io::Result<Vec<String>> {
+fn entry_names(path: &str, include: fn(&fs::FileType) -> bool) -> io::Result<Vec<String>> {
     let mut names = Vec::new();
     for entry in fs::read_dir(path)? {
         let entry = entry?;
-        if entry.file_type()?.is_file() {
+        if include(&entry.file_type()?) {
             if let Ok(name) = entry.file_name().into_string() {
                 names.push(name);
             }

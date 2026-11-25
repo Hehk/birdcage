@@ -15,6 +15,7 @@ platform "birdcage"
 		"roc_file_append": File.append!,
 		"roc_file_create_dir_all": File.create_dir_all!,
 		"roc_file_create_new": File.create_new!,
+		"roc_file_list_directories": File.list_directories!,
 		"roc_file_list_files": File.list_files!,
 		"roc_file_read": File.read!,
 		"roc_file_write": File.write!,

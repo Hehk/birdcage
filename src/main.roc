@@ -107,7 +107,7 @@ expect execute_tool_call({ call_id: "call_1", name: "echo", arguments: "{}" }) =
 create_session_message = |error| match error {
 	RandomFailure(reason) => "Could not generate session ID: ${reason}"
 	StateDirectoryFailed(reason) => state_directory_message(reason)
-	CreateDirectoryFailed(io) => "Could not create sessions directory: ${io.detail}"
+	CreateWorkspaceFailed(io) => "Could not create session workspace: ${io.detail}"
 	CreateSessionFailed(io) => "Could not create session file: ${io.detail}"
 }
 
@@ -120,6 +120,7 @@ continue_session_message = |id, error| match error {
 		"Could not read session ${id}: ${io.detail}"
 	}
 	BadLine(line) => "Invalid history for session ${id} at line ${Str.inspect(line)}"
+	CreateWorkspaceFailed(io) => "Could not create workspace for session ${id}: ${io.detail}"
 	AppendMessageFailed(io) => "Could not save message for session ${id}: ${io.detail}"
 }
 

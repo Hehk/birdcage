@@ -10,17 +10,17 @@ Session := [].{
 	ToolResult : { call_id : Str, name : Str, output : Str }
 	ToolRecord : [Call(ToolCall), Result(ToolResult)]
 
-	create! : Str => Try(Conversation, [RandomFailure(Str), StateDirectoryFailed(DirectoryError), CreateDirectoryFailed(File.Error), CreateSessionFailed(File.Error)])
+	create! : Str => Try(Conversation, [RandomFailure(Str), StateDirectoryFailed(DirectoryError), CreateWorkspaceFailed(File.Error), CreateSessionFailed(File.Error)])
 	create! = |message| {
 		id = Uuid.v4!().map_err(|RandomFailure(detail)| RandomFailure(detail))?
 		directory = directory!().map_err(|error| StateDirectoryFailed(error))?
-		File.create_dir_all!(directory).map_err(|error| CreateDirectoryFailed(error))?
+		ensure_workspace!(directory, id).map_err(|error| CreateWorkspaceFailed(error))?
 		user_message = { role: "user", content: message }
 		File.create_new!(session_path(directory, id), message_line(id, user_message)).map_err(|error| CreateSessionFailed(error))?
 		Ok({ id, messages: [user_message] })
 	}
 
-	continue! : Str, Str => Try(Conversation, [InvalidSessionId, StateDirectoryFailed(DirectoryError), ReadSessionFailed(File.Error), BadLine(U64), AppendMessageFailed(File.Error)])
+	continue! : Str, Str => Try(Conversation, [InvalidSessionId, StateDirectoryFailed(DirectoryError), ReadSessionFailed(File.Error), BadLine(U64), CreateWorkspaceFailed(File.Error), AppendMessageFailed(File.Error)])
 	continue! = |id, message| {
 		if !is_session_id(id) {
 			return Err(InvalidSessionId)
@@ -29,6 +29,7 @@ Session := [].{
 		path = session_path(directory, id)
 		contents = File.read!(path).map_err(|error| ReadSessionFailed(error))?
 		history = decode_history(id, contents)?
+		ensure_workspace!(directory, id).map_err(|error| CreateWorkspaceFailed(error))?
 		user_message = { role: "user", content: message }
 		File.append!(path, message_line(id, user_message)).map_err(|error| AppendMessageFailed(error))?
 		Ok({ id, messages: history.append(user_message) })
@@ -55,8 +56,19 @@ Session := [].{
 	list! : () => Try(List(Str), [StateDirectoryFailed(DirectoryError), ListSessionsFailed(File.Error)])
 	list! = || {
 		directory = directory!().map_err(|error| StateDirectoryFailed(error))?
-		match File.list_files!(directory) {
-			Ok(names) => Ok(session_ids(names))
+		match File.list_directories!(directory) {
+			Ok(names) => {
+				var $ids = []
+				for id in names {
+					if is_session_id(id) {
+						files = File.list_files!(session_directory(directory, id)).map_err(|error| ListSessionsFailed(error))?
+						if files.contains("transcript.jsonl") {
+							$ids = $ids.append(id)
+						}
+					}
+				}
+				Ok($ids)
+			}
 			Err(error) => if error.kind == NotFound {
 				Ok([])
 			} else {
@@ -84,20 +96,6 @@ directory! = || {
 	}
 }
 
-session_ids : List(Str) -> List(Str)
-session_ids = |names| {
-	var $ids = []
-	for name in names {
-		match name.split_on(".") {
-			[id, "jsonl"] => if is_session_id(id) {
-				$ids = $ids.append(id)
-			}
-			_ => {}
-		}
-	}
-	$ids
-}
-
 is_session_id : Str -> Bool
 is_session_id = |id| {
 	bytes = id.to_utf8()
@@ -118,15 +116,16 @@ is_session_id = |id| {
 	True
 }
 
-expect session_ids([
-	"00000000-0000-4000-8000-000000000000.jsonl",
-	"00000000-0000-4000-8000-000000000001.json",
-	"00000000-0000-4000-8000-00000000000g.jsonl",
-	"unrelated.jsonl",
-]) == ["00000000-0000-4000-8000-000000000000"]
+expect is_session_id("00000000-0000-4000-8000-000000000000") and !is_session_id("00000000-0000-4000-8000-00000000000g") and !is_session_id("unrelated")
+
+ensure_workspace! : Str, Str => Try({}, File.Error)
+ensure_workspace! = |directory, id| File.create_dir_all!("${session_directory(directory, id)}/workspace")
+
+session_directory : Str, Str -> Str
+session_directory = |directory, id| "${directory}/${id}"
 
 session_path : Str, Str -> Str
-session_path = |directory, id| "${directory}/${id}.jsonl"
+session_path = |directory, id| "${session_directory(directory, id)}/transcript.jsonl"
 
 message_line : Str, Session.Message -> Str
 message_line = |id, { role, content }| Json.to_str({ session_id: id, role, content }).concat("\n")

@@ -8,4 +8,5 @@ File := [].{
 	append! : Str, Str => Try({}, Error)
 	create_new! : Str, Str => Try({}, Error)
 	list_files! : Str => Try(List(Str), Error)
+	list_directories! : Str => Try(List(Str), Error)
 }
