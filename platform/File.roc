@@ -3,6 +3,7 @@ File := [].{
 	Error : { kind : ErrorKind, os_code : [OsCode(I32), NoOsCode], detail : Str }
 
 	read! : Str => Try(Str, Error)
+	read_beneath! : Str, Str => Try(Str, Error)
 	write! : Str, Str => Try({}, Error)
 	create_dir_all! : Str => Try({}, Error)
 	append! : Str, Str => Try({}, Error)

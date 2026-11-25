@@ -1,6 +1,7 @@
 app [main!] { pf: platform "../platform/main.roc" }
 
 import pf.Env
+import pf.File
 import pf.Stderr
 import pf.Stdout
 import Echo
@@ -36,14 +37,14 @@ handle_message! = |args| {
 		New => Session.create!(parsed.message).map_err(create_session_message)
 		Existing(id) => Session.continue!(id, parsed.message).map_err(|error| continue_session_message(id, error))
 	}?
-	{ id, messages } = conversation
-	run_turn!(key, id, messages.map(OpenAI.message_item))?
+	{ id, workspace, messages } = conversation
+	run_turn!(key, id, workspace, messages.map(OpenAI.message_item))?
 	Stdout.line!("session_id: ${id}")
 	Ok({})
 }
 
-run_turn! : Str, Str, List(OpenAI.InputItem) => Try({}, Str)
-run_turn! = |key, id, input| {
+run_turn! : Str, Str, Str, List(OpenAI.InputItem) => Try({}, Str)
+run_turn! = |key, id, workspace, input| {
 	replies = OpenAI.send!(key, "gpt-6.2-sol", input).map_err(|error| "${open_ai_message(error)}\nsession_id: ${id}")?
 	var $outputs = []
 	for reply in replies {
@@ -51,7 +52,7 @@ run_turn! = |key, id, input| {
 			Text(text) => Session.append_reply!(id, text).map_err(|error| reply_error_message(id, error))?
 			ToolCall(call) => {
 				Session.append_tool_record!(id, Call(call)).map_err(|error| tool_record_error_message(id, error))?
-				result = execute_tool_call(call).map_err(|error| "${tool_error_message(error)}\nsession_id: ${id}")?
+				result = execute_tool_call!(workspace, call).map_err(|error| "${tool_error_message(error)}\nsession_id: ${id}")?
 				Session.append_tool_record!(id, Result(result)).map_err(|error| tool_record_error_message(id, error))?
 				$outputs = $outputs.append(OpenAI.tool_output(result.call_id, result.output))
 			}
@@ -62,8 +63,23 @@ run_turn! = |key, id, input| {
 	if $outputs.is_empty() {
 		Ok({})
 	} else {
-		run_turn!(key, id, input.concat(replies.map(OpenAI.replay_item)).concat($outputs))
+		run_turn!(key, id, workspace, input.concat(replies.map(OpenAI.replay_item)).concat($outputs))
 	}
+}
+
+execute_tool_call! : Str, OpenAI.ToolCall => Try(Session.ToolResult, [UnknownTool(Str), InvalidArguments(Str)])
+execute_tool_call! = |workspace, call| {
+	if call.name == "read" {
+		parsed : Try({ path : Str }, _)
+		parsed = Json.parse(call.arguments)
+		args = parsed.map_err(|_| InvalidArguments(call.call_id))?
+		output = match File.read_beneath!(workspace, args.path) {
+			Ok(text) => text
+			Err(error) => "Read failed: ${error.detail}"
+		}
+		return Ok({ call_id: call.call_id, name: call.name, output })
+	}
+	execute_tool_call(call)
 }
 
 execute_tool_call : OpenAI.ToolCall -> Try(Session.ToolResult, [UnknownTool(Str), InvalidArguments(Str)])

@@ -18,6 +18,7 @@ platform "birdcage"
 		"roc_file_list_directories": File.list_directories!,
 		"roc_file_list_files": File.list_files!,
 		"roc_file_read": File.read!,
+		"roc_file_read_beneath": File.read_beneath!,
 		"roc_file_write": File.write!,
 		"roc_http_send": Http.send!,
 		"roc_random_bytes": Random.bytes!,

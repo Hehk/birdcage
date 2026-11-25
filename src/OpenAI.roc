@@ -36,7 +36,7 @@ OpenAI := [].{
 
 	tool_output : Str, Str -> InputItem
 	tool_output = |call_id, output| { type: "function_call_output", call_id, output }
-	EchoTool : { type : Str, name : Str, description : Str, strict : Bool, parameters : { type : Str, properties : { text : { type : Str } }, required : List(Str), additionalProperties : Bool } }
+	FunctionTool : { type : Str, name : Str, description : Str, strict : Bool, parameters : { type : Str, properties : { text ?: { type : Str }, path ?: { type : Str } }, required : List(Str), additionalProperties : Bool } }
 
 	RequestPayload : {
 		model : Str,
@@ -44,12 +44,12 @@ OpenAI := [].{
 		store : Bool,
 		include : List(Str),
 		reasoning : { effort : Str },
-		tools : List(EchoTool),
+		tools : List(FunctionTool),
 	}
 
 	request : Str, Str, List(InputItem) -> Http.Request
 	request = |key, model, input| {
-		echo : EchoTool
+		echo : FunctionTool
 		echo = {
 			type: "function",
 			name: Echo.name,
@@ -62,8 +62,21 @@ OpenAI := [].{
 				additionalProperties: False,
 			},
 		}
+		read : FunctionTool
+		read = {
+			type: "function",
+			name: "read",
+			description: "Read a UTF-8 file (up to 64 KiB) at a relative path inside the session workspace.",
+			strict: True,
+			parameters: {
+				type: "object",
+				properties: { path: { type: "string" } },
+				required: ["path"],
+				additionalProperties: False,
+			},
+		}
 		payload : RequestPayload
-		payload = { model, input, store: False, include: ["reasoning.encrypted_content"], reasoning: { effort: "medium" }, tools: [echo] }
+		payload = { model, input, store: False, include: ["reasoning.encrypted_content"], reasoning: { effort: "medium" }, tools: [echo, read] }
 		{
 			method: "POST",
 			url: "https://api.openai.com/v1/responses",
@@ -163,11 +176,17 @@ expect {
 
 expect {
 	request = OpenAI.request("test-key", "test-model", [])
-	body : Try({ tools : List(OpenAI.EchoTool) }, _)
+	body : Try({ tools : List(OpenAI.FunctionTool) }, _)
 	body = Json.parse(Str.from_utf8(request.body) ?? "")
 	match body {
-		Ok({ tools: [tool] }) => tool.type == "function" and tool.name == "echo" and tool.strict and
-			tool.parameters == { type: "object", properties: { text: { type: "string" } }, required: ["text"], additionalProperties: False }
+		Ok({ tools: [echo, read] }) => {
+			echo.type == "function" and echo.name == "echo" and echo.strict and
+				echo.parameters.type == "object" and echo.parameters.required == ["text"] and !echo.parameters.additionalProperties and
+					echo.parameters.properties.?text == Ok({ type: "string" }) and
+						read.type == "function" and read.name == "read" and read.strict and
+							read.parameters.type == "object" and read.parameters.required == ["path"] and !read.parameters.additionalProperties and
+								read.parameters.properties.?path == Ok({ type: "string" })
+		}
 		_ => False
 	}
 }

@@ -5,7 +5,7 @@ import Uuid
 Session := [].{
 	DirectoryError : [NoStateDirectory, InvalidHomePath]
 	Message : { role : Str, content : Str }
-	Conversation : { id : Str, messages : List(Message) }
+	Conversation : { id : Str, workspace : Str, messages : List(Message) }
 	ToolCall : { call_id : Str, name : Str, arguments : Str }
 	ToolResult : { call_id : Str, name : Str, output : Str }
 	ToolRecord : [Call(ToolCall), Result(ToolResult)]
@@ -14,10 +14,10 @@ Session := [].{
 	create! = |message| {
 		id = Uuid.v4!().map_err(|RandomFailure(detail)| RandomFailure(detail))?
 		directory = directory!().map_err(|error| StateDirectoryFailed(error))?
-		ensure_workspace!(directory, id).map_err(|error| CreateWorkspaceFailed(error))?
+		workspace = ensure_workspace!(directory, id).map_err(|error| CreateWorkspaceFailed(error))?
 		user_message = { role: "user", content: message }
 		File.create_new!(session_path(directory, id), message_line(id, user_message)).map_err(|error| CreateSessionFailed(error))?
-		Ok({ id, messages: [user_message] })
+		Ok({ id, workspace, messages: [user_message] })
 	}
 
 	continue! : Str, Str => Try(Conversation, [InvalidSessionId, StateDirectoryFailed(DirectoryError), ReadSessionFailed(File.Error), BadLine(U64), CreateWorkspaceFailed(File.Error), AppendMessageFailed(File.Error)])
@@ -29,10 +29,10 @@ Session := [].{
 		path = session_path(directory, id)
 		contents = File.read!(path).map_err(|error| ReadSessionFailed(error))?
 		history = decode_history(id, contents)?
-		ensure_workspace!(directory, id).map_err(|error| CreateWorkspaceFailed(error))?
+		workspace = ensure_workspace!(directory, id).map_err(|error| CreateWorkspaceFailed(error))?
 		user_message = { role: "user", content: message }
 		File.append!(path, message_line(id, user_message)).map_err(|error| AppendMessageFailed(error))?
-		Ok({ id, messages: history.append(user_message) })
+		Ok({ id, workspace, messages: history.append(user_message) })
 	}
 
 	append_reply! : Str, Str => Try({}, [InvalidSessionId, StateDirectoryFailed(DirectoryError), AppendReplyFailed(File.Error)])
@@ -118,8 +118,12 @@ is_session_id = |id| {
 
 expect is_session_id("00000000-0000-4000-8000-000000000000") and !is_session_id("00000000-0000-4000-8000-00000000000g") and !is_session_id("unrelated")
 
-ensure_workspace! : Str, Str => Try({}, File.Error)
-ensure_workspace! = |directory, id| File.create_dir_all!("${session_directory(directory, id)}/workspace")
+ensure_workspace! : Str, Str => Try(Str, File.Error)
+ensure_workspace! = |directory, id| {
+	workspace = "${session_directory(directory, id)}/workspace"
+	File.create_dir_all!(workspace)?
+	Ok(workspace)
+}
 
 session_directory : Str, Str -> Str
 session_directory = |directory, id| "${directory}/${id}"
