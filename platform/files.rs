@@ -5,7 +5,11 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Component, Path};
 use std::ptr::null_mut;
 
-use rustix::fs::{open, openat2, Mode, OFlags, ResolveFlags};
+use rustix::fs::{
+    open, openat, openat2, renameat, statat, unlinkat, AtFlags, FileType, Mode, OFlags,
+    ResolveFlags,
+};
+use rustix::io::Errno;
 
 use crate::abi::{self, RocStr};
 
@@ -25,8 +29,14 @@ extern "C" fn roc_file_read_beneath(root: RocStr, path: RocStr) -> abi::FileRead
     read_result(read_beneath(&take_string(root), &take_string(path)))
 }
 
-fn read_beneath(root: &str, path: &str) -> io::Result<String> {
-    const MAX_BYTES: u64 = 64 * 1024;
+const WORKSPACE_RESOLVE: ResolveFlags = ResolveFlags::BENEATH
+    .union(ResolveFlags::NO_SYMLINKS)
+    .union(ResolveFlags::NO_XDEV);
+const DIRECTORY_FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::CLOEXEC);
+
+fn relative_path(path: &str) -> io::Result<&Path> {
     if path.is_empty()
         || Path::new(path).components().any(|part| {
             matches!(
@@ -40,17 +50,19 @@ fn read_beneath(root: &str, path: &str) -> io::Result<String> {
             "expected a relative path without '..'",
         ));
     }
-    let root = open(
-        root,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?;
+    Ok(Path::new(path))
+}
+
+fn read_beneath(root: &str, path: &str) -> io::Result<String> {
+    const MAX_BYTES: u64 = 64 * 1024;
+    let path = relative_path(path)?;
+    let root = open(root, DIRECTORY_FLAGS | OFlags::NOFOLLOW, Mode::empty())?;
     let fd = openat2(
         &root,
         path,
         OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
         Mode::empty(),
-        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+        WORKSPACE_RESOLVE,
     )?;
     let file = File::from(fd);
     if !file.metadata()?.is_file() {
@@ -70,25 +82,98 @@ fn read_beneath(root: &str, path: &str) -> io::Result<String> {
     String::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
+#[unsafe(no_mangle)]
+extern "C" fn roc_file_write_beneath(
+    root: RocStr,
+    path: RocStr,
+    contents: RocStr,
+) -> abi::FileAppendResult {
+    unit_result(write_beneath(
+        &take_string(root),
+        &take_string(path),
+        &take_string(contents),
+    ))
+}
+
+fn write_beneath(root: &str, path: &str, contents: &str) -> io::Result<()> {
+    let relative = relative_path(path)?;
+    let (Some(parent), Some(name)) = (relative.parent(), relative.file_name()) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a file path",
+        ));
+    };
+    if path.ends_with('/') || path.ends_with("/.") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a file path",
+        ));
+    }
+    let root = open(root, DIRECTORY_FLAGS | OFlags::NOFOLLOW, Mode::empty())?;
+    let parent = if parent.as_os_str().is_empty() {
+        root
+    } else {
+        openat2(
+            &root,
+            parent,
+            DIRECTORY_FLAGS,
+            Mode::empty(),
+            WORKSPACE_RESOLVE,
+        )?
+    };
+    match statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected a regular file",
+            ));
+        }
+        Ok(_) | Err(Errno::NOENT) => {}
+        Err(error) => return Err(error.into()),
+    }
+    let mut nonce = [0; 16];
+    getrandom::getrandom(&mut nonce).map_err(|error| io::Error::other(error.to_string()))?;
+    let temporary = format!(".birdcage-write-{:032x}", u128::from_ne_bytes(nonce));
+    let fd = openat(
+        &parent,
+        temporary.as_str(),
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )?;
+    let result = File::from(fd)
+        .write_all(contents.as_bytes())
+        .and_then(|()| renameat(&parent, temporary.as_str(), &parent, name).map_err(Into::into));
+    if result.is_err() {
+        let _ = unlinkat(&parent, temporary.as_str(), AtFlags::empty());
+    }
+    result
+}
+
 #[cfg(test)]
-mod read_beneath_tests {
+mod workspace_tests {
     use super::*;
     use std::os::unix::fs::symlink;
 
-    #[test]
-    fn reads_only_bounded_workspace_files() -> io::Result<()> {
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp_dir() -> io::Result<Cleanup> {
         let mut nonce = [0; 16];
         getrandom::getrandom(&mut nonce).map_err(|error| io::Error::other(error.to_string()))?;
         let temp =
-            std::env::temp_dir().join(format!("birdcage-read-{:032x}", u128::from_ne_bytes(nonce)));
+            std::env::temp_dir().join(format!("birdcage-test-{:032x}", u128::from_ne_bytes(nonce)));
         fs::create_dir(&temp)?;
-        struct Cleanup(std::path::PathBuf);
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
-        let _cleanup = Cleanup(temp.clone());
+        Ok(Cleanup(temp))
+    }
+
+    #[test]
+    fn reads_only_bounded_workspace_files() -> io::Result<()> {
+        let cleanup = temp_dir()?;
+        let temp = &cleanup.0;
         let workspace = temp.join("workspace");
         fs::create_dir_all(workspace.join("nested"))?;
         fs::write(workspace.join("nested/notes"), "hello\n")?;
@@ -111,6 +196,45 @@ mod read_beneath_tests {
             );
         }
         assert!(read_beneath(root, temp.join("transcript.jsonl").to_str().unwrap()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn writes_replace_files_without_following_links() -> io::Result<()> {
+        let cleanup = temp_dir()?;
+        let workspace = cleanup.0.join("workspace");
+        fs::create_dir_all(workspace.join("nested"))?;
+        let transcript = cleanup.0.join("transcript.jsonl");
+        fs::write(&transcript, "outside")?;
+        symlink("..", workspace.join("outside"))?;
+        symlink("../transcript.jsonl", workspace.join("symlink"))?;
+        fs::hard_link(&transcript, workspace.join("hardlink"))?;
+        let root = workspace.to_str().unwrap();
+        write_beneath(root, "nested/notes", "first draft")?;
+        assert_eq!(
+            fs::read_to_string(workspace.join("nested/notes"))?,
+            "first draft"
+        );
+        write_beneath(root, "nested/notes", "新")?;
+        assert_eq!(fs::read_to_string(workspace.join("nested/notes"))?, "新");
+        for path in [
+            "../transcript.jsonl",
+            "outside/transcript.jsonl",
+            "symlink",
+            "nested",
+            "missing/file",
+        ] {
+            assert!(
+                write_beneath(root, path, "changed").is_err(),
+                "unexpectedly wrote {path}"
+            );
+        }
+        write_beneath(root, "hardlink", "replacement")?;
+        assert_eq!(
+            fs::read_to_string(workspace.join("hardlink"))?,
+            "replacement"
+        );
+        assert_eq!(fs::read_to_string(transcript)?, "outside");
         Ok(())
     }
 }

@@ -4,6 +4,7 @@ File := [].{
 
 	read! : Str => Try(Str, Error)
 	read_beneath! : Str, Str => Try(Str, Error)
+	write_beneath! : Str, Str, Str => Try({}, Error)
 	write! : Str, Str => Try({}, Error)
 	create_dir_all! : Str => Try({}, Error)
 	append! : Str, Str => Try({}, Error)

@@ -79,6 +79,16 @@ execute_tool_call! = |workspace, call| {
 		}
 		return Ok({ call_id: call.call_id, name: call.name, output })
 	}
+	if call.name == "write" {
+		parsed : Try({ path : Str, content : Str }, _)
+		parsed = Json.parse(call.arguments)
+		args = parsed.map_err(|_| InvalidArguments(call.call_id))?
+		output = match File.write_beneath!(workspace, args.path, args.content) {
+			Ok({}) => "Wrote ${args.path}"
+			Err(error) => "Write failed: ${error.detail}"
+		}
+		return Ok({ call_id: call.call_id, name: call.name, output })
+	}
 	execute_tool_call(call)
 }
 

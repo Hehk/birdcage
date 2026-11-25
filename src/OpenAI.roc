@@ -36,7 +36,7 @@ OpenAI := [].{
 
 	tool_output : Str, Str -> InputItem
 	tool_output = |call_id, output| { type: "function_call_output", call_id, output }
-	FunctionTool : { type : Str, name : Str, description : Str, strict : Bool, parameters : { type : Str, properties : { text ?: { type : Str }, path ?: { type : Str } }, required : List(Str), additionalProperties : Bool } }
+	FunctionTool : { type : Str, name : Str, description : Str, strict : Bool, parameters : { type : Str, properties : { text ?: { type : Str }, path ?: { type : Str }, content ?: { type : Str } }, required : List(Str), additionalProperties : Bool } }
 
 	RequestPayload : {
 		model : Str,
@@ -75,8 +75,21 @@ OpenAI := [].{
 				additionalProperties: False,
 			},
 		}
+		write : FunctionTool
+		write = {
+			type: "function",
+			name: "write",
+			description: "Create or replace a UTF-8 file at a relative path inside the session workspace. The parent directory must exist.",
+			strict: True,
+			parameters: {
+				type: "object",
+				properties: { path: { type: "string" }, content: { type: "string" } },
+				required: ["path", "content"],
+				additionalProperties: False,
+			},
+		}
 		payload : RequestPayload
-		payload = { model, input, store: False, include: ["reasoning.encrypted_content"], reasoning: { effort: "medium" }, tools: [echo, read] }
+		payload = { model, input, store: False, include: ["reasoning.encrypted_content"], reasoning: { effort: "medium" }, tools: [echo, read, write] }
 		{
 			method: "POST",
 			url: "https://api.openai.com/v1/responses",
@@ -174,22 +187,48 @@ expect {
 				payload_matches
 }
 
-expect {
+request_tools : List(OpenAI.FunctionTool)
+request_tools = {
 	request = OpenAI.request("test-key", "test-model", [])
 	body : Try({ tools : List(OpenAI.FunctionTool) }, _)
 	body = Json.parse(Str.from_utf8(request.body) ?? "")
 	match body {
-		Ok({ tools: [echo, read] }) => {
-			echo.type == "function" and echo.name == "echo" and echo.strict and
-				echo.parameters.type == "object" and echo.parameters.required == ["text"] and !echo.parameters.additionalProperties and
-					echo.parameters.properties.?text == Ok({ type: "string" }) and
-						read.type == "function" and read.name == "read" and read.strict and
-							read.parameters.type == "object" and read.parameters.required == ["path"] and !read.parameters.additionalProperties and
-								read.parameters.properties.?path == Ok({ type: "string" })
-		}
-		_ => False
+		Ok({ tools }) => tools
+		Err(_) => []
 	}
 }
+
+has_strict_schema : OpenAI.FunctionTool, List(Str) -> Bool
+has_strict_schema = |tool, required| {
+	is_function = tool.type == "function" and tool.strict
+	is_object = tool.parameters.type == "object" and !tool.parameters.additionalProperties
+	is_function and is_object and tool.parameters.required == required
+}
+
+expect request_tools.map(|tool| tool.name) == ["echo", "read", "write"]
+
+expect request_tools.any(
+	|tool| {
+		valid_schema = tool.name == "echo" and has_strict_schema(tool, ["text"])
+		valid_schema and tool.parameters.properties.?text == Ok({ type: "string" })
+	},
+)
+
+expect request_tools.any(
+	|tool| {
+		valid_schema = tool.name == "read" and has_strict_schema(tool, ["path"])
+		valid_schema and tool.parameters.properties.?path == Ok({ type: "string" })
+	},
+)
+
+expect request_tools.any(
+	|tool| {
+		valid_schema = tool.name == "write" and has_strict_schema(tool, ["path", "content"])
+		valid_path = tool.parameters.properties.?path == Ok({ type: "string" })
+		valid_content = tool.parameters.properties.?content == Ok({ type: "string" })
+		valid_schema and valid_path and valid_content
+	},
+)
 
 expect OpenAI.decode(200, "{\"id\":\"resp_test\",\"status\":\"completed\",\"incomplete_details\":null,\"output\":[{\"type\":\"reasoning\",\"summary\":[]},{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Hello \"},{\"type\":\"output_text\",\"text\":\"🦜\"}]}]}".to_utf8()) == Ok([Text("Hello 🦜")])
 

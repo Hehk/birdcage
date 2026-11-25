@@ -20,6 +20,7 @@ platform "birdcage"
 		"roc_file_read": File.read!,
 		"roc_file_read_beneath": File.read_beneath!,
 		"roc_file_write": File.write!,
+		"roc_file_write_beneath": File.write_beneath!,
 		"roc_http_send": Http.send!,
 		"roc_random_bytes": Random.bytes!,
 		"roc_stderr_line": Stderr.line!,
