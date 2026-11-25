@@ -6,6 +6,9 @@ Session := [].{
 	DirectoryError : [NoStateDirectory, InvalidHomePath]
 	Message : { role : Str, content : Str }
 	Conversation : { id : Str, messages : List(Message) }
+	ToolCall : { call_id : Str, name : Str, arguments : Str }
+	ToolResult : { call_id : Str, name : Str, output : Str }
+	ToolRecord : [Call(ToolCall), Result(ToolResult)]
 
 	create! : Str => Try(Conversation, [RandomFailure(Str), StateDirectoryFailed(DirectoryError), CreateDirectoryFailed(File.Error), CreateSessionFailed(File.Error)])
 	create! = |message| {
@@ -38,6 +41,15 @@ Session := [].{
 		}
 		directory = directory!().map_err(|error| StateDirectoryFailed(error))?
 		File.append!(session_path(directory, id), message_line(id, { role: "assistant", content: reply })).map_err(|error| AppendReplyFailed(error))
+	}
+
+	append_tool_record! : Str, ToolRecord => Try({}, [InvalidSessionId, StateDirectoryFailed(DirectoryError), AppendToolRecordFailed(File.Error)])
+	append_tool_record! = |id, record| {
+		if !is_session_id(id) {
+			return Err(InvalidSessionId)
+		}
+		directory = directory!().map_err(|error| StateDirectoryFailed(error))?
+		File.append!(session_path(directory, id), tool_line(id, record)).map_err(|error| AppendToolRecordFailed(error))
 	}
 
 	list! : () => Try(List(Str), [StateDirectoryFailed(DirectoryError), ListSessionsFailed(File.Error)])
@@ -119,6 +131,45 @@ session_path = |directory, id| "${directory}/${id}.jsonl"
 message_line : Str, Session.Message -> Str
 message_line = |id, { role, content }| Json.to_str({ session_id: id, role, content }).concat("\n")
 
+tool_line : Str, Session.ToolRecord -> Str
+tool_line = |id, record| {
+	json = match record {
+		Call({ call_id, name, arguments }) => Json.to_str({ session_id: id, type: "tool_call", call_id, name, arguments })
+		Result({ call_id, name, output }) => Json.to_str({ session_id: id, type: "tool_result", call_id, name, output })
+	}
+	json.concat("\n")
+}
+
+decode_message : Str, Str -> Try([Chat(Session.Message), ToolRecord], [InvalidRecord])
+decode_message = |id, line| {
+	parsed : Try({ session_id : Str, type ?: Str, role ?: Str, content ?: Str, call_id ?: Str, name ?: Str, arguments ?: Str, output ?: Str }, _)
+	parsed = Json.parse(line)
+	record = parsed.map_err(|_| InvalidRecord)?
+	if record.session_id != id {
+		return Err(InvalidRecord)
+	}
+	match record.?type {
+		Ok("tool_call") => match (record.?call_id, record.?name, record.?arguments) {
+			(Ok(_), Ok(_), Ok(_)) => Ok(ToolRecord)
+			_ => Err(InvalidRecord)
+		}
+		Ok("tool_result") => match (record.?call_id, record.?name, record.?output) {
+			(Ok(_), Ok(_), Ok(_)) => Ok(ToolRecord)
+			_ => Err(InvalidRecord)
+		}
+		Ok(_) => Err(InvalidRecord)
+		Err(_) => {
+			role = record.?role.map_err(|_| InvalidRecord)?
+			content = record.?content.map_err(|_| InvalidRecord)?
+			if role == "user" or role == "assistant" {
+				Ok(Chat({ role, content }))
+			} else {
+				Err(InvalidRecord)
+			}
+		}
+	}
+}
+
 decode_history : Str, Str -> Try(List(Session.Message), [BadLine(U64)])
 decode_history = |id, contents| {
 	(records, tail) = match contents.split_on("\n") {
@@ -128,13 +179,13 @@ decode_history = |id, contents| {
 	var $messages = []
 	var $line_number = 1
 	for line in records {
-		parsed : Try({ session_id : Str, role : Str, content : Str }, _)
-		parsed = Json.parse(line)
-		record = parsed.map_err(|_| BadLine($line_number))?
-		if record.session_id != id or (record.role != "user" and record.role != "assistant") {
-			return Err(BadLine($line_number))
+		record = decode_message(id, line).map_err(|_| BadLine($line_number))?
+		match record {
+			Chat(message) => {
+				$messages = $messages.append(message)
+			}
+			ToolRecord => {}
 		}
-		$messages = $messages.append({ role: record.role, content: record.content })
 		$line_number = $line_number + 1
 	}
 	if tail.is_empty() and !$messages.is_empty() {
@@ -142,6 +193,20 @@ decode_history = |id, contents| {
 	} else {
 		Err(BadLine($line_number))
 	}
+}
+
+expect {
+	opening = message_line("id", { role: "user", content: "hello" })
+	call = tool_line("id", Call({ call_id: "call_1", name: "echo", arguments: "{\"text\":\"hello\"}" }))
+	result = tool_line("id", Result({ call_id: "call_1", name: "echo", output: "hello\nworld" }))
+	decoded_call : Try({ session_id : Str, type : Str, call_id : Str, name : Str, arguments : Str }, _)
+	decoded_call = Json.parse(call)
+	decoded_result : Try({ session_id : Str, type : Str, call_id : Str, name : Str, output : Str }, _)
+	decoded_result = Json.parse(result)
+	decoded_call == Ok({ session_id: "id", type: "tool_call", call_id: "call_1", name: "echo", arguments: "{\"text\":\"hello\"}" }) and
+		decoded_result == Ok({ session_id: "id", type: "tool_result", call_id: "call_1", name: "echo", output: "hello\nworld" }) and
+			decode_history("id", opening.concat(call).concat(result)) == Ok([{ role: "user", content: "hello" }]) and
+				decode_history("id", opening.concat("{\"session_id\":\"id\",\"type\":\"tool_result\",\"call_id\":\"call_1\",\"name\":\"echo\"}\n")) == Err(BadLine(2))
 }
 
 expect decode_history("id", "") == Err(BadLine(1))
