@@ -1,5 +1,4 @@
 import pf.Http
-import Echo
 
 OpenAI := [].{
 	Error : [TransportError(Str), HttpError(U16, Str), InvalidUnicode, InvalidResponse, ResponseNotCompleted({ status : Str, reason : Str }), MissingContent, MissingText, Refused, InvalidToolCall]
@@ -36,7 +35,7 @@ OpenAI := [].{
 
 	tool_output : Str, Str -> InputItem
 	tool_output = |call_id, output| { type: "function_call_output", call_id, output }
-	FunctionTool : { type : Str, name : Str, description : Str, strict : Bool, parameters : { type : Str, properties : { text ?: { type : Str }, path ?: { type : Str }, content ?: { type : Str }, command ?: { type : Str }, oldText ?: { type : Str }, newText ?: { type : Str } }, required : List(Str), additionalProperties : Bool } }
+	FunctionTool : { type : Str, name : Str, description : Str, strict : Bool, parameters : { type : Str, properties : { path ?: { type : Str }, content ?: { type : Str }, command ?: { type : Str }, oldText ?: { type : Str }, newText ?: { type : Str } }, required : List(Str), additionalProperties : Bool } }
 
 	RequestPayload : {
 		model : Str,
@@ -49,19 +48,6 @@ OpenAI := [].{
 
 	request : Str, Str, List(InputItem) -> Http.Request
 	request = |key, model, input| {
-		echo : FunctionTool
-		echo = {
-			type: "function",
-			name: Echo.name,
-			description: "Return the provided text unchanged.",
-			strict: True,
-			parameters: {
-				type: "object",
-				properties: { text: { type: "string" } },
-				required: ["text"],
-				additionalProperties: False,
-			},
-		}
 		read : FunctionTool
 		read = {
 			type: "function",
@@ -115,7 +101,7 @@ OpenAI := [].{
 			},
 		}
 		payload : RequestPayload
-		payload = { model, input, store: False, include: ["reasoning.encrypted_content"], reasoning: { effort: "medium" }, tools: [echo, read, write, bash, edit] }
+		payload = { model, input, store: False, include: ["reasoning.encrypted_content"], reasoning: { effort: "medium" }, tools: [read, write, bash, edit] }
 		{
 			method: "POST",
 			url: "https://api.openai.com/v1/responses",

@@ -5,7 +5,6 @@ import pf.Env
 import pf.File
 import pf.Stderr
 import pf.Stdout
-import Echo
 import Edit
 import OpenAI
 import Session
@@ -117,7 +116,7 @@ execute_tool_call! = |workspace, call| {
 		}
 		return Ok({ call_id: call.call_id, name: call.name, output })
 	}
-	execute_tool_call(call)
+	Err(UnknownTool(call.name))
 }
 
 format_bash_output : I32, Str, Bool -> Str
@@ -128,17 +127,6 @@ format_bash_output = |status, output, truncated| {
 		""
 	}
 	"exit status: ${Str.inspect(status)}\n${output}${suffix}"
-}
-
-execute_tool_call : OpenAI.ToolCall -> Try(Session.ToolResult, [UnknownTool(Str), InvalidArguments(Str)])
-execute_tool_call = |call| {
-	if call.name != Echo.name {
-		return Err(UnknownTool(call.name))
-	}
-	parsed : Try(Echo.Args, _)
-	parsed = Json.parse(call.arguments)
-	args = parsed.map_err(|_| InvalidArguments(call.call_id))?
-	Ok({ call_id: call.call_id, name: call.name, output: Echo.run(args) })
 }
 
 reply_error_message = |id, error| {
@@ -163,10 +151,6 @@ tool_error_message = |error| match error {
 	UnknownTool(name) => "Unknown tool: ${name}"
 	InvalidArguments(call_id) => "Invalid arguments for tool call ${call_id}"
 }
-
-expect execute_tool_call({ call_id: "call_1", name: "echo", arguments: "{\"text\":\"hello\"}" }) == Ok({ call_id: "call_1", name: "echo", output: "hello" })
-expect execute_tool_call({ call_id: "call_1", name: "other", arguments: "{\"text\":\"hello\"}" }) == Err(UnknownTool("other"))
-expect execute_tool_call({ call_id: "call_1", name: "echo", arguments: "{}" }) == Err(InvalidArguments("call_1"))
 
 create_session_message = |error| match error {
 	RandomFailure(reason) => "Could not generate session ID: ${reason}"
