@@ -6,6 +6,7 @@ import pf.File
 import pf.Stderr
 import pf.Stdout
 import Echo
+import Edit
 import OpenAI
 import Session
 
@@ -87,6 +88,20 @@ execute_tool_call! = |workspace, call| {
 		output = match File.write_beneath!(workspace, args.path, args.content) {
 			Ok({}) => "Wrote ${args.path}"
 			Err(error) => "Write failed: ${error.detail}"
+		}
+		return Ok({ call_id: call.call_id, name: call.name, output })
+	}
+	if call.name == "edit" {
+		parsed : Try(Edit.Args, _)
+		parsed = Json.parse(call.arguments)
+		args = parsed.map_err(|_| InvalidArguments(call.call_id))?
+		output = match Edit.run!(workspace, args) {
+			Ok({}) => "Edited ${args.path}"
+			Err(EmptyOldText) => "Edit failed: oldText must not be empty"
+			Err(NoMatch) => "Edit failed: oldText not found"
+			Err(MultipleMatches) => "Edit failed: oldText matches more than once"
+			Err(ReadFailed(error)) => "Edit failed to read: ${error.detail}"
+			Err(WriteFailed(error)) => "Edit failed to write: ${error.detail}"
 		}
 		return Ok({ call_id: call.call_id, name: call.name, output })
 	}
