@@ -2,6 +2,7 @@ File := [].{
 	ErrorKind : [NotFound, PermissionDenied, ConnectionRefused, ConnectionReset, ConnectionAborted, NotConnected, AddrInUse, AddrNotAvailable, BrokenPipe, AlreadyExists, WouldBlock, InvalidInput, InvalidData, TimedOut, WriteZero, Interrupted, Unsupported, UnexpectedEof, OutOfMemory, Other]
 	Error : { kind : ErrorKind, os_code : [OsCode(I32), NoOsCode], detail : Str }
 
+	directory_path! : Str => Try(Str, Error)
 	read! : Str => Try(Str, Error)
 	read_beneath! : Str, Str => Try(Str, Error)
 	write_beneath! : Str, Str, Str => Try({}, Error)

@@ -36,7 +36,7 @@ OpenAI := [].{
 
 	tool_output : Str, Str -> InputItem
 	tool_output = |call_id, output| { type: "function_call_output", call_id, output }
-	FunctionTool : { type : Str, name : Str, description : Str, strict : Bool, parameters : { type : Str, properties : { text ?: { type : Str }, path ?: { type : Str }, content ?: { type : Str } }, required : List(Str), additionalProperties : Bool } }
+	FunctionTool : { type : Str, name : Str, description : Str, strict : Bool, parameters : { type : Str, properties : { text ?: { type : Str }, path ?: { type : Str }, content ?: { type : Str }, command ?: { type : Str } }, required : List(Str), additionalProperties : Bool } }
 
 	RequestPayload : {
 		model : Str,
@@ -88,8 +88,21 @@ OpenAI := [].{
 				additionalProperties: False,
 			},
 		}
+		bash : FunctionTool
+		bash = {
+			type: "function",
+			name: "bash",
+			description: "Run a Bash command in the session workspace without network access. Returns exit status and up to 64 KiB of combined stdout and stderr. Times out after 30 seconds.",
+			strict: True,
+			parameters: {
+				type: "object",
+				properties: { command: { type: "string" } },
+				required: ["command"],
+				additionalProperties: False,
+			},
+		}
 		payload : RequestPayload
-		payload = { model, input, store: False, include: ["reasoning.encrypted_content"], reasoning: { effort: "medium" }, tools: [echo, read, write] }
+		payload = { model, input, store: False, include: ["reasoning.encrypted_content"], reasoning: { effort: "medium" }, tools: [echo, read, write, bash] }
 		{
 			method: "POST",
 			url: "https://api.openai.com/v1/responses",
@@ -205,7 +218,14 @@ has_strict_schema = |tool, required| {
 	is_function and is_object and tool.parameters.required == required
 }
 
-expect request_tools.map(|tool| tool.name) == ["echo", "read", "write"]
+expect request_tools.map(|tool| tool.name) == ["echo", "read", "write", "bash"]
+
+expect request_tools.any(
+	|tool| {
+		valid_schema = tool.name == "bash" and has_strict_schema(tool, ["command"])
+		valid_schema and tool.parameters.properties.?command == Ok({ type: "string" })
+	},
+)
 
 expect request_tools.any(
 	|tool| {

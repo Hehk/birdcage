@@ -1,5 +1,6 @@
 app [main!] { pf: platform "../platform/main.roc" }
 
+import Bash
 import pf.Env
 import pf.File
 import pf.Stderr
@@ -89,7 +90,29 @@ execute_tool_call! = |workspace, call| {
 		}
 		return Ok({ call_id: call.call_id, name: call.name, output })
 	}
+	if call.name == "bash" {
+		parsed : Try({ command : Str }, _)
+		parsed = Json.parse(call.arguments)
+		args = parsed.map_err(|_| InvalidArguments(call.call_id))?
+		output = match Bash.run!(workspace, args.command) {
+			Ok(result) => format_bash_output(result.status, result.output, result.truncated)
+			Err(WorkspaceFailed(error)) => "Bash failed: ${error.detail}"
+			Err(InvalidVolumePath) => "Bash failed: smolvm volume paths cannot contain ':'"
+			Err(ProcessFailed(detail)) => "Bash failed to run smolvm: ${detail}"
+		}
+		return Ok({ call_id: call.call_id, name: call.name, output })
+	}
 	execute_tool_call(call)
+}
+
+format_bash_output : I32, Str, Bool -> Str
+format_bash_output = |status, output, truncated| {
+	suffix = if truncated {
+		"\n[output truncated]"
+	} else {
+		""
+	}
+	"exit status: ${Str.inspect(status)}\n${output}${suffix}"
 }
 
 execute_tool_call : OpenAI.ToolCall -> Try(Session.ToolResult, [UnknownTool(Str), InvalidArguments(Str)])

@@ -5,6 +5,7 @@ mod abi;
 mod env;
 mod files;
 mod http;
+mod process;
 mod random;
 
 use std::cell::{Cell, RefCell};

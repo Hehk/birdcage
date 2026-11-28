@@ -2,7 +2,7 @@ platform "birdcage"
 	requires {
 		main! : List(Str) => I32
 	}
-	exposes [Env, File, Host, Http, Random, Stderr, Stdout]
+	exposes [Env, File, Host, Http, Process, Random, Stderr, Stdout]
 	packages {}
 	provides {
 		"roc_deferred": deferred!,
@@ -15,6 +15,7 @@ platform "birdcage"
 		"roc_file_append": File.append!,
 		"roc_file_create_dir_all": File.create_dir_all!,
 		"roc_file_create_new": File.create_new!,
+		"roc_file_directory_path": File.directory_path!,
 		"roc_file_list_directories": File.list_directories!,
 		"roc_file_list_files": File.list_files!,
 		"roc_file_read": File.read!,
@@ -22,6 +23,7 @@ platform "birdcage"
 		"roc_file_write": File.write!,
 		"roc_file_write_beneath": File.write_beneath!,
 		"roc_http_send": Http.send!,
+		"roc_process_run": Process.run!,
 		"roc_random_bytes": Random.bytes!,
 		"roc_stderr_line": Stderr.line!,
 		"roc_stdout_line": Stdout.line!,
@@ -33,6 +35,7 @@ platform "birdcage"
 		},
 	}
 
+import Process
 import Stdout
 import Stderr
 import File

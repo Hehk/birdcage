@@ -20,6 +20,20 @@ fn take_string(value: RocStr) -> String {
 }
 
 #[unsafe(no_mangle)]
+extern "C" fn roc_file_directory_path(path: RocStr) -> abi::FileDirectoryPathResult {
+    let path = take_string(path);
+    read_result((|| {
+        if !fs::symlink_metadata(&path)?.is_dir() {
+            return Err(io::Error::other("expected a directory, not a link or file"));
+        }
+        fs::canonicalize(path)?
+            .into_os_string()
+            .into_string()
+            .map_err(|_| io::Error::other("directory path is not UTF-8"))
+    })())
+}
+
+#[unsafe(no_mangle)]
 extern "C" fn roc_file_read(path: RocStr) -> abi::FileReadResult {
     read_result(fs::read_to_string(take_string(path)))
 }
