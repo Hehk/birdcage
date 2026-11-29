@@ -1,13 +1,11 @@
 app [main!] { pf: platform "../platform/main.roc" }
 
-import Bash
 import pf.Env
-import pf.File
 import pf.Stderr
 import pf.Stdout
-import Edit
 import OpenAI
 import Session
+import Tools
 
 parse_message_args : List(Str) -> Try({ message : Str, session : [New, Existing(Str)] }, [InvalidMessageArgs])
 parse_message_args = |args| match args {
@@ -46,14 +44,15 @@ handle_message! = |args| {
 
 run_turn! : Str, Str, Str, List(OpenAI.InputItem) => Try({}, Str)
 run_turn! = |key, id, workspace, input| {
-	replies = OpenAI.send!(key, "gpt-6.2-sol", input).map_err(|error| "${open_ai_message(error)}\nsession_id: ${id}")?
+	replies = OpenAI.send!(key, "gpt-6.2-sol", input, Tools.definitions).map_err(|error| "${open_ai_message(error)}\nsession_id: ${id}")?
 	var $outputs = []
 	for reply in replies {
 		match reply {
 			Text(text) => Session.append_reply!(id, text).map_err(|error| reply_error_message(id, error))?
 			ToolCall(call) => {
 				Session.append_tool_record!(id, Call(call)).map_err(|error| tool_record_error_message(id, error))?
-				result = execute_tool_call!(workspace, call).map_err(|error| "${tool_error_message(error)}\nsession_id: ${id}")?
+				output = Tools.run!(workspace, call.name, call.arguments).map_err(|error| "${tool_error_message(call.call_id, error)}\nsession_id: ${id}")?
+				result = { call_id: call.call_id, name: call.name, output }
 				Session.append_tool_record!(id, Result(result)).map_err(|error| tool_record_error_message(id, error))?
 				$outputs = $outputs.append(OpenAI.tool_output(result.call_id, result.output))
 			}
@@ -66,67 +65,6 @@ run_turn! = |key, id, workspace, input| {
 	} else {
 		run_turn!(key, id, workspace, input.concat(replies.map(OpenAI.replay_item)).concat($outputs))
 	}
-}
-
-execute_tool_call! : Str, OpenAI.ToolCall => Try(Session.ToolResult, [UnknownTool(Str), InvalidArguments(Str)])
-execute_tool_call! = |workspace, call| {
-	if call.name == "read" {
-		parsed : Try({ path : Str }, _)
-		parsed = Json.parse(call.arguments)
-		args = parsed.map_err(|_| InvalidArguments(call.call_id))?
-		output = match File.read_beneath!(workspace, args.path) {
-			Ok(text) => text
-			Err(error) => "Read failed: ${error.detail}"
-		}
-		return Ok({ call_id: call.call_id, name: call.name, output })
-	}
-	if call.name == "write" {
-		parsed : Try({ path : Str, content : Str }, _)
-		parsed = Json.parse(call.arguments)
-		args = parsed.map_err(|_| InvalidArguments(call.call_id))?
-		output = match File.write_beneath!(workspace, args.path, args.content) {
-			Ok({}) => "Wrote ${args.path}"
-			Err(error) => "Write failed: ${error.detail}"
-		}
-		return Ok({ call_id: call.call_id, name: call.name, output })
-	}
-	if call.name == "edit" {
-		parsed : Try(Edit.Args, _)
-		parsed = Json.parse(call.arguments)
-		args = parsed.map_err(|_| InvalidArguments(call.call_id))?
-		output = match Edit.run!(workspace, args) {
-			Ok({}) => "Edited ${args.path}"
-			Err(EmptyOldText) => "Edit failed: oldText must not be empty"
-			Err(NoMatch) => "Edit failed: oldText not found"
-			Err(MultipleMatches) => "Edit failed: oldText matches more than once"
-			Err(ReadFailed(error)) => "Edit failed to read: ${error.detail}"
-			Err(WriteFailed(error)) => "Edit failed to write: ${error.detail}"
-		}
-		return Ok({ call_id: call.call_id, name: call.name, output })
-	}
-	if call.name == "bash" {
-		parsed : Try({ command : Str }, _)
-		parsed = Json.parse(call.arguments)
-		args = parsed.map_err(|_| InvalidArguments(call.call_id))?
-		output = match Bash.run!(workspace, args.command) {
-			Ok(result) => format_bash_output(result.status, result.output, result.truncated)
-			Err(WorkspaceFailed(error)) => "Bash failed: ${error.detail}"
-			Err(InvalidVolumePath) => "Bash failed: smolvm volume paths cannot contain ':'"
-			Err(ProcessFailed(detail)) => "Bash failed to run smolvm: ${detail}"
-		}
-		return Ok({ call_id: call.call_id, name: call.name, output })
-	}
-	Err(UnknownTool(call.name))
-}
-
-format_bash_output : I32, Str, Bool -> Str
-format_bash_output = |status, output, truncated| {
-	suffix = if truncated {
-		"\n[output truncated]"
-	} else {
-		""
-	}
-	"exit status: ${Str.inspect(status)}\n${output}${suffix}"
 }
 
 reply_error_message = |id, error| {
@@ -147,9 +85,10 @@ tool_record_error_message = |id, error| {
 	"Could not save tool record for session ${id}: ${detail}"
 }
 
-tool_error_message = |error| match error {
+tool_error_message : Str, Tools.Error -> Str
+tool_error_message = |call_id, error| match error {
 	UnknownTool(name) => "Unknown tool: ${name}"
-	InvalidArguments(call_id) => "Invalid arguments for tool call ${call_id}"
+	InvalidArguments => "Invalid arguments for tool call ${call_id}"
 }
 
 create_session_message = |error| match error {

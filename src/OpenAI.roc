@@ -1,4 +1,5 @@
 import pf.Http
+import Tools
 
 OpenAI := [].{
 	Error : [TransportError(Str), HttpError(U16, Str), InvalidUnicode, InvalidResponse, ResponseNotCompleted({ status : Str, reason : Str }), MissingContent, MissingText, Refused, InvalidToolCall]
@@ -35,7 +36,7 @@ OpenAI := [].{
 
 	tool_output : Str, Str -> InputItem
 	tool_output = |call_id, output| { type: "function_call_output", call_id, output }
-	FunctionTool : { type : Str, name : Str, description : Str, strict : Bool, parameters : { type : Str, properties : { path ?: { type : Str }, content ?: { type : Str }, command ?: { type : Str }, oldText ?: { type : Str }, newText ?: { type : Str } }, required : List(Str), additionalProperties : Bool } }
+	FunctionTool : { type : Str, name : Str, description : Str, strict : Bool, parameters : { type : Str, properties : Tools.Properties, required : List(Str), additionalProperties : Bool } }
 
 	RequestPayload : {
 		model : Str,
@@ -46,62 +47,11 @@ OpenAI := [].{
 		tools : List(FunctionTool),
 	}
 
-	request : Str, Str, List(InputItem) -> Http.Request
-	request = |key, model, input| {
-		read : FunctionTool
-		read = {
-			type: "function",
-			name: "read",
-			description: "Read a UTF-8 file (up to 64 KiB) at a relative path inside the session workspace.",
-			strict: True,
-			parameters: {
-				type: "object",
-				properties: { path: { type: "string" } },
-				required: ["path"],
-				additionalProperties: False,
-			},
-		}
-		write : FunctionTool
-		write = {
-			type: "function",
-			name: "write",
-			description: "Create or replace a UTF-8 file at a relative path inside the session workspace. The parent directory must exist.",
-			strict: True,
-			parameters: {
-				type: "object",
-				properties: { path: { type: "string" }, content: { type: "string" } },
-				required: ["path", "content"],
-				additionalProperties: False,
-			},
-		}
-		bash : FunctionTool
-		bash = {
-			type: "function",
-			name: "bash",
-			description: "Run a Bash command in the session workspace without network access. Returns exit status and up to 64 KiB of combined stdout and stderr. Times out after 30 seconds.",
-			strict: True,
-			parameters: {
-				type: "object",
-				properties: { command: { type: "string" } },
-				required: ["command"],
-				additionalProperties: False,
-			},
-		}
-		edit : FunctionTool
-		edit = {
-			type: "function",
-			name: "edit",
-			description: "Replace exactly one occurrence of oldText with newText in a UTF-8 workspace file up to 64 KiB. Use a relative path and include enough exact context to make the match unique.",
-			strict: True,
-			parameters: {
-				type: "object",
-				properties: { path: { type: "string" }, oldText: { type: "string" }, newText: { type: "string" } },
-				required: ["path", "oldText", "newText"],
-				additionalProperties: False,
-			},
-		}
+	request : Str, Str, List(InputItem), List(Tools.Definition) -> Http.Request
+	request = |key, model, input, definitions| {
+		tools = definitions.map(function_tool)
 		payload : RequestPayload
-		payload = { model, input, store: False, include: ["reasoning.encrypted_content"], reasoning: { effort: "medium" }, tools: [read, write, bash, edit] }
+		payload = { model, input, store: False, include: ["reasoning.encrypted_content"], reasoning: { effort: "medium" }, tools }
 		{
 			method: "POST",
 			url: "https://api.openai.com/v1/responses",
@@ -114,9 +64,18 @@ OpenAI := [].{
 		}
 	}
 
-	send! : Str, Str, List(InputItem) => Try(List(Reply), Error)
-	send! = |key, model, input| {
-		http_response = Http.send!(request(key, model, input)).map_err(|error| TransportError(error))?
+	function_tool : Tools.Definition -> FunctionTool
+	function_tool = |{ name, description, properties, required }| {
+		type: "function",
+		name,
+		description,
+		strict: True,
+		parameters: { type: "object", properties, required, additionalProperties: False },
+	}
+
+	send! : Str, Str, List(InputItem), List(Tools.Definition) => Try(List(Reply), Error)
+	send! = |key, model, input, definitions| {
+		http_response = Http.send!(request(key, model, input, definitions)).map_err(|error| TransportError(error))?
 		decode(http_response.status, http_response.body)
 	}
 
@@ -183,7 +142,7 @@ OpenAI := [].{
 expect {
 	messages = [{ role: "user", content: "Hello \"world\"\n🦜" }, { role: "assistant", content: "Hi" }]
 	input = messages.map(OpenAI.message_item)
-	request = OpenAI.request("test-key", "test-model", input)
+	request = OpenAI.request("test-key", "test-model", input, Tools.definitions)
 	body : Try(OpenAI.RequestPayload, _)
 	body = Json.parse(Str.from_utf8(request.body) ?? "")
 	payload_matches = match body {
@@ -204,6 +163,21 @@ has_strict_schema = |tool, required| {
 	is_function = tool.type == "function" and tool.strict
 	is_object = tool.parameters.type == "object" and !tool.parameters.additionalProperties
 	is_function and is_object and tool.parameters.required == required
+}
+
+expect {
+	definition : Tools.Definition
+	definition = { name: "fixture", description: "A test tool", properties: { path: { type: "string" } }, required: ["path"] }
+	request = OpenAI.request("test-key", "test-model", [], [definition])
+	body : Try({ tools : List(OpenAI.FunctionTool) }, _)
+	body = Json.parse(Str.from_utf8(request.body) ?? "")
+	match body {
+		Ok({ tools: [tool] }) => {
+			matches_definition = tool.name == definition.name and tool.description == definition.description and tool.parameters.properties == definition.properties
+			matches_definition and has_strict_schema(tool, ["path"])
+		}
+		_ => False
+	}
 }
 
 expect OpenAI.decode(200, "{\"id\":\"resp_test\",\"status\":\"completed\",\"incomplete_details\":null,\"output\":[{\"type\":\"reasoning\",\"summary\":[]},{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Hello \"},{\"type\":\"output_text\",\"text\":\"🦜\"}]}]}".to_utf8()) == Ok([Text("Hello 🦜")])
@@ -233,7 +207,7 @@ expect {
 	match OpenAI.decode(200, response.to_utf8()) {
 		Ok([Reasoning(reasoning), ToolCall(call)]) => {
 			items = [Reasoning(reasoning), ToolCall(call)].map(OpenAI.replay_item)
-			request = OpenAI.request("key", "model", items.append(OpenAI.tool_output(call.call_id, "echoed")))
+			request = OpenAI.request("key", "model", items.append(OpenAI.tool_output(call.call_id, "echoed")), [])
 			payload : Try(OpenAI.RequestPayload, _)
 			payload = Json.parse(Str.from_utf8(request.body) ?? "")
 			expected : List(OpenAI.InputItem)
