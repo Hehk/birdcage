@@ -20,6 +20,9 @@ Core := [].{
 	close_storage! : Storage => Try({}, Str)
 	close_storage! = |storage| storage.close!().map_err(|error| "Could not close session storage: ${storage_message(error)}")
 
+	list_sessions! : Storage => Try(List(Str), Str)
+	list_sessions! = |storage| storage.list_sessions!().map_err(storage_message)
+
 	message! : Storage, Str, SessionTarget, Str, OnReply => Try(Str, Str)
 	message! = |storage, key, target, message, on_reply!| {
 		conversation = match target {
