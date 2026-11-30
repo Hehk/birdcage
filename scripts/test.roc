@@ -3,7 +3,7 @@ app [main!] { pf: platform "https://github.com/roc-lang/basic-cli/releases/downl
 import pf.Cmd
 
 main! = |_args| {
-	Cmd.call!(".tools/roc/roc", ["test", "src/main.roc"])?
+	Cmd.call!(".tools/roc/roc", ["test", "src/cli/main.roc"])?
 	Cmd.call!("cargo", ["test", "--quiet"])?
 	Ok({})
 }

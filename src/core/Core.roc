@@ -1,49 +1,29 @@
-app [main!] { pf: platform "../platform/main.roc" }
-
-import pf.Env
-import pf.Stderr
-import pf.Stdout
 import OpenAI
 import Session
 import Tools
 
-parse_message_args : List(Str) -> Try({ message : Str, session : [New, Existing(Str)] }, [InvalidMessageArgs])
-parse_message_args = |args| match args {
-	["--session", id, message] => Ok({ message, session: Existing(id) })
-	[message, "--session", id] => Ok({ message, session: Existing(id) })
-	["--session"] => Err(InvalidMessageArgs)
-	[message] => Ok({ message, session: New })
-	_ => Err(InvalidMessageArgs)
-}
+Core := [].{
+	SessionTarget : [New, Existing(Str)]
+	Reply : OpenAI.Reply
+	OnReply : Reply => {}
 
-expect parse_message_args(["--session", "id", "hello"]) == Ok({ message: "hello", session: Existing("id") })
-expect parse_message_args(["hello", "--session", "id"]) == Ok({ message: "hello", session: Existing("id") })
-expect parse_message_args(["hello", "--session"]) == Err(InvalidMessageArgs)
-
-handle_message! : List(Str) => Try({}, Str)
-handle_message! = |args| {
-	parsed = parse_message_args(args).map_err(|InvalidMessageArgs| "Invalid message")?
-	key = Env.var!("OPENAI_API_KEY").map_err(
-		|error| match error {
-			NotFound => "OPENAI_API_KEY not found"
-			InvalidUnicode => "OPENAI_API_KEY contains invalid unicode"
-		},
-	)?
-	if key.is_empty() {
-		return Err("OPENAI_API_KEY is empty")
+	message! : Str, SessionTarget, Str, OnReply => Try(Str, Str)
+	message! = |key, target, message, on_reply!| {
+		conversation = match target {
+			New => Session.create!(message).map_err(create_session_message)
+			Existing(id) => Session.continue!(id, message).map_err(|error| continue_session_message(id, error))
+		}?
+		{ id, workspace, messages } = conversation
+		run_turn!(key, id, workspace, messages.map(OpenAI.message_item), on_reply!)?
+		Ok(id)
 	}
-	conversation = match parsed.session {
-		New => Session.create!(parsed.message).map_err(create_session_message)
-		Existing(id) => Session.continue!(id, parsed.message).map_err(|error| continue_session_message(id, error))
-	}?
-	{ id, workspace, messages } = conversation
-	run_turn!(key, id, workspace, messages.map(OpenAI.message_item))?
-	Stdout.line!("session_id: ${id}")
-	Ok({})
+
+	reply_json : Reply -> Str
+	reply_json = |reply| Json.to_str(OpenAI.replay_item(reply))
 }
 
-run_turn! : Str, Str, Str, List(OpenAI.InputItem) => Try({}, Str)
-run_turn! = |key, id, workspace, input| {
+run_turn! : Str, Str, Str, List(OpenAI.InputItem), Core.OnReply => Try({}, Str)
+run_turn! = |key, id, workspace, input, on_reply!| {
 	replies = OpenAI.send!(key, "gpt-6.2-sol", input, Tools.definitions).map_err(|error| "${open_ai_message(error)}\nsession_id: ${id}")?
 	var $outputs = []
 	for reply in replies {
@@ -58,12 +38,12 @@ run_turn! = |key, id, workspace, input| {
 			}
 			Reasoning(_) => {}
 		}
-		Stdout.line!(Json.to_str(OpenAI.replay_item(reply)))
+		on_reply!(reply)
 	}
 	if $outputs.is_empty() {
 		Ok({})
 	} else {
-		run_turn!(key, id, workspace, input.concat(replies.map(OpenAI.replay_item)).concat($outputs))
+		run_turn!(key, id, workspace, input.concat(replies.map(OpenAI.replay_item)).concat($outputs), on_reply!)
 	}
 }
 
@@ -135,26 +115,4 @@ state_directory_message : Session.DirectoryError -> Str
 state_directory_message = |error| match error {
 	NoStateDirectory => "No state directory: set XDG_STATE_HOME or HOME"
 	InvalidHomePath => "HOME is not an absolute path"
-}
-
-handle_help! = || {
-	Stdout.line!("Usage: birdcage message [--session <id>] <text>\n       birdcage message <text> --session <id>")
-	0
-}
-
-main! = |args| {
-	match args {
-		["message", .. as rest] => match handle_message!(rest) {
-			Ok({}) => 0
-			Err(detail) => {
-				Stderr.line!(detail)
-				1
-			}
-		}
-		["help"] => handle_help!()
-		_ => {
-			Stderr.line!("Invalid usage, run `birdcage help` for help")
-			1
-		}
-	}
 }
