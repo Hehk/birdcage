@@ -7,6 +7,7 @@ mod files;
 mod http;
 mod process;
 mod random;
+mod sqlite;
 mod http_server;
 
 use std::cell::{Cell, RefCell};

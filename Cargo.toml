@@ -19,6 +19,7 @@ test = false
 [dependencies]
 rustix = { version = "1", features = ["fs", "pipe"] }
 getrandom = "0.2"
+rusqlite = { version = "0.37", features = ["bundled"] }
 # ureq keeps hosted HTTP synchronous without nesting Tokio runtimes; revisit for async I/O or streaming.
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 tokio = { version = "1", features = ["rt", "net", "sync"] }

@@ -2,7 +2,7 @@ platform "birdcage"
 	requires {
 		main! : List(Str) => I32
 	}
-	exposes [Env, File, Host, Http, HttpListener, HttpServer, Process, Random, Stderr, Stdout]
+	exposes [Env, File, Host, Http, HttpListener, HttpServer, Process, Random, Sqlite, Stderr, Stdout]
 	packages {}
 	provides {
 		"roc_deferred": deferred!,
@@ -27,6 +27,7 @@ platform "birdcage"
 		"roc_http_send": Http.send!,
 		"roc_process_run": Process.run!,
 		"roc_random_bytes": Random.bytes!,
+		"roc_sqlite_version": Sqlite.version!,
 		"roc_stderr_line": Stderr.line!,
 		"roc_stdout_line": Stdout.line!,
 	}
@@ -47,6 +48,7 @@ import Http
 import HttpListener
 import HttpServer
 import Random
+import Sqlite
 
 main_for_host! : List(Str) => I32
 main_for_host! = main!
