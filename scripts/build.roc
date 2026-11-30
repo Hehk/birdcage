@@ -15,13 +15,22 @@ main! = |_args| {
 		Path.rename!("build/glue/roc_platform_abi.rs", "build/roc_platform_abi.rs")?
 	}
 
-	if stale!("build/libapp.a", common.concat(platform_sources).concat(sources!("src")?))? {
-		Stdout.line!("Compiling Roc")?
-		Cmd.call!(".tools/roc/roc", ["build", "--opt=dev", "--target=x64glibc", "--output=build/libapp.next.a", "src/main.roc"])?
-		Path.rename!("build/libapp.next.a", "build/libapp.a")?
-	}
+	inputs = common.concat(platform_sources).concat(sources!("src")?)
+	build_app!("app", "src/main.roc", inputs)?
+	build_app!("server", "src/web-server/main.roc", inputs)?
 
 	Cmd.call!("cargo", ["build", "--quiet"])
+}
+
+build_app! = |name, entry, inputs| {
+	archive = "build/lib${name}.a"
+	next = "build/lib${name}.next.a"
+	if stale!(archive, inputs)? {
+		Stdout.line!("Compiling ${entry}")?
+		Cmd.call!(".tools/roc/roc", ["build", "--opt=dev", "--target=x64glibc", "--output=${next}", Path.to_os_str(Path.utf8(entry))])?
+		Path.rename!(Path.utf8(next), archive)?
+	}
+	Ok({})
 }
 
 stale! = |output, inputs| {

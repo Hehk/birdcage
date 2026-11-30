@@ -7,6 +7,7 @@ mod files;
 mod http;
 mod process;
 mod random;
+mod http_server;
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
@@ -31,6 +32,7 @@ fn main() -> std::process::ExitCode {
     };
     EXIT_CODE.set(None);
     let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
         .build()
         .unwrap();
     let status = tokio::task::LocalSet::new().block_on(&runtime, async {

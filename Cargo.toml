@@ -5,17 +5,24 @@ edition = "2021"
 rust-version = "1.82"
 publish = false
 build = "platform/build.rs"
+default-run = "birdcage"
 
 [[bin]]
 name = "birdcage"
 path = "platform/host.rs"
+
+[[bin]]
+name = "birdcage-server"
+path = "platform/server_host.rs"
+test = false
 
 [dependencies]
 rustix = { version = "1", features = ["fs", "pipe"] }
 getrandom = "0.2"
 # ureq keeps hosted HTTP synchronous without nesting Tokio runtimes; revisit for async I/O or streaming.
 ureq = { version = "3", default-features = false, features = ["rustls"] }
-tokio = { version = "1", features = ["rt"] }
+tokio = { version = "1", features = ["rt", "net", "sync"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 
 [profile.dev]
 panic = "abort"

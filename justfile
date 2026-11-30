@@ -7,8 +7,11 @@ build: setup
     @.tools/roc/roc scripts/build.roc
 
 [positional-arguments]
-run *args: build
+cli *args: build
     @cargo run --quiet --bin birdcage -- "$@"
+
+web-server: build
+    @cargo run --quiet --bin birdcage-server
 
 test: build
     @.tools/roc/roc scripts/test.roc
