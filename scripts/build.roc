@@ -17,7 +17,7 @@ main! = |_args| {
 
 	inputs = common.concat(platform_sources).concat(sources!("src")?)
 	build_app!("app", "src/cli/main.roc", inputs)?
-	build_app!("server", "src/web-server/main.roc", inputs)?
+	build_app!("server", "src/webserver/main.roc", inputs)?
 
 	Cmd.call!("cargo", ["build", "--quiet"])
 }

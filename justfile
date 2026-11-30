@@ -10,7 +10,7 @@ build: setup
 cli *args: build
     @cargo run --quiet --bin birdcage -- "$@"
 
-web-server: build
+webserver: build
     @cargo run --quiet --bin birdcage-server
 
 test: build
