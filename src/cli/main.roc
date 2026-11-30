@@ -31,10 +31,11 @@ handle_message! = |args| {
 		return Err("OPENAI_API_KEY is empty")
 	}
 	storage = Core.open_storage!()?
-	result = Core.message!(storage, key, parsed.session, parsed.message, |reply| Stdout.line!(Core.reply_json(reply)))
+	result = Core.message!(storage, key, parsed.session, parsed.message, |_reply| {})
 	closed = Core.close_storage!(storage)
-	id = result?
+	{ id, answer } = result?
 	closed?
+	Stdout.line!(answer)
 	Stdout.line!("session_id: ${id}")
 	Ok({})
 }

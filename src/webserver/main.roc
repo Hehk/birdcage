@@ -51,7 +51,7 @@ message_response! = |storage, token, request| {
 		return { status: 503, body: "OPENAI_API_KEY is not configured" }
 	}
 	match Core.message!(storage, key, parsed.session, parsed.message, |_reply| {}) {
-		Ok(id) => HttpServer.text(Json.to_str({ session_id: id }))
+		Ok({ id, answer: _ }) => HttpServer.text(Json.to_str({ session_id: id }))
 		Err(detail) => {
 			Stderr.line!("Message failed: ${detail}")
 			{ status: 500, body: "Message failed" }
