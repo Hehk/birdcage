@@ -18,18 +18,17 @@ Session := [].{
 		Storage.open!(database_path(directory)).map_err(|error| OpenStorageFailed(error))
 	}
 
-	create! : Storage, Str => Try(Conversation, [RandomFailure(Str), StateDirectoryFailed(DirectoryError), CreateWorkspaceFailed(File.Error), CreateSessionFailed(Storage.Error)])
-	create! = |storage, message| {
+	create! : Storage => Try(Conversation, [RandomFailure(Str), StateDirectoryFailed(DirectoryError), CreateWorkspaceFailed(File.Error), CreateSessionFailed(Storage.Error)])
+	create! = |storage| {
 		id = Uuid.v4!().map_err(|RandomFailure(detail)| RandomFailure(detail))?
 		directory = directory!().map_err(|error| StateDirectoryFailed(error))?
 		workspace = ensure_workspace!(directory, id).map_err(|error| CreateWorkspaceFailed(error))?
-		user_message = { role: "user", content: message }
-		storage.add_session!(id, message_event(id, user_message)).map_err(|error| CreateSessionFailed(error))?
-		Ok({ id, workspace, messages: [user_message] })
+		storage.add_session!(id).map_err(|error| CreateSessionFailed(error))?
+		Ok({ id, workspace, messages: [] })
 	}
 
-	continue! : Storage, Str, Str => Try(Conversation, [InvalidSessionId, StateDirectoryFailed(DirectoryError), ReadSessionFailed(Storage.Error), BadEvent(U64), CreateWorkspaceFailed(File.Error), AppendMessageFailed(Storage.Error)])
-	continue! = |storage, id, message| {
+	continue! : Storage, Str => Try(Conversation, [InvalidSessionId, StateDirectoryFailed(DirectoryError), ReadSessionFailed(Storage.Error), BadEvent(U64), CreateWorkspaceFailed(File.Error)])
+	continue! = |storage, id| {
 		if !is_session_id(id) {
 			return Err(InvalidSessionId)
 		}
@@ -37,9 +36,13 @@ Session := [].{
 		events = storage.load_events!(id).map_err(|error| ReadSessionFailed(error))?
 		history = decode_history(id, events)?
 		workspace = ensure_workspace!(directory, id).map_err(|error| CreateWorkspaceFailed(error))?
-		user_message = { role: "user", content: message }
-		storage.append_events!(id, [message_event(id, user_message)]).map_err(|error| AppendMessageFailed(error))?
-		Ok({ id, workspace, messages: history.append(user_message) })
+		Ok({ id, workspace, messages: history })
+	}
+
+	start_turn! : Storage, Str, Str => Try(Str, Storage.Error)
+	start_turn! = |storage, id, message| {
+		payload = Json.to_str({ session_id: id, type: "message_received", content: message })
+		storage.start_turn!(id, message, payload)
 	}
 
 	append_reply! : Storage, Str, Str => Try({}, [InvalidSessionId, AppendReplyFailed(Storage.Error)])
@@ -133,6 +136,10 @@ decode_message = |id, line| {
 		return Err(InvalidRecord)
 	}
 	match record.?type {
+		Ok("message_received") => {
+			content = record.?content.map_err(|_| InvalidRecord)?
+			Ok(Chat({ role: "user", content }))
+		}
 		Ok("tool_call") => match (record.?call_id, record.?name, record.?arguments) {
 			(Ok(_), Ok(_), Ok(_)) => Ok(ToolRecord)
 			_ => Err(InvalidRecord)
@@ -168,11 +175,7 @@ decode_history = |id, events| {
 		}
 		$event_number = $event_number + 1
 	}
-	if $messages.is_empty() {
-		Err(BadEvent($event_number))
-	} else {
-		Ok($messages)
-	}
+	Ok($messages)
 }
 
 expect {
@@ -189,7 +192,8 @@ expect {
 				decode_history("id", [opening, "{\"session_id\":\"id\",\"type\":\"tool_result\",\"call_id\":\"call_1\",\"name\":\"echo\"}"]) == Err(BadEvent(2))
 }
 
-expect decode_history("id", []) == Err(BadEvent(1))
+expect decode_history("id", []) == Ok([])
+expect decode_history("id", ["{\"session_id\":\"id\",\"type\":\"message_received\",\"content\":\"task\"}"]) == Ok([{ role: "user", content: "task" }])
 expect decode_history("id", ["bad", "partial"]) == Err(BadEvent(1))
 
 expect {

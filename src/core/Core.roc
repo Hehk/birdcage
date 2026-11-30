@@ -24,11 +24,15 @@ Core := [].{
 	message! : Storage, Str, SessionTarget, Str, WorkerAgent.OnReply => Try(Outcome, Str)
 	message! = |storage, key, target, message, on_reply!| {
 		conversation = match target {
-			New => Session.create!(storage, message).map_err(create_session_message)
-			Existing(id) => Session.continue!(storage, id, message).map_err(|error| continue_session_message(id, error))
+			New => Session.create!(storage).map_err(create_session_message)
+			Existing(id) => Session.continue!(storage, id).map_err(|error| continue_session_message(id, error))
 		}?
-		answer = WorkerAgent.run!(storage, conversation, WorkerAgent.live(key), on_reply!)?
-		Ok({ id: conversation.id, answer })
+		{ id, workspace, messages } = conversation
+		turn = Session.start_turn!(storage, id, message).map_err(|error| "Could not record input for session ${id}: ${Storage.error_message(error)}")?
+		input = { id, workspace, messages: messages.append({ role: "user", content: message }) }
+		answer = WorkerAgent.run!(storage, input, WorkerAgent.live(key), on_reply!)?
+		storage.record_turn_answer!(turn, answer).map_err(|error| "Could not record answer for session ${id}: ${Storage.error_message(error)}")?
+		Ok({ id, answer })
 	}
 }
 
@@ -46,7 +50,6 @@ continue_session_message = |id, error| match error {
 	ReadSessionFailed(storage) => "Could not read session ${id}: ${Storage.error_message(storage)}"
 	BadEvent(event) => "Invalid history for session ${id} at event ${Str.inspect(event)}"
 	CreateWorkspaceFailed(io) => "Could not create workspace for session ${id}: ${io.detail}"
-	AppendMessageFailed(storage) => "Could not save message for session ${id}: ${Storage.error_message(storage)}"
 }
 
 state_directory_message : Session.DirectoryError -> Str
