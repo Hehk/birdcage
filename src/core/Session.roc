@@ -1,5 +1,6 @@
 import pf.Env
 import pf.File
+import Storage
 import Uuid
 
 Session := [].{
@@ -10,72 +11,55 @@ Session := [].{
 	ToolResult : { call_id : Str, name : Str, output : Str }
 	ToolRecord : [Call(ToolCall), Result(ToolResult)]
 
-	create! : Str => Try(Conversation, [RandomFailure(Str), StateDirectoryFailed(DirectoryError), CreateWorkspaceFailed(File.Error), CreateSessionFailed(File.Error)])
-	create! = |message| {
+	open_storage! : () => Try(Storage, [StateDirectoryFailed(DirectoryError), CreateStorageDirectoryFailed(File.Error), OpenStorageFailed(Storage.Error)])
+	open_storage! = || {
+		directory = directory!().map_err(|error| StateDirectoryFailed(error))?
+		File.create_dir_all!(directory).map_err(|error| CreateStorageDirectoryFailed(error))?
+		Storage.open!(database_path(directory)).map_err(|error| OpenStorageFailed(error))
+	}
+
+	create! : Storage, Str => Try(Conversation, [RandomFailure(Str), StateDirectoryFailed(DirectoryError), CreateWorkspaceFailed(File.Error), CreateSessionFailed(Storage.Error)])
+	create! = |storage, message| {
 		id = Uuid.v4!().map_err(|RandomFailure(detail)| RandomFailure(detail))?
 		directory = directory!().map_err(|error| StateDirectoryFailed(error))?
 		workspace = ensure_workspace!(directory, id).map_err(|error| CreateWorkspaceFailed(error))?
 		user_message = { role: "user", content: message }
-		File.create_new!(session_path(directory, id), message_line(id, user_message)).map_err(|error| CreateSessionFailed(error))?
+		storage.add_session!(id, message_event(id, user_message)).map_err(|error| CreateSessionFailed(error))?
 		Ok({ id, workspace, messages: [user_message] })
 	}
 
-	continue! : Str, Str => Try(Conversation, [InvalidSessionId, StateDirectoryFailed(DirectoryError), ReadSessionFailed(File.Error), BadLine(U64), CreateWorkspaceFailed(File.Error), AppendMessageFailed(File.Error)])
-	continue! = |id, message| {
+	continue! : Storage, Str, Str => Try(Conversation, [InvalidSessionId, StateDirectoryFailed(DirectoryError), ReadSessionFailed(Storage.Error), BadEvent(U64), CreateWorkspaceFailed(File.Error), AppendMessageFailed(Storage.Error)])
+	continue! = |storage, id, message| {
 		if !is_session_id(id) {
 			return Err(InvalidSessionId)
 		}
 		directory = directory!().map_err(|error| StateDirectoryFailed(error))?
-		path = session_path(directory, id)
-		contents = File.read!(path).map_err(|error| ReadSessionFailed(error))?
-		history = decode_history(id, contents)?
+		events = storage.load_events!(id).map_err(|error| ReadSessionFailed(error))?
+		history = decode_history(id, events)?
 		workspace = ensure_workspace!(directory, id).map_err(|error| CreateWorkspaceFailed(error))?
 		user_message = { role: "user", content: message }
-		File.append!(path, message_line(id, user_message)).map_err(|error| AppendMessageFailed(error))?
+		storage.append_events!(id, [message_event(id, user_message)]).map_err(|error| AppendMessageFailed(error))?
 		Ok({ id, workspace, messages: history.append(user_message) })
 	}
 
-	append_reply! : Str, Str => Try({}, [InvalidSessionId, StateDirectoryFailed(DirectoryError), AppendReplyFailed(File.Error)])
-	append_reply! = |id, reply| {
+	append_reply! : Storage, Str, Str => Try({}, [InvalidSessionId, AppendReplyFailed(Storage.Error)])
+	append_reply! = |storage, id, reply| {
 		if !is_session_id(id) {
 			return Err(InvalidSessionId)
 		}
-		directory = directory!().map_err(|error| StateDirectoryFailed(error))?
-		File.append!(session_path(directory, id), message_line(id, { role: "assistant", content: reply })).map_err(|error| AppendReplyFailed(error))
+		event = message_event(id, { role: "assistant", content: reply })
+		storage.append_events!(id, [event]).map_err(|error| AppendReplyFailed(error))
 	}
 
-	append_tool_record! : Str, ToolRecord => Try({}, [InvalidSessionId, StateDirectoryFailed(DirectoryError), AppendToolRecordFailed(File.Error)])
-	append_tool_record! = |id, record| {
+	append_tool_record! : Storage, Str, ToolRecord => Try({}, [InvalidSessionId, AppendToolRecordFailed(Storage.Error)])
+	append_tool_record! = |storage, id, record| {
 		if !is_session_id(id) {
 			return Err(InvalidSessionId)
 		}
-		directory = directory!().map_err(|error| StateDirectoryFailed(error))?
-		File.append!(session_path(directory, id), tool_line(id, record)).map_err(|error| AppendToolRecordFailed(error))
+		event = tool_event(id, record)
+		storage.append_events!(id, [event]).map_err(|error| AppendToolRecordFailed(error))
 	}
 
-	list! : () => Try(List(Str), [StateDirectoryFailed(DirectoryError), ListSessionsFailed(File.Error)])
-	list! = || {
-		directory = directory!().map_err(|error| StateDirectoryFailed(error))?
-		match File.list_directories!(directory) {
-			Ok(names) => {
-				var $ids = []
-				for id in names {
-					if is_session_id(id) {
-						files = File.list_files!(session_directory(directory, id)).map_err(|error| ListSessionsFailed(error))?
-						if files.contains("transcript.jsonl") {
-							$ids = $ids.append(id)
-						}
-					}
-				}
-				Ok($ids)
-			}
-			Err(error) => if error.kind == NotFound {
-				Ok([])
-			} else {
-				Err(ListSessionsFailed(error))
-			}
-		}
-	}
 }
 
 directory! : () => Try(Str, Session.DirectoryError)
@@ -128,19 +112,16 @@ ensure_workspace! = |directory, id| {
 session_directory : Str, Str -> Str
 session_directory = |directory, id| "${directory}/${id}"
 
-session_path : Str, Str -> Str
-session_path = |directory, id| "${session_directory(directory, id)}/transcript.jsonl"
+database_path : Str -> Str
+database_path = |directory| "${directory}/sessions.sqlite3"
 
-message_line : Str, Session.Message -> Str
-message_line = |id, { role, content }| Json.to_str({ session_id: id, role, content }).concat("\n")
+message_event : Str, Session.Message -> Str
+message_event = |id, { role, content }| Json.to_str({ session_id: id, role, content })
 
-tool_line : Str, Session.ToolRecord -> Str
-tool_line = |id, record| {
-	json = match record {
-		Call({ call_id, name, arguments }) => Json.to_str({ session_id: id, type: "tool_call", call_id, name, arguments })
-		Result({ call_id, name, output }) => Json.to_str({ session_id: id, type: "tool_result", call_id, name, output })
-	}
-	json.concat("\n")
+tool_event : Str, Session.ToolRecord -> Str
+tool_event = |id, record| match record {
+	Call({ call_id, name, arguments }) => Json.to_str({ session_id: id, type: "tool_call", call_id, name, arguments })
+	Result({ call_id, name, output }) => Json.to_str({ session_id: id, type: "tool_result", call_id, name, output })
 }
 
 decode_message : Str, Str -> Try([Chat(Session.Message), ToolRecord], [InvalidRecord])
@@ -173,60 +154,55 @@ decode_message = |id, line| {
 	}
 }
 
-decode_history : Str, Str -> Try(List(Session.Message), [BadLine(U64)])
-decode_history = |id, contents| {
-	(records, tail) = match contents.split_on("\n") {
-		[.. as complete, last] => (complete, last)
-		[] => return Err(BadLine(1))
-	}
+decode_history : Str, List(Str) -> Try(List(Session.Message), [BadEvent(U64)])
+decode_history = |id, events| {
 	var $messages = []
-	var $line_number = 1
-	for line in records {
-		record = decode_message(id, line).map_err(|_| BadLine($line_number))?
+	var $event_number = 1
+	for event in events {
+		record = decode_message(id, event).map_err(|_| BadEvent($event_number))?
 		match record {
 			Chat(message) => {
 				$messages = $messages.append(message)
 			}
 			ToolRecord => {}
 		}
-		$line_number = $line_number + 1
+		$event_number = $event_number + 1
 	}
-	if tail.is_empty() and !$messages.is_empty() {
-		Ok($messages)
+	if $messages.is_empty() {
+		Err(BadEvent($event_number))
 	} else {
-		Err(BadLine($line_number))
+		Ok($messages)
 	}
 }
 
 expect {
-	opening = message_line("id", { role: "user", content: "hello" })
-	call = tool_line("id", Call({ call_id: "call_1", name: "echo", arguments: "{\"text\":\"hello\"}" }))
-	result = tool_line("id", Result({ call_id: "call_1", name: "echo", output: "hello\nworld" }))
+	opening = message_event("id", { role: "user", content: "hello" })
+	call = tool_event("id", Call({ call_id: "call_1", name: "echo", arguments: "{\"text\":\"hello\"}" }))
+	result = tool_event("id", Result({ call_id: "call_1", name: "echo", output: "hello\nworld" }))
 	decoded_call : Try({ session_id : Str, type : Str, call_id : Str, name : Str, arguments : Str }, _)
 	decoded_call = Json.parse(call)
 	decoded_result : Try({ session_id : Str, type : Str, call_id : Str, name : Str, output : Str }, _)
 	decoded_result = Json.parse(result)
 	decoded_call == Ok({ session_id: "id", type: "tool_call", call_id: "call_1", name: "echo", arguments: "{\"text\":\"hello\"}" }) and
 		decoded_result == Ok({ session_id: "id", type: "tool_result", call_id: "call_1", name: "echo", output: "hello\nworld" }) and
-			decode_history("id", opening.concat(call).concat(result)) == Ok([{ role: "user", content: "hello" }]) and
-				decode_history("id", opening.concat("{\"session_id\":\"id\",\"type\":\"tool_result\",\"call_id\":\"call_1\",\"name\":\"echo\"}\n")) == Err(BadLine(2))
+			decode_history("id", [opening, call, result]) == Ok([{ role: "user", content: "hello" }]) and
+				decode_history("id", [opening, "{\"session_id\":\"id\",\"type\":\"tool_result\",\"call_id\":\"call_1\",\"name\":\"echo\"}"]) == Err(BadEvent(2))
 }
 
-expect decode_history("id", "") == Err(BadLine(1))
-expect decode_history("id", "bad\npartial") == Err(BadLine(1))
-expect decode_history("id", "{\"session_id\":\"id\",\"role\":\"user\",\"content\":\"hi\"}") == Err(BadLine(1))
+expect decode_history("id", []) == Err(BadEvent(1))
+expect decode_history("id", ["bad", "partial"]) == Err(BadEvent(1))
 
 expect {
-	contents = message_line("test-id", { role: "user", content: "hello" }).concat(message_line("test-id", { role: "assistant", content: "hi\nthere" }))
+	contents = [message_event("test-id", { role: "user", content: "hello" }), message_event("test-id", { role: "assistant", content: "hi\nthere" })]
 	decode_history("test-id", contents) == Ok([{ role: "user", content: "hello" }, { role: "assistant", content: "hi\nthere" }]) and
-		decode_history("different-id", contents) == Err(BadLine(1)) and
-			decode_history("test-id", contents.concat("{\"partial")) == Err(BadLine(3))
+		decode_history("different-id", contents) == Err(BadEvent(1)) and
+			decode_history("test-id", contents.append("{\"partial")) == Err(BadEvent(3))
 }
 
 expect {
 	message = "first line\n\"second line\""
-	line = message_line("test-id", { role: "user", content: message })
+	event = message_event("test-id", { role: "user", content: message })
 	parsed : Try({ session_id : Str, role : Str, content : Str }, _)
-	parsed = Json.parse(line)
-	parsed == Ok({ session_id: "test-id", role: "user", content: message }) and line.split_on("\n").len() == 2
+	parsed = Json.parse(event)
+	parsed == Ok({ session_id: "test-id", role: "user", content: message })
 }
