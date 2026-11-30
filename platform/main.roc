@@ -28,13 +28,13 @@ platform "birdcage"
 		"roc_process_run": Process.run!,
 		"roc_random_bytes": Random.bytes!,
 		"roc_sqlite_bind_text": Sqlite.bind_text!,
+		"roc_sqlite_close": Sqlite.close!,
 		"roc_sqlite_column_text": Sqlite.column_text!,
+		"roc_sqlite_exec": Sqlite.exec!,
 		"roc_sqlite_finalize": Sqlite.finalize!,
+		"roc_sqlite_open": Sqlite.open!,
 		"roc_sqlite_prepare": Sqlite.prepare!,
 		"roc_sqlite_step": Sqlite.step!,
-		"roc_sqlite_close": Sqlite.close!,
-		"roc_sqlite_exec": Sqlite.exec!,
-		"roc_sqlite_open": Sqlite.open!,
 		"roc_sqlite_version": Sqlite.version!,
 		"roc_stderr_line": Stderr.line!,
 		"roc_stdout_line": Stdout.line!,
@@ -65,7 +65,7 @@ deferred! : Box(() => {}) => {}
 deferred! = |callback| callback.unbox()()
 
 http_dispatch! : Box(HttpServer.Handler), HttpServer.Request => HttpServer.Response
-http_dispatch! = |callback, path| {
+http_dispatch! = |callback, request| {
 	handler! = callback.unbox()
-	handler!(path)
+	handler!(request)
 }

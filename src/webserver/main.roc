@@ -1,8 +1,63 @@
 app [main!] { core: "../core/main.roc", pf: platform "../../platform/main.roc" }
 
+import pf.Env
 import pf.HttpServer
 import pf.Stderr
 import core.Core
+
+decode_message : Str -> Try({ message : Str, session : Core.SessionTarget }, [InvalidMessage])
+decode_message = |body| {
+	parsed : Try({ message : Str, session_id ?: Str }, _)
+	parsed = Json.parse(body)
+	request = parsed.map_err(|_| InvalidMessage)?
+	session = match request.?session_id {
+		Ok(id) => Existing(id)
+		Err(_) => New
+	}
+	Ok({ message: request.message, session })
+}
+
+expect decode_message("{\"message\":\"hello\"}") == Ok({ message: "hello", session: New })
+expect decode_message("{\"message\":\"hello\",\"session_id\":\"abc\"}") == Ok({ message: "hello", session: Existing("abc") })
+expect decode_message("{\"message\":\"hello\",\"session_id\":42}") == Err(InvalidMessage)
+
+authorize : Str, Str -> Try({}, [TokenNotConfigured, Unauthorized])
+authorize = |token, header| {
+	if token.is_empty() {
+		Err(TokenNotConfigured)
+	} else if header == "Bearer ${token}" {
+		Ok({})
+	} else {
+		Err(Unauthorized)
+	}
+}
+
+expect authorize("local-token", "Bearer local-token") == Ok({})
+expect authorize("local-token", "") == Err(Unauthorized)
+expect authorize("", "Bearer ") == Err(TokenNotConfigured)
+
+message_response! = |storage, token, request| {
+	match authorize(token, request.authorization) {
+		Ok({}) => {}
+		Err(TokenNotConfigured) => return { status: 503, body: "BIRDCAGE_API_TOKEN is not configured" }
+		Err(Unauthorized) => return { status: 401, body: "Unauthorized" }
+	}
+	parsed = match decode_message(request.body) {
+		Ok(value) => value
+		Err(InvalidMessage) => return { status: 400, body: "Expected a JSON object with a message string and optional session_id string" }
+	}
+	key = Env.var!("OPENAI_API_KEY") ?? ""
+	if key.is_empty() {
+		return { status: 503, body: "OPENAI_API_KEY is not configured" }
+	}
+	match Core.message!(storage, key, parsed.session, parsed.message, |_reply| {}) {
+		Ok(id) => HttpServer.text(Json.to_str({ session_id: id }))
+		Err(detail) => {
+			Stderr.line!("Message failed: ${detail}")
+			{ status: 500, body: "Message failed" }
+		}
+	}
+}
 
 main! : List(Str) => I32
 main! = |_args| {
@@ -13,6 +68,7 @@ main! = |_args| {
 			return 1
 		}
 	}
+	token = Env.var!("BIRDCAGE_API_TOKEN") ?? ""
 	address = "127.0.0.1:3000"
 	server = HttpServer.create()
 		.get("/", |_path| HttpServer.text("Hello, world!"))
@@ -26,6 +82,7 @@ main! = |_args| {
 				}
 			},
 		)
+		.post("/message", |request| message_response!(storage, token, request))
 	match server.serve!(address) {
 		Ok({}) => {
 			Stderr.line!("Listening on http://${address}")

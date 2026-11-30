@@ -3,8 +3,9 @@ use std::mem::ManuallyDrop;
 use std::ptr::null_mut;
 
 use axum::{
-    http::{StatusCode, Uri},
-    routing::get,
+    extract::DefaultBodyLimit,
+    http::{header, HeaderMap, Method, StatusCode, Uri},
+    routing::{get, post},
     Router,
 };
 use tokio::{
@@ -44,24 +45,23 @@ fn listen(address: &str, callback: Callback) -> io::Result<()> {
     let listener = std::net::TcpListener::bind(address)?;
     listener.set_nonblocking(true)?;
     let listener = TcpListener::from_std(listener)?;
-    let (requests, mut pending) = mpsc::channel::<(String, oneshot::Sender<Response>)>(32);
-    let app = Router::new().fallback(get(move |uri: Uri| async move {
-        let (reply, response) = oneshot::channel();
-        if requests.send((uri.path().to_owned(), reply)).await.is_ok() {
-            if let Ok(response) = response.await {
-                return response;
-            }
-        }
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Request handler unavailable".into(),
+    let (requests, mut pending) = mpsc::channel(32);
+    let get_requests = requests.clone();
+    let app = Router::new()
+        .fallback(
+            get(move |uri: Uri, headers: HeaderMap| {
+                forward(get_requests, Method::GET, uri, headers, String::new())
+            })
+            .merge(post(move |uri: Uri, headers: HeaderMap, body: String| {
+                forward(requests, Method::POST, uri, headers, body)
+            })),
         )
-    }));
+        .layer(DefaultBodyLimit::max(64 * 1024));
     crate::spawn(async move {
         // Keep Roc values on the LocalSet; Axum tasks exchange only Rust values.
         let worker = tokio::task::spawn_local(async move {
-            while let Some((path, reply)) = pending.recv().await {
-                let _ = reply.send(dispatch(&callback, &path));
+            while let Some((request, reply)) = pending.recv().await {
+                let _ = reply.send(dispatch(&callback, request));
             }
         });
         if let Err(error) = axum::serve(listener, app).await {
@@ -74,13 +74,48 @@ fn listen(address: &str, callback: Callback) -> io::Result<()> {
     Ok(())
 }
 
-fn dispatch(callback: &Callback, path: &str) -> Response {
+type Request = (Method, Uri, HeaderMap, String);
+type Pending = (Request, oneshot::Sender<Response>);
+
+async fn forward(
+    queue: mpsc::Sender<Pending>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    let (reply, response) = oneshot::channel();
+    if queue
+        .send(((method, uri, headers, body), reply))
+        .await
+        .is_ok()
+    {
+        if let Ok(response) = response.await {
+            return response;
+        }
+    }
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "Request handler unavailable".into(),
+    )
+}
+
+fn dispatch(callback: &Callback, (method, uri, headers, body): Request) -> Response {
+    let authorization = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
     let host = abi::make_roc_host(null_mut());
-    let path = RocStr::from_str(path, &host);
+    let request = abi::HttpDispatchArg1 {
+        method: RocStr::from_str(method.as_str(), &host),
+        path: RocStr::from_str(uri.path(), &host),
+        body: RocStr::from_str(&body, &host),
+        authorization: RocStr::from_str(authorization, &host),
+    };
     let response = unsafe {
         let callback = *callback.as_ref();
         abi::incref_erased_callable(callback, 1);
-        abi::roc_http_dispatch_owned(callback, path)
+        abi::roc_http_dispatch_owned(callback, request)
     };
     match StatusCode::from_u16(response.status) {
         Ok(status) => (status, response.body.as_str().to_owned()),
