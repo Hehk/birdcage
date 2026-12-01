@@ -1,7 +1,7 @@
 import pf.Sqlite
 
 Storage := { db : Sqlite.Connection }.{
-	Error : [DatabaseFailed(Sqlite.Error), NotFound, UnexpectedRow, InvalidMigration]
+	Error : [DatabaseFailed(Sqlite.Error), NotFound, SourceNotFound, InputUnavailable, UnexpectedRow, InvalidMigration]
 	Message : { role : Str, content : Str }
 	ChatMessage : { role : Str, content : Str, session_id ?: Str }
 	Candidate : { id : Str, opening : Str, latest_outcome : Str }
@@ -26,44 +26,44 @@ Storage := { db : Sqlite.Connection }.{
 	add_session! = |Storage.{ db }, id| execute!(db, "INSERT INTO worker_sessions (id) VALUES (?1)", [id])
 
 	QueuedInstruction : { session_id : Str, create_session : Bool, text : Str }
+	QueuedInput : { session_id : Str, event_id : Str }
+	ClaimedInput : { turn_id : Str, text : Str }
 
-	queue_route! : Storage, Str, Str, List(QueuedInstruction) => Try({}, Error)
+	queue_route! : Storage, Str, Str, List(QueuedInstruction) => Try(List(QueuedInput), Error)
 	queue_route! = |Storage.{ db }, message, reply, instructions| transaction!(
 		db,
 		|| {
 			source = insert_id!(db, "INSERT INTO chat_events (role, content) VALUES ('user', ?1) RETURNING CAST(id AS TEXT)", [message])?
-			if !instructions.is_empty() {
-				route = insert_id!(db, "INSERT INTO router_events (source_chat_message_id) VALUES (?1) RETURNING CAST(id AS TEXT)", [source])?
-				for { session_id, create_session, text } in instructions {
-					if create_session {
-						execute!(db, "INSERT INTO worker_sessions (id) VALUES (?1)", [session_id])?
-					}
-					execute!(db, "INSERT INTO worker_session_events (session_id, kind, content, router_event_id) VALUES (?1, 'message_received', ?2, ?3)", [session_id, text, route])?
-				}
-			}
-			execute!(db, "INSERT INTO chat_events (role, content) VALUES ('assistant', ?1)", [reply])
+			queue_source!(db, source, reply, instructions)
 		},
 	)
+
+	queue_route_for_source! : Storage, Str, Str, List(QueuedInstruction) => Try(List(QueuedInput), Error)
+	queue_route_for_source! = |Storage.{ db }, source, reply, instructions| transaction!(db, || queue_source!(db, source, reply, instructions))
+
+	claim_input! : Storage, QueuedInput => Try(ClaimedInput, Error)
+	claim_input! = |Storage.{ db }, input| transaction!(db, || claim_in_turn!(db, input))
 
 	start_turn! : Storage, Str, Str => Try(Str, Error)
 	start_turn! = |Storage.{ db }, session, message| transaction!(
 		db,
 		|| {
-			source = insert_id!(db, "INSERT INTO chat_events (role, content) VALUES ('user', ?1) RETURNING CAST(id AS TEXT)", [message])?
-			route = insert_id!(db, "INSERT INTO router_events (source_chat_message_id) VALUES (?1) RETURNING CAST(id AS TEXT)", [source])?
-			input = insert_id!(db, "INSERT INTO worker_session_events (session_id, kind, content, router_event_id) VALUES (?1, 'message_received', ?2, ?3) RETURNING CAST(event_id AS TEXT)", [session, message, route])?
-			turn = insert_id!(db, "INSERT INTO worker_session_events (session_id, kind) VALUES (?1, 'turn_started') RETURNING CAST(event_id AS TEXT)", [session])?
-			_ = insert_id!(db, "UPDATE worker_session_events SET turn_id = ?2 WHERE event_id = ?1 AND turn_id IS NULL RETURNING CAST(event_id AS TEXT)", [input, turn])?
-			Ok(turn)
+			source = insert_id!(db, "INSERT INTO chat_events (role, content, routed) VALUES ('user', ?1, 1) RETURNING CAST(id AS TEXT)", [message])?
+			input = insert_input!(db, session, message, source)?
+			claimed = claim_in_turn!(db, { session_id: session, event_id: input })?
+			Ok(claimed.turn_id)
 		},
 	)
 
 	record_turn_answer! : Storage, Str, Str => Try({}, Error)
-	record_turn_answer! = |Storage.{ db }, turn, answer| transaction!(
+	record_turn_answer! = |storage, turn, answer| storage.record_turn_update!(turn, answer, answer)
+
+	record_turn_update! : Storage, Str, Str, Str => Try({}, Error)
+	record_turn_update! = |Storage.{ db }, turn, answer, update| transaction!(
 		db,
 		|| {
 			outcome = insert_id!(db, "INSERT INTO worker_session_events (session_id, kind, turn_id, content) SELECT session_id, 'turn_finished', event_id, ?2 FROM worker_session_events WHERE event_id = ?1 AND kind = 'turn_started' RETURNING CAST(event_id AS TEXT)", [turn, answer])?
-			execute!(db, "INSERT INTO chat_events (role, content, worker_outcome_event_id) VALUES ('assistant', ?1, ?2)", [answer, outcome])
+			execute!(db, "INSERT INTO chat_events (role, content, worker_outcome_event_id) VALUES ('assistant', ?1, ?2)", [update, outcome])
 		},
 	)
 
@@ -117,12 +117,50 @@ Storage := { db : Sqlite.Connection }.{
 	error_message : Error -> Str
 	error_message = |error| match error {
 		NotFound => "Session not found"
+		SourceNotFound => "Source chat message not found"
+		InputUnavailable => "Worker input is missing or already consumed"
 		UnexpectedRow => "Unexpected SQLite row"
 		InvalidMigration => "Could not migrate existing session data"
 		DatabaseFailed(InvalidConnection) => "Invalid SQLite connection"
 		DatabaseFailed(InvalidStatement) => "Invalid SQLite statement"
 		DatabaseFailed(SqliteError({ code, detail })) => "SQLite ${Str.inspect(code)}: ${detail}"
 	}
+}
+
+queue_source! : Sqlite.Connection, Str, Str, List(Storage.QueuedInstruction) => Try(List(Storage.QueuedInput), Storage.Error)
+queue_source! = |db, source, reply, instructions| {
+	status = query!(db, "SELECT routed FROM chat_events WHERE id = ?1 AND role = 'user'", [source])?
+	match status {
+		["1"] => return Ok([])
+		["0"] => {}
+		_ => return Err(SourceNotFound)
+	}
+	var $queued = []
+	for { session_id, create_session, text } in instructions {
+		if create_session {
+			execute!(db, "INSERT INTO worker_sessions (id) VALUES (?1)", [session_id])?
+		}
+		event_id = insert_input!(db, session_id, text, source)?
+		$queued = $queued.append({ session_id, event_id })
+	}
+	execute!(db, "INSERT INTO chat_events (role, content) VALUES ('assistant', ?1)", [reply])?
+	execute!(db, "UPDATE chat_events SET routed = 1 WHERE id = ?1", [source])?
+	Ok($queued)
+}
+
+insert_input! : Sqlite.Connection, Str, Str, Str => Try(Str, Storage.Error)
+insert_input! = |db, session, text, source| insert_id!(db, "INSERT INTO worker_session_events (session_id, kind, content, source_chat_event_id) VALUES (?1, 'message_received', ?2, ?3) RETURNING CAST(event_id AS TEXT)", [session, text, source])
+
+claim_in_turn! : Sqlite.Connection, Storage.QueuedInput => Try(Storage.ClaimedInput, Storage.Error)
+claim_in_turn! = |db, { session_id, event_id }| {
+	turn_id = insert_id!(db, "INSERT INTO worker_session_events (session_id, kind) SELECT session_id, 'turn_started' FROM worker_session_events WHERE event_id = ?1 AND session_id = ?2 AND kind = 'message_received' AND turn_id IS NULL RETURNING CAST(event_id AS TEXT)", [event_id, session_id]).map_err(
+		|error| match error {
+			UnexpectedRow => InputUnavailable
+			_ => error
+		},
+	)?
+	text = insert_id!(db, "UPDATE worker_session_events SET turn_id = ?2 WHERE event_id = ?1 RETURNING content", [event_id, turn_id])?
+	Ok({ turn_id, text })
 }
 
 read_chat! : Sqlite.Statement => Try(Storage.ChatMessage, Storage.Error)
@@ -191,10 +229,6 @@ initialize! = |db| {
 				Sqlite.exec!(db, "ALTER TABLE chat_messages RENAME TO chat_events").map_err(|error| DatabaseFailed(error))?
 			}
 			Sqlite.exec!(db, schema).map_err(|error| DatabaseFailed(error))?
-			columns = query!(db, "SELECT name FROM pragma_table_info('worker_session_events') WHERE name = 'router_event_id'", [])?
-			if columns.is_empty() {
-				Sqlite.exec!(db, "ALTER TABLE worker_session_events ADD COLUMN router_event_id INTEGER REFERENCES router_events(id)").map_err(|error| DatabaseFailed(error))?
-			}
 			legacy_payload = query!(db, "SELECT name FROM pragma_table_info('worker_session_events') WHERE name = 'payload'", [])?
 			if !legacy_payload.is_empty() {
 				migrate_event_columns!(db)?
@@ -207,6 +241,25 @@ initialize! = |db| {
 			if !old_outcomes.is_empty() {
 				check_references!(db)?
 				Sqlite.exec!(db, migrate_outcomes).map_err(|error| DatabaseFailed(error))?
+			}
+			source_column = query!(db, "SELECT name FROM pragma_table_info('worker_session_events') WHERE name = 'source_chat_event_id'", [])?
+			if source_column.is_empty() {
+				Sqlite.exec!(db, "ALTER TABLE worker_session_events ADD COLUMN source_chat_event_id INTEGER REFERENCES chat_events(id)").map_err(|error| DatabaseFailed(error))?
+			}
+			routed_column = query!(db, "SELECT name FROM pragma_table_info('chat_events') WHERE name = 'routed'", [])?
+			if routed_column.is_empty() {
+				Sqlite.exec!(db, "ALTER TABLE chat_events ADD COLUMN routed INTEGER NOT NULL DEFAULT 0 CHECK (routed IN (0, 1))").map_err(|error| DatabaseFailed(error))?
+			}
+			old_routes = query!(db, "SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'router_events'", [])?
+			if !old_routes.is_empty() {
+				check_references!(db)?
+				Sqlite.exec!(db, "UPDATE chat_events SET routed = 1 WHERE id IN (SELECT source_chat_message_id FROM router_events)").map_err(|error| DatabaseFailed(error))?
+				old_route_column = query!(db, "SELECT name FROM pragma_table_info('worker_session_events') WHERE name = 'router_event_id'", [])?
+				if !old_route_column.is_empty() {
+					Sqlite.exec!(db, "UPDATE worker_session_events SET source_chat_event_id = (SELECT source_chat_message_id FROM router_events WHERE id = router_event_id) WHERE router_event_id IS NOT NULL; ALTER TABLE worker_session_events DROP COLUMN router_event_id;").map_err(|error| DatabaseFailed(error))?
+				}
+				Sqlite.exec!(db, "DROP TABLE router_events").map_err(|error| DatabaseFailed(error))?
+				check_references!(db)?
 			}
 			old_turns = query!(db, "SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'worker_turns'", [])?
 			if !old_turns.is_empty() {
@@ -248,7 +301,7 @@ migrate_outcomes = Str.join_with(
 )
 
 chat_table_sql : Str -> Str
-chat_table_sql = |table| "CREATE TABLE IF NOT EXISTS ${table} (id INTEGER PRIMARY KEY, role TEXT NOT NULL, content TEXT NOT NULL, worker_outcome_event_id INTEGER UNIQUE REFERENCES worker_session_events(event_id)) STRICT;"
+chat_table_sql = |table| "CREATE TABLE IF NOT EXISTS ${table} (id INTEGER PRIMARY KEY, role TEXT NOT NULL, content TEXT NOT NULL, worker_outcome_event_id INTEGER UNIQUE REFERENCES worker_session_events(event_id), routed INTEGER NOT NULL DEFAULT 0 CHECK (routed IN (0, 1))) STRICT;"
 
 LegacyEvent : { type ?: Str, role ?: Str, content ?: Str, output ?: Str, name ?: Str, call_id ?: Str, arguments ?: Str }
 
@@ -302,8 +355,8 @@ migrate_turns : Str
 migrate_turns = Str.join_with(
 	[
 		event_table_sql("worker_session_events_next"),
-		"INSERT INTO worker_session_events_next (event_id, session_id, kind, content, tool, call_id, arguments, router_event_id, turn_id)",
-		"  SELECT event.event_id, event.session_id, event.kind, event.content, event.tool, event.call_id, event.arguments, event.router_event_id, coalesce(consumed.turn_id, event.turn_id)",
+		"INSERT INTO worker_session_events_next (event_id, session_id, kind, content, tool, call_id, arguments, source_chat_event_id, turn_id)",
+		"  SELECT event.event_id, event.session_id, event.kind, event.content, event.tool, event.call_id, event.arguments, event.source_chat_event_id, coalesce(consumed.turn_id, event.turn_id)",
 		"  FROM worker_session_events AS event LEFT JOIN worker_turn_inputs AS consumed ON consumed.input_event_id = event.event_id;",
 		# Temporarily keep the old turn ID on each new start event to remap its links.
 		"INSERT INTO worker_session_events_next (session_id, kind, turn_id) SELECT session_id, 'turn_started', id FROM worker_turns ORDER BY id;",
@@ -325,7 +378,7 @@ event_table_sql = |table| Str.join_with(
 		"  event_id INTEGER PRIMARY KEY,",
 		"  session_id TEXT NOT NULL REFERENCES worker_sessions(id),",
 		"  kind TEXT NOT NULL, content TEXT, tool TEXT, call_id TEXT, arguments TEXT,",
-		"  router_event_id INTEGER REFERENCES router_events(id),",
+		"  source_chat_event_id INTEGER REFERENCES chat_events(id),",
 		"  turn_id INTEGER REFERENCES worker_session_events(event_id)",
 		") STRICT;",
 	],
@@ -347,7 +400,6 @@ schema = Str.join_with(
 		"CREATE TABLE IF NOT EXISTS worker_sessions (id TEXT PRIMARY KEY NOT NULL) STRICT;",
 		event_table_sql("worker_session_events"),
 		chat_table_sql("chat_events"),
-		"CREATE TABLE IF NOT EXISTS router_events (id INTEGER PRIMARY KEY, source_chat_message_id INTEGER NOT NULL UNIQUE REFERENCES chat_events(id)) STRICT;",
 	],
 	"\n",
 )

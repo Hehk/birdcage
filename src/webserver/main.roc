@@ -51,7 +51,7 @@ message_response! = |storage, token, request| {
 		return { status: 503, body: "OPENAI_API_KEY is not configured" }
 	}
 	result = match parsed.session {
-		Route => match Core.message!(storage, key, parsed.message) {
+		Route => match Core.message!(storage, key, parsed.message, |_update| {}) {
 			Ok(reply) => Ok(
 				Json.to_str(
 					{

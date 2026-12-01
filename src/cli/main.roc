@@ -33,17 +33,21 @@ handle_message! = |args| {
 	}
 	storage = Core.open_storage!()?
 	result = match parsed.session {
-		Route => Core.message!(storage, key, parsed.message)
+		Route => match Core.message!(storage, key, parsed.message, Stdout.line!) {
+			Ok(_) => Ok({})
+			Err(error) => Err(error)
+		}
 		Existing(id) => match Core.message_session!(storage, key, id, parsed.message, |_reply| {}) {
-			Ok({ answer, id: session_id }) => Ok("${answer}\nsession_id: ${session_id}")
+			Ok({ answer, id: session_id }) => {
+				Stdout.line!("${answer}\nsession_id: ${session_id}")
+				Ok({})
+			}
 			Err(error) => Err(error)
 		}
 	}
 	closed = Core.close_storage!(storage)
-	reply = result?
-	closed?
-	Stdout.line!(reply)
-	Ok({})
+	result?
+	closed
 }
 
 handle_help! = || {
