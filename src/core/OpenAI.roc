@@ -1,5 +1,4 @@
 import pf.Http
-import Tools
 
 OpenAI := [].{
 	Error : [TransportError(Str), HttpError(U16, Str), InvalidUnicode, InvalidResponse, ResponseNotCompleted({ status : Str, reason : Str }), MissingContent, MissingText, Refused, InvalidToolCall]
@@ -36,46 +35,23 @@ OpenAI := [].{
 
 	tool_output : Str, Str -> InputItem
 	tool_output = |call_id, output| { type: "function_call_output", call_id, output }
-	FunctionTool : { type : Str, name : Str, description : Str, strict : Bool, parameters : { type : Str, properties : Tools.Properties, required : List(Str), additionalProperties : Bool } }
 
-	RequestPayload : {
+	TextFormat(schema) : { format : { type : Str, name : Str, strict : Bool, schema : schema } }
+
+	RequestOptions(text, tools) : {
+		key : Str,
 		model : Str,
 		input : List(InputItem),
 		store : Bool,
-		include : List(Str),
-		reasoning : { effort : Str },
-		tools : List(FunctionTool),
+		text ?: text,
+		tools ?: tools,
+		include ?: List(Str),
+		reasoning ?: { effort : Str },
 	}
 
-	request : Str, Str, List(InputItem), List(Tools.Definition) -> Http.Request
-	request = |key, model, input, definitions| {
-		tools = definitions.map(function_tool)
-		payload : RequestPayload
-		payload = { model, input, store: False, include: ["reasoning.encrypted_content"], reasoning: { effort: "medium" }, tools }
-		{
-			method: "POST",
-			url: "https://api.openai.com/v1/responses",
-			headers: [
-				{ name: "Authorization", value: "Bearer ${key}" },
-				{ name: "Content-Type", value: "application/json" },
-			],
-			body: Json.to_str(payload).to_utf8(),
-			timeout_ms: 60000,
-		}
-	}
-
-	function_tool : Tools.Definition -> FunctionTool
-	function_tool = |{ name, description, properties, required }| {
-		type: "function",
-		name,
-		description,
-		strict: True,
-		parameters: { type: "object", properties, required, additionalProperties: False },
-	}
-
-	send! : Str, Str, List(InputItem), List(Tools.Definition) => Try(List(Reply), Error)
-	send! = |key, model, input, definitions| {
-		http_response = Http.send!(request(key, model, input, definitions)).map_err(|error| TransportError(error))?
+	request! : RequestOptions(text, tools) => Try(List(Reply), Error) where [text.Json.Encodable([]), tools.Json.Encodable([])]
+	request! = |options| {
+		http_response = Http.send!(build_request(options)).map_err(|error| TransportError(error))?
 		decode(http_response.status, http_response.body)
 	}
 
@@ -158,14 +134,45 @@ OpenAI := [].{
 	}
 }
 
+build_request : OpenAI.RequestOptions(text, tools) -> Http.Request where [text.Json.Encodable([]), tools.Json.Encodable([])]
+build_request = |options| {
+	key = options.key
+	fields = [json_field("model", options.model), json_field("input", options.input), json_field("store", options.store)]
+		.concat(optional_field("text", options.?text))
+		.concat(optional_field("tools", options.?tools))
+		.concat(optional_field("include", options.?include))
+		.concat(optional_field("reasoning", options.?reasoning))
+	body = "{".concat(Str.join_with(fields, ",")).concat("}")
+	{
+		method: "POST",
+		url: "https://api.openai.com/v1/responses",
+		headers: [
+			{ name: "Authorization", value: "Bearer ${key}" },
+			{ name: "Content-Type", value: "application/json" },
+		],
+		body: body.to_utf8(),
+		timeout_ms: 60000,
+	}
+}
+
+json_field : Str, a -> Str where [a.Json.Encodable([])]
+json_field = |name, value| "${Json.to_str(name)}:${Json.to_str(value)}"
+
+optional_field : Str, Try(a, [MissingField]) -> List(Str) where [a.Json.Encodable([])]
+optional_field = |name, field| match field {
+	Ok(value) => [json_field(name, value)]
+	Err(MissingField) => []
+}
+
 expect {
-	messages = [{ role: "user", content: "Hello \"world\"\n🦜" }, { role: "assistant", content: "Hi" }]
-	input = messages.map(OpenAI.message_item)
-	request = OpenAI.request("test-key", "test-model", input, Tools.definitions)
-	body : Try(OpenAI.RequestPayload, _)
+	input = [OpenAI.message_item({ role: "user", content: "Hello \"world\"" })]
+	options : OpenAI.RequestOptions({}, {})
+	options = { key: "test-key", model: "test-model", input, store: False }
+	request = build_request(options)
+	body : Try({ model : Str, input : List(OpenAI.InputItem), store : Bool, key ?: Str }, _)
 	body = Json.parse(Str.from_utf8(request.body) ?? "")
-	payload_matches = match body {
-		Ok(payload) => payload.model == "test-model" and payload.input == input and payload.include == ["reasoning.encrypted_content"] and !payload.store and payload.reasoning.effort == "medium"
+	body_matches = match body {
+		Ok(value) => value.model == options.model and value.input == input and value.store == options.store and value.?key == Err(MissingField)
 		Err(_) => False
 	}
 	request.method == "POST" and
@@ -174,29 +181,22 @@ expect {
 				{ name: "Authorization", value: "Bearer test-key" },
 				{ name: "Content-Type", value: "application/json" },
 			] and
-				payload_matches
-}
-
-has_strict_schema : OpenAI.FunctionTool, List(Str) -> Bool
-has_strict_schema = |tool, required| {
-	is_function = tool.type == "function" and tool.strict
-	is_object = tool.parameters.type == "object" and !tool.parameters.additionalProperties
-	is_function and is_object and tool.parameters.required == required
+				body_matches
 }
 
 expect {
-	definition : Tools.Definition
-	definition = { name: "fixture", description: "A test tool", properties: { path: { type: "string" } }, required: ["path"] }
-	request = OpenAI.request("test-key", "test-model", [], [definition])
-	body : Try({ tools : List(OpenAI.FunctionTool) }, _)
-	body = Json.parse(Str.from_utf8(request.body) ?? "")
-	match body {
-		Ok({ tools: [tool] }) => {
-			matches_definition = tool.name == definition.name and tool.description == definition.description and tool.parameters.properties == definition.properties
-			matches_definition and has_strict_schema(tool, ["path"])
-		}
-		_ => False
+	options : OpenAI.RequestOptions({ format : { type : Str } }, List({ name : Str }))
+	options = {
+		key: "fixture-key",
+		model: "fixture-model",
+		input: [],
+		store: False,
+		text: { format: { type: "json_schema" } },
+		tools: [{ name: "fixture" }],
 	}
+	body : Try({ text : { format : { type : Str } }, tools : List({ name : Str }) }, _)
+	body = Json.parse(Str.from_utf8(build_request(options).body) ?? "")
+	body == Ok({ text: { format: { type: "json_schema" } }, tools: [{ name: "fixture" }] })
 }
 
 expect OpenAI.decode(200, "{\"id\":\"resp_test\",\"status\":\"completed\",\"incomplete_details\":null,\"output\":[{\"type\":\"reasoning\",\"summary\":[]},{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Hello \"},{\"type\":\"output_text\",\"text\":\"🦜\"}]}]}".to_utf8()) == Ok([Text("Hello 🦜")])
@@ -217,33 +217,28 @@ expect OpenAI.decode(200, "{\"status\":\"incomplete\",\"output\":[]}".to_utf8())
 
 expect OpenAI.decode(200, "{\"status\":\"completed\",\"output\":[]}".to_utf8()) == Ok([])
 
-expect OpenAI.decode(200, "{\"status\":\"completed\",\"output\":[{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"echo\",\"arguments\":\"{\\\"text\\\":\\\"hello\\\"}\"}]}".to_utf8()) == Ok([ToolCall({ call_id: "call_1", name: "echo", arguments: "{\"text\":\"hello\"}" })])
+expect OpenAI.decode(200, "{\"status\":\"completed\",\"output\":[{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"notes.txt\\\"}\"}]}".to_utf8()) == Ok([ToolCall({ call_id: "call_1", name: "read", arguments: "{\"path\":\"notes.txt\"}" })])
 
-expect OpenAI.decode(200, "{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"Checking\"}]},{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"echo\",\"arguments\":\"{}\"},{\"type\":\"function_call\",\"call_id\":\"call_2\",\"name\":\"echo\",\"arguments\":\"{}\"}]}".to_utf8()) == Ok([Text("Checking"), ToolCall({ call_id: "call_1", name: "echo", arguments: "{}" }), ToolCall({ call_id: "call_2", name: "echo", arguments: "{}" })])
+expect OpenAI.decode(200, "{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"Checking\"}]},{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"read\",\"arguments\":\"{}\"},{\"type\":\"function_call\",\"call_id\":\"call_2\",\"name\":\"read\",\"arguments\":\"{}\"}]}".to_utf8()) == Ok([Text("Checking"), ToolCall({ call_id: "call_1", name: "read", arguments: "{}" }), ToolCall({ call_id: "call_2", name: "read", arguments: "{}" })])
 
 expect {
-	response = "{\"status\":\"completed\",\"output\":[{\"type\":\"reasoning\",\"id\":\"rs_1\",\"encrypted_content\":\"opaque\",\"summary\":[]},{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"echo\",\"arguments\":\"{}\"}]}"
+	response = "{\"status\":\"completed\",\"output\":[{\"type\":\"reasoning\",\"id\":\"rs_1\",\"encrypted_content\":\"opaque\",\"summary\":[]},{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"read\",\"arguments\":\"{}\"}]}"
 	match OpenAI.decode(200, response.to_utf8()) {
 		Ok([Reasoning(reasoning), ToolCall(call)]) => {
 			items = [Reasoning(reasoning), ToolCall(call)].map(OpenAI.replay_item)
-			request = OpenAI.request("key", "model", items.append(OpenAI.tool_output(call.call_id, "echoed")), [])
-			payload : Try(OpenAI.RequestPayload, _)
-			payload = Json.parse(Str.from_utf8(request.body) ?? "")
+			input = items.append(OpenAI.tool_output(call.call_id, "file contents"))
 			expected : List(OpenAI.InputItem)
 			expected = [
 				{ type: "reasoning", id: "rs_1", encrypted_content: "opaque", summary: [] },
-				{ type: "function_call", call_id: "call_1", name: "echo", arguments: "{}" },
-				{ type: "function_call_output", call_id: "call_1", output: "echoed" },
+				{ type: "function_call", call_id: "call_1", name: "read", arguments: "{}" },
+				{ type: "function_call_output", call_id: "call_1", output: "file contents" },
 			]
-			match payload {
-				Ok(value) => value.input == expected
-				Err(_) => False
-			}
+			input == expected
 		}
 		_ => False
 	}
 }
 
-expect OpenAI.decode(200, "{\"status\":\"completed\",\"output\":[{\"type\":\"function_call\",\"name\":\"echo\",\"arguments\":\"{}\"}]}".to_utf8()) == Err(InvalidToolCall)
+expect OpenAI.decode(200, "{\"status\":\"completed\",\"output\":[{\"type\":\"function_call\",\"name\":\"read\",\"arguments\":\"{}\"}]}".to_utf8()) == Err(InvalidToolCall)
 
 expect OpenAI.decode(200, "{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"refusal\",\"refusal\":\"No\"}]}]}".to_utf8()) == Err(Refused)

@@ -9,7 +9,10 @@ fn main() {
         assert!(path.is_file(), "Missing {name}; run `just build` first");
     }
     for (bin, archive) in [("birdcage", "libapp.a"), ("birdcage-server", "libserver.a")] {
-        println!("cargo:rustc-link-arg-bin={bin}={}", build.join(archive).display());
+        println!(
+            "cargo:rustc-link-arg-bin={bin}={}",
+            build.join(archive).display()
+        );
     }
     // Roc's archive requires a non-PIE executable, not non-PIC dependencies.
     println!("cargo:rustc-link-arg=-no-pie");

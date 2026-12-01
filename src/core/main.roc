@@ -1,1 +1,1 @@
-package [Core] { pf: platform "../../platform/main.roc" }
+package [Core, RouterAgent] { pf: platform "../../platform/main.roc" }

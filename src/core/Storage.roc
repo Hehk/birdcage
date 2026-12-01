@@ -1,7 +1,11 @@
 import pf.Sqlite
 
 Storage := { db : Sqlite.Connection }.{
-	Error : [DatabaseFailed(Sqlite.Error), NotFound, UnexpectedRow]
+	Error : [DatabaseFailed(Sqlite.Error), NotFound, UnexpectedRow, InvalidMigration]
+	Message : { role : Str, content : Str }
+	ChatMessage : { role : Str, content : Str, session_id ?: Str }
+	Candidate : { id : Str, opening : Str, latest_outcome : Str }
+	Event : [Assistant(Str), ToolCall({ tool : Str, call_id : Str, arguments : Str }), ToolResult({ tool : Str, call_id : Str, content : Str })]
 
 	open! : Str => Try(Storage, Error)
 	open! = |path| {
@@ -21,15 +25,35 @@ Storage := { db : Sqlite.Connection }.{
 	add_session! : Storage, Str => Try({}, Error)
 	add_session! = |Storage.{ db }, id| execute!(db, "INSERT INTO worker_sessions (id) VALUES (?1)", [id])
 
-	start_turn! : Storage, Str, Str, Str => Try(Str, Error)
-	start_turn! = |Storage.{ db }, session, message, payload| transaction!(
+	QueuedInstruction : { session_id : Str, create_session : Bool, text : Str }
+
+	queue_route! : Storage, Str, Str, List(QueuedInstruction) => Try({}, Error)
+	queue_route! = |Storage.{ db }, message, reply, instructions| transaction!(
 		db,
 		|| {
-			source = insert_id!(db, "INSERT INTO chat_messages (role, content) VALUES ('user', ?1) RETURNING CAST(id AS TEXT)", [message])?
+			source = insert_id!(db, "INSERT INTO chat_events (role, content) VALUES ('user', ?1) RETURNING CAST(id AS TEXT)", [message])?
+			if !instructions.is_empty() {
+				route = insert_id!(db, "INSERT INTO router_events (source_chat_message_id) VALUES (?1) RETURNING CAST(id AS TEXT)", [source])?
+				for { session_id, create_session, text } in instructions {
+					if create_session {
+						execute!(db, "INSERT INTO worker_sessions (id) VALUES (?1)", [session_id])?
+					}
+					execute!(db, "INSERT INTO worker_session_events (session_id, kind, content, router_event_id) VALUES (?1, 'message_received', ?2, ?3)", [session_id, text, route])?
+				}
+			}
+			execute!(db, "INSERT INTO chat_events (role, content) VALUES ('assistant', ?1)", [reply])
+		},
+	)
+
+	start_turn! : Storage, Str, Str => Try(Str, Error)
+	start_turn! = |Storage.{ db }, session, message| transaction!(
+		db,
+		|| {
+			source = insert_id!(db, "INSERT INTO chat_events (role, content) VALUES ('user', ?1) RETURNING CAST(id AS TEXT)", [message])?
 			route = insert_id!(db, "INSERT INTO router_events (source_chat_message_id) VALUES (?1) RETURNING CAST(id AS TEXT)", [source])?
-			input = insert_id!(db, "INSERT INTO worker_session_events (session_id, payload, router_event_id) VALUES (?1, ?2, ?3) RETURNING CAST(event_id AS TEXT)", [session, payload, route])?
-			turn = insert_id!(db, "INSERT INTO worker_turns (session_id) VALUES (?1) RETURNING CAST(id AS TEXT)", [session])?
-			execute!(db, "INSERT INTO worker_turn_inputs (input_event_id, turn_id) VALUES (?1, ?2)", [input, turn])?
+			input = insert_id!(db, "INSERT INTO worker_session_events (session_id, kind, content, router_event_id) VALUES (?1, 'message_received', ?2, ?3) RETURNING CAST(event_id AS TEXT)", [session, message, route])?
+			turn = insert_id!(db, "INSERT INTO worker_session_events (session_id, kind) VALUES (?1, 'turn_started') RETURNING CAST(event_id AS TEXT)", [session])?
+			_ = insert_id!(db, "UPDATE worker_session_events SET turn_id = ?2 WHERE event_id = ?1 AND turn_id IS NULL RETURNING CAST(event_id AS TEXT)", [input, turn])?
 			Ok(turn)
 		},
 	)
@@ -38,26 +62,55 @@ Storage := { db : Sqlite.Connection }.{
 	record_turn_answer! = |Storage.{ db }, turn, answer| transaction!(
 		db,
 		|| {
-			outcome = insert_id!(db, "INSERT INTO worker_outcomes (turn_id, answer) VALUES (?1, ?2) RETURNING CAST(id AS TEXT)", [turn, answer])?
-			execute!(db, "INSERT INTO chat_messages (role, content, worker_outcome_id) VALUES ('assistant', ?1, ?2)", [answer, outcome])
+			outcome = insert_id!(db, "INSERT INTO worker_session_events (session_id, kind, turn_id, content) SELECT session_id, 'turn_finished', event_id, ?2 FROM worker_session_events WHERE event_id = ?1 AND kind = 'turn_started' RETURNING CAST(event_id AS TEXT)", [turn, answer])?
+			execute!(db, "INSERT INTO chat_events (role, content, worker_outcome_event_id) VALUES ('assistant', ?1, ?2)", [answer, outcome])
 		},
 	)
 
-	append_events! : Storage, Str, List(Str) => Try({}, Error)
-	append_events! = |Storage.{ db }, id, events| transaction!(
-		db,
-		|| {
-			require_session!(db, id)?
-			insert_events!(db, id, events)
-		},
-	)
-
-	load_events! : Storage, Str => Try(List(Str), Error)
-	load_events! = |Storage.{ db }, id| {
-		require_session!(db, id)?
-		# Keep queued inputs out of model context even if the schema changes.
-		query!(db, "SELECT payload FROM worker_session_events AS event WHERE session_id = ?1 AND (router_event_id IS NULL OR EXISTS (SELECT 1 FROM worker_turn_inputs WHERE input_event_id = event.event_id)) ORDER BY event_id", [id])
+	append_event! : Storage, Str, Event => Try({}, Error)
+	append_event! = |Storage.{ db }, id, event| match event {
+		Assistant(content) => execute!(db, "INSERT INTO worker_session_events (session_id, kind, content) VALUES (?1, 'assistant', ?2)", [id, content])
+		ToolCall({ tool, call_id, arguments }) => execute!(db, "INSERT INTO worker_session_events (session_id, kind, tool, call_id, arguments) VALUES (?1, 'tool_call', ?2, ?3, ?4)", [id, tool, call_id, arguments])
+		ToolResult({ tool, call_id, content }) => execute!(db, "INSERT INTO worker_session_events (session_id, kind, tool, call_id, content) VALUES (?1, 'tool_result', ?2, ?3, ?4)", [id, tool, call_id, content])
 	}
+
+	load_messages! : Storage, Str => Try(List(Message), Error)
+	load_messages! = |Storage.{ db }, id| {
+		require_session!(db, id)?
+		query_rows!(
+			db,
+			"SELECT kind, content FROM worker_session_events WHERE session_id = ?1 AND (kind IN ('user', 'assistant') OR (kind = 'message_received' AND turn_id IS NOT NULL)) ORDER BY event_id",
+			[id],
+			|statement| {
+				kind = column!(statement, 0)?
+				content = column!(statement, 1)?
+				Ok({
+					role: if kind == "assistant" {
+						"assistant"
+					} else {
+						"user"
+					},
+					content,
+				})
+			},
+		)
+	}
+
+	recent_chat! : Storage => Try(List(ChatMessage), Error)
+	recent_chat! = |Storage.{ db }| query_rows!(db, recent_chat_sql, [], read_chat!)
+
+	routing_candidates! : Storage => Try(List(Candidate), Error)
+	routing_candidates! = |Storage.{ db }| query_rows!(
+		db,
+		routing_candidates_sql,
+		[],
+		|statement| {
+			id = column!(statement, 0)?
+			opening = column!(statement, 1)?
+			latest_outcome = column!(statement, 2)?
+			Ok({ id, opening, latest_outcome })
+		},
+	)
 
 	list_sessions! : Storage => Try(List(Str), Error)
 	list_sessions! = |Storage.{ db }| query!(db, "SELECT id FROM worker_sessions", [])
@@ -65,50 +118,236 @@ Storage := { db : Sqlite.Connection }.{
 	error_message = |error| match error {
 		NotFound => "Session not found"
 		UnexpectedRow => "Unexpected SQLite row"
+		InvalidMigration => "Could not migrate existing session data"
 		DatabaseFailed(InvalidConnection) => "Invalid SQLite connection"
 		DatabaseFailed(InvalidStatement) => "Invalid SQLite statement"
 		DatabaseFailed(SqliteError({ code, detail })) => "SQLite ${Str.inspect(code)}: ${detail}"
 	}
 }
 
+read_chat! : Sqlite.Statement => Try(Storage.ChatMessage, Storage.Error)
+read_chat! = |statement| {
+	role = column!(statement, 0)?
+	content = column!(statement, 1)?
+	has_session = column!(statement, 2)?
+	if has_session == "1" {
+		session_id = column!(statement, 3)?
+		Ok({ role, content, session_id })
+	} else {
+		Ok({ role, content })
+	}
+}
+
+recent_chat_sql : Str
+recent_chat_sql = Str.join_with(
+	[
+		"WITH recent AS (SELECT * FROM chat_events ORDER BY id DESC LIMIT 20)",
+		"SELECT recent.role, substr(recent.content, 1, 2000), outcome.session_id IS NOT NULL, outcome.session_id",
+		"FROM recent",
+		"LEFT JOIN worker_session_events AS outcome ON outcome.event_id = recent.worker_outcome_event_id",
+		"ORDER BY recent.id",
+	],
+	"\n",
+)
+
+routing_candidates_sql : Str
+routing_candidates_sql = Str.join_with(
+	[
+		"SELECT session.id, substr(coalesce(first.content, ''), 1, 2000),",
+		"  substr(coalesce(outcome.content, last.content, ''), 1, 2000)",
+		"FROM worker_sessions AS session",
+		"LEFT JOIN worker_session_events AS outcome ON outcome.event_id = (",
+		"  SELECT event_id FROM worker_session_events WHERE session_id = session.id AND kind = 'turn_finished'",
+		"  ORDER BY event_id DESC LIMIT 1)",
+		"LEFT JOIN worker_session_events AS first ON first.event_id = (",
+		"  SELECT event.event_id FROM worker_session_events AS event WHERE event.session_id = session.id",
+		"  AND (event.kind = 'user' OR (event.kind = 'message_received' AND event.turn_id IS NOT NULL))",
+		"  ORDER BY event.event_id LIMIT 1)",
+		"LEFT JOIN worker_session_events AS last ON outcome.event_id IS NULL AND last.event_id = (",
+		"  SELECT event_id FROM worker_session_events WHERE session_id = session.id AND kind = 'assistant'",
+		"  ORDER BY event_id DESC LIMIT 1)",
+		"WHERE first.event_id IS NOT NULL",
+		"ORDER BY coalesce((SELECT max(event_id) FROM worker_session_events WHERE session_id = session.id), 0) DESC, session.id",
+		"LIMIT 20",
+	],
+	"\n",
+)
+
 initialize! : Sqlite.Connection => Try({}, Storage.Error)
 initialize! = |db| {
-	Sqlite.exec!(db, "PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 2000; PRAGMA journal_mode = WAL;").map_err(|error| DatabaseFailed(error))?
+	# Table rebuilds must not invalidate incoming references mid-migration.
+	Sqlite.exec!(db, "PRAGMA foreign_keys = OFF; PRAGMA busy_timeout = 2000; PRAGMA journal_mode = WAL;").map_err(|error| DatabaseFailed(error))?
 	transaction!(
 		db,
 		|| {
 			legacy = query!(db, "SELECT name FROM sqlite_schema WHERE type = 'table' AND name IN ('sessions', 'session_events')", [])?
+			# TODO: This migration bit ai wrote is cursed, refactor it to a real migration system
+
 			if !legacy.is_empty() {
 				Sqlite.exec!(db, "ALTER TABLE sessions RENAME TO worker_sessions; ALTER TABLE session_events RENAME TO worker_session_events;").map_err(|error| DatabaseFailed(error))?
+			}
+			legacy_chat = query!(db, "SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'chat_messages'", [])?
+			if !legacy_chat.is_empty() {
+				Sqlite.exec!(db, "ALTER TABLE chat_messages RENAME TO chat_events").map_err(|error| DatabaseFailed(error))?
 			}
 			Sqlite.exec!(db, schema).map_err(|error| DatabaseFailed(error))?
 			columns = query!(db, "SELECT name FROM pragma_table_info('worker_session_events') WHERE name = 'router_event_id'", [])?
 			if columns.is_empty() {
 				Sqlite.exec!(db, "ALTER TABLE worker_session_events ADD COLUMN router_event_id INTEGER REFERENCES router_events(id)").map_err(|error| DatabaseFailed(error))?
 			}
-			Ok({})
+			legacy_payload = query!(db, "SELECT name FROM pragma_table_info('worker_session_events') WHERE name = 'payload'", [])?
+			if !legacy_payload.is_empty() {
+				migrate_event_columns!(db)?
+			}
+			turn_column = query!(db, "SELECT name FROM pragma_table_info('worker_session_events') WHERE name = 'turn_id'", [])?
+			if turn_column.is_empty() {
+				Sqlite.exec!(db, "ALTER TABLE worker_session_events ADD COLUMN turn_id INTEGER REFERENCES worker_session_events(event_id)").map_err(|error| DatabaseFailed(error))?
+			}
+			old_outcomes = query!(db, "SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'worker_outcomes'", [])?
+			if !old_outcomes.is_empty() {
+				check_references!(db)?
+				Sqlite.exec!(db, migrate_outcomes).map_err(|error| DatabaseFailed(error))?
+			}
+			old_turns = query!(db, "SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'worker_turns'", [])?
+			if !old_turns.is_empty() {
+				Sqlite.exec!(db, migrate_turns).map_err(|error| DatabaseFailed(error))?
+				check_references!(db)?
+			}
+			Sqlite.exec!(db, event_indexes).map_err(|error| DatabaseFailed(error))
 		},
-	)
+	)?
+	Sqlite.exec!(db, "PRAGMA foreign_keys = ON").map_err(|error| DatabaseFailed(error))
 }
 
-# TODO: Revisit the split between worker events, turns, consumed inputs, and outcomes.
-# Prefer a simpler event table and let Roc interpret it if we can still prevent
-# double consumption and trace a visible reply back to its original message.
+check_references! : Sqlite.Connection => Try({}, Storage.Error)
+check_references! = |db| {
+	violations = query!(db, "SELECT 'violation' FROM pragma_foreign_key_check LIMIT 1", [])?
+	if violations.is_empty() {
+		Ok({})
+	} else {
+		Err(InvalidMigration)
+	}
+}
+
+migrate_outcomes : Str
+migrate_outcomes = Str.join_with(
+	[
+		"INSERT INTO worker_session_events (session_id, kind, turn_id, content)",
+		"  SELECT turn.session_id, 'turn_finished', outcome.turn_id, outcome.answer",
+		"  FROM worker_outcomes AS outcome JOIN worker_turns AS turn ON turn.id = outcome.turn_id ORDER BY outcome.id;",
+		chat_table_sql("chat_events_next"),
+		"INSERT INTO chat_events_next (id, role, content, worker_outcome_event_id)",
+		"  SELECT chat.id, chat.role, chat.content, event.event_id FROM chat_events AS chat",
+		"  LEFT JOIN worker_outcomes AS outcome ON outcome.id = chat.worker_outcome_id",
+		"  LEFT JOIN worker_session_events AS event ON event.turn_id = outcome.turn_id AND event.kind = 'turn_finished';",
+		"DROP TABLE chat_events;",
+		"ALTER TABLE chat_events_next RENAME TO chat_events;",
+		"DROP TABLE worker_outcomes;",
+	],
+	"\n",
+)
+
+chat_table_sql : Str -> Str
+chat_table_sql = |table| "CREATE TABLE IF NOT EXISTS ${table} (id INTEGER PRIMARY KEY, role TEXT NOT NULL, content TEXT NOT NULL, worker_outcome_event_id INTEGER UNIQUE REFERENCES worker_session_events(event_id)) STRICT;"
+
+LegacyEvent : { type ?: Str, role ?: Str, content ?: Str, output ?: Str, name ?: Str, call_id ?: Str, arguments ?: Str }
+
+migrate_event_columns! : Sqlite.Connection => Try({}, Storage.Error)
+migrate_event_columns! = |db| {
+	for definition in ["kind TEXT NOT NULL DEFAULT 'user'", "content TEXT", "tool TEXT", "call_id TEXT", "arguments TEXT"] {
+		Sqlite.exec!(db, "ALTER TABLE worker_session_events ADD COLUMN ${definition}").map_err(|error| DatabaseFailed(error))?
+	}
+	rows = query_rows!(
+		db,
+		"SELECT event_id, payload FROM worker_session_events",
+		[],
+		|statement| {
+			id = column!(statement, 0)?
+			payload = column!(statement, 1)?
+			Ok({ id, payload })
+		},
+	)?
+	for { id, payload } in rows {
+		parsed : Try(LegacyEvent, _)
+		parsed = Json.parse(payload)
+		event = parsed.map_err(|_| InvalidMigration)?
+		match event.?type {
+			Ok("tool_call") => {
+				tool = event.?name.map_err(|_| InvalidMigration)?
+				call_id = event.?call_id.map_err(|_| InvalidMigration)?
+				arguments = event.?arguments.map_err(|_| InvalidMigration)?
+				execute!(db, "UPDATE worker_session_events SET kind = 'tool_call', tool = ?2, call_id = ?3, arguments = ?4 WHERE event_id = ?1", [id, tool, call_id, arguments])?
+			}
+			Ok("tool_result") => {
+				tool = event.?name.map_err(|_| InvalidMigration)?
+				call_id = event.?call_id.map_err(|_| InvalidMigration)?
+				content = event.?output.map_err(|_| InvalidMigration)?
+				execute!(db, "UPDATE worker_session_events SET kind = 'tool_result', tool = ?2, call_id = ?3, content = ?4 WHERE event_id = ?1", [id, tool, call_id, content])?
+			}
+			kind_result => {
+				kind = match kind_result {
+					Ok("message_received") => "message_received"
+					Err(_) => event.?role.map_err(|_| InvalidMigration)?
+					_ => return Err(InvalidMigration)
+				}
+				content = event.?content.map_err(|_| InvalidMigration)?
+				execute!(db, "UPDATE worker_session_events SET kind = ?2, content = ?3 WHERE event_id = ?1", [id, kind, content])?
+			}
+		}
+	}
+	Sqlite.exec!(db, "ALTER TABLE worker_session_events DROP COLUMN payload").map_err(|error| DatabaseFailed(error))
+}
+
+migrate_turns : Str
+migrate_turns = Str.join_with(
+	[
+		event_table_sql("worker_session_events_next"),
+		"INSERT INTO worker_session_events_next (event_id, session_id, kind, content, tool, call_id, arguments, router_event_id, turn_id)",
+		"  SELECT event.event_id, event.session_id, event.kind, event.content, event.tool, event.call_id, event.arguments, event.router_event_id, coalesce(consumed.turn_id, event.turn_id)",
+		"  FROM worker_session_events AS event LEFT JOIN worker_turn_inputs AS consumed ON consumed.input_event_id = event.event_id;",
+		# Temporarily keep the old turn ID on each new start event to remap its links.
+		"INSERT INTO worker_session_events_next (session_id, kind, turn_id) SELECT session_id, 'turn_started', id FROM worker_turns ORDER BY id;",
+		"UPDATE worker_session_events_next AS event SET turn_id = started.event_id FROM worker_session_events_next AS started",
+		"  WHERE event.kind != 'turn_started' AND started.kind = 'turn_started' AND event.turn_id = started.turn_id;",
+		"UPDATE worker_session_events_next SET turn_id = NULL WHERE kind = 'turn_started';",
+		"DROP TABLE worker_turn_inputs;",
+		"DROP TABLE worker_session_events;",
+		"ALTER TABLE worker_session_events_next RENAME TO worker_session_events;",
+		"DROP TABLE worker_turns;",
+	],
+	"\n",
+)
+
+event_table_sql : Str -> Str
+event_table_sql = |table| Str.join_with(
+	[
+		"CREATE TABLE IF NOT EXISTS ${table} (",
+		"  event_id INTEGER PRIMARY KEY,",
+		"  session_id TEXT NOT NULL REFERENCES worker_sessions(id),",
+		"  kind TEXT NOT NULL, content TEXT, tool TEXT, call_id TEXT, arguments TEXT,",
+		"  router_event_id INTEGER REFERENCES router_events(id),",
+		"  turn_id INTEGER REFERENCES worker_session_events(event_id)",
+		") STRICT;",
+	],
+	"\n",
+)
+
+event_indexes : Str
+event_indexes = Str.join_with(
+	[
+		"CREATE INDEX IF NOT EXISTS session_event_order ON worker_session_events(session_id, event_id);",
+		"CREATE UNIQUE INDEX IF NOT EXISTS worker_terminal_event ON worker_session_events(turn_id) WHERE kind = 'turn_finished';",
+	],
+	"\n",
+)
+
 schema : Str
 schema = Str.join_with(
 	[
 		"CREATE TABLE IF NOT EXISTS worker_sessions (id TEXT PRIMARY KEY NOT NULL) STRICT;",
-		"CREATE TABLE IF NOT EXISTS worker_session_events (",
-		"  event_id INTEGER PRIMARY KEY,",
-		"  session_id TEXT NOT NULL REFERENCES worker_sessions(id),",
-		"  payload TEXT NOT NULL CHECK (json_valid(payload))",
-		") STRICT;",
-		"CREATE INDEX IF NOT EXISTS session_event_order ON worker_session_events(session_id, event_id);",
-		"CREATE TABLE IF NOT EXISTS worker_turns (id INTEGER PRIMARY KEY, session_id TEXT NOT NULL REFERENCES worker_sessions(id)) STRICT;",
-		"CREATE TABLE IF NOT EXISTS worker_turn_inputs (input_event_id INTEGER PRIMARY KEY REFERENCES worker_session_events(event_id), turn_id INTEGER NOT NULL REFERENCES worker_turns(id)) STRICT;",
-		"CREATE TABLE IF NOT EXISTS worker_outcomes (id INTEGER PRIMARY KEY, turn_id INTEGER NOT NULL UNIQUE REFERENCES worker_turns(id), answer TEXT NOT NULL) STRICT;",
-		"CREATE TABLE IF NOT EXISTS chat_messages (id INTEGER PRIMARY KEY, role TEXT NOT NULL, content TEXT NOT NULL, worker_outcome_id INTEGER UNIQUE REFERENCES worker_outcomes(id)) STRICT;",
-		"CREATE TABLE IF NOT EXISTS router_events (id INTEGER PRIMARY KEY, source_chat_message_id INTEGER NOT NULL UNIQUE REFERENCES chat_messages(id)) STRICT;",
+		event_table_sql("worker_session_events"),
+		chat_table_sql("chat_events"),
+		"CREATE TABLE IF NOT EXISTS router_events (id INTEGER PRIMARY KEY, source_chat_message_id INTEGER NOT NULL UNIQUE REFERENCES chat_events(id)) STRICT;",
 	],
 	"\n",
 )
@@ -171,7 +410,13 @@ execute! = |db, sql, params| with_statement!(
 )
 
 query! : Sqlite.Connection, Str, List(Str) => Try(List(Str), Storage.Error)
-query! = |db, sql, params| with_statement!(db, sql, params, |statement| rows!(statement, []))
+query! = |db, sql, params| query_rows!(db, sql, params, |statement| column!(statement, 0))
+
+query_rows! : Sqlite.Connection, Str, List(Str), (Sqlite.Statement => Try(a, Storage.Error)) => Try(List(a), Storage.Error)
+query_rows! = |db, sql, params, read_row!| with_statement!(db, sql, params, |statement| rows!(statement, read_row!, []))
+
+column! : Sqlite.Statement, I32 => Try(Str, Storage.Error)
+column! = |statement, index| Sqlite.column_text!(statement, index).map_err(|error| DatabaseFailed(error))
 
 insert_id! : Sqlite.Connection, Str, List(Str) => Try(Str, Storage.Error)
 insert_id! = |db, sql, params| match query!(db, sql, params)? {
@@ -179,14 +424,14 @@ insert_id! = |db, sql, params| match query!(db, sql, params)? {
 	_ => Err(UnexpectedRow)
 }
 
-rows! : Sqlite.Statement, List(Str) => Try(List(Str), Storage.Error)
-rows! = |statement, rows| {
+rows! : Sqlite.Statement, (Sqlite.Statement => Try(a, Storage.Error)), List(a) => Try(List(a), Storage.Error)
+rows! = |statement, read_row!, rows| {
 	step = Sqlite.step!(statement).map_err(|error| DatabaseFailed(error))?
 	match step {
 		Done => Ok(rows)
 		Row => {
-			text = Sqlite.column_text!(statement, 0).map_err(|error| DatabaseFailed(error))?
-			rows!(statement, rows.append(text))
+			row = read_row!(statement)?
+			rows!(statement, read_row!, rows.append(row))
 		}
 	}
 }
@@ -199,12 +444,4 @@ require_session! = |db, id| {
 	} else {
 		Ok({})
 	}
-}
-
-insert_events! : Sqlite.Connection, Str, List(Str) => Try({}, Storage.Error)
-insert_events! = |db, id, events| {
-	for event in events {
-		execute!(db, "INSERT INTO worker_session_events (session_id, payload) VALUES (?1, ?2)", [id, event])?
-	}
-	Ok({})
 }

@@ -5,12 +5,13 @@ import pf.Stderr
 import pf.Stdout
 import core.Core
 
-parse_message_args : List(Str) -> Try({ message : Str, session : Core.SessionTarget }, [InvalidMessageArgs])
+parse_message_args : List(Str) -> Try({ message : Str, session : [Route, Existing(Str)] }, [InvalidMessageArgs])
 parse_message_args = |args| match args {
+	# TODO this parser is cursed because it scales with the permutations of options...
 	["--session", id, message] => Ok({ message, session: Existing(id) })
 	[message, "--session", id] => Ok({ message, session: Existing(id) })
 	["--session"] => Err(InvalidMessageArgs)
-	[message] => Ok({ message, session: New })
+	[message] => Ok({ message, session: Route })
 	_ => Err(InvalidMessageArgs)
 }
 
@@ -31,12 +32,17 @@ handle_message! = |args| {
 		return Err("OPENAI_API_KEY is empty")
 	}
 	storage = Core.open_storage!()?
-	result = Core.message!(storage, key, parsed.session, parsed.message, |_reply| {})
+	result = match parsed.session {
+		Route => Core.message!(storage, key, parsed.message)
+		Existing(id) => match Core.message_session!(storage, key, id, parsed.message, |_reply| {}) {
+			Ok({ answer, id: session_id }) => Ok("${answer}\nsession_id: ${session_id}")
+			Err(error) => Err(error)
+		}
+	}
 	closed = Core.close_storage!(storage)
-	{ id, answer } = result?
+	reply = result?
 	closed?
-	Stdout.line!(answer)
-	Stdout.line!("session_id: ${id}")
+	Stdout.line!(reply)
 	Ok({})
 }
 

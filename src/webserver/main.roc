@@ -5,19 +5,19 @@ import pf.HttpServer
 import pf.Stderr
 import core.Core
 
-decode_message : Str -> Try({ message : Str, session : Core.SessionTarget }, [InvalidMessage])
+decode_message : Str -> Try({ message : Str, session : [Route, Existing(Str)] }, [InvalidMessage])
 decode_message = |body| {
 	parsed : Try({ message : Str, session_id ?: Str }, _)
 	parsed = Json.parse(body)
 	request = parsed.map_err(|_| InvalidMessage)?
 	session = match request.?session_id {
 		Ok(id) => Existing(id)
-		Err(_) => New
+		Err(_) => Route
 	}
 	Ok({ message: request.message, session })
 }
 
-expect decode_message("{\"message\":\"hello\"}") == Ok({ message: "hello", session: New })
+expect decode_message("{\"message\":\"hello\"}") == Ok({ message: "hello", session: Route })
 expect decode_message("{\"message\":\"hello\",\"session_id\":\"abc\"}") == Ok({ message: "hello", session: Existing("abc") })
 expect decode_message("{\"message\":\"hello\",\"session_id\":42}") == Err(InvalidMessage)
 
@@ -50,8 +50,30 @@ message_response! = |storage, token, request| {
 	if key.is_empty() {
 		return { status: 503, body: "OPENAI_API_KEY is not configured" }
 	}
-	match Core.message!(storage, key, parsed.session, parsed.message, |_reply| {}) {
-		Ok({ id, answer: _ }) => HttpServer.text(Json.to_str({ session_id: id }))
+	result = match parsed.session {
+		Route => match Core.message!(storage, key, parsed.message) {
+			Ok(reply) => Ok(
+				Json.to_str(
+					{
+						reply
+					},
+				),
+			)
+			Err(detail) => Err(detail)
+		}
+		Existing(id) => match Core.message_session!(storage, key, id, parsed.message, |_reply| {}) {
+			Ok({ id: session_id, answer: _ }) => Ok(
+				Json.to_str(
+					{
+						session_id
+					},
+				),
+			)
+			Err(detail) => Err(detail)
+		}
+	}
+	match result {
+		Ok(body) => HttpServer.text(body)
 		Err(detail) => {
 			Stderr.line!("Message failed: ${detail}")
 			{ status: 500, body: "Message failed" }

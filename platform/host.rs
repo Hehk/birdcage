@@ -5,10 +5,10 @@ mod abi;
 mod env;
 mod files;
 mod http;
+mod http_server;
 mod process;
 mod random;
 mod sqlite;
-mod http_server;
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;

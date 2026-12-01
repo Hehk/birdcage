@@ -12,7 +12,16 @@ WorkerAgent := [].{
 
 	live : Str -> Effects
 	live = |key| {
-		model: |input| OpenAI.send!(key, "gpt-6.2-sol", input, Tools.definitions),
+		model: |input| OpenAI.request!({
+			key,
+			model: "gpt-6.2-sol",
+			input,
+			store: False,
+			text: { format: { type: "text" } },
+			include: ["reasoning.encrypted_content"],
+			reasoning: { effort: "medium" },
+			tools: Tools.definitions.map(function_tool),
+		}),
 		tool: Tools.run!,
 	}
 
@@ -21,6 +30,17 @@ WorkerAgent := [].{
 		input = conversation.messages.map(OpenAI.message_item)
 		run_round!(storage, conversation, effects, input, on_reply!)
 	}
+}
+
+FunctionTool : { type : Str, name : Str, description : Str, strict : Bool, parameters : { type : Str, properties : Tools.Properties, required : List(Str), additionalProperties : Bool } }
+
+function_tool : Tools.Definition -> FunctionTool
+function_tool = |{ name, description, properties, required }| {
+	type: "function",
+	name,
+	description,
+	strict: True,
+	parameters: { type: "object", properties, required, additionalProperties: False },
 }
 
 run_round! : Storage, Session.Conversation, WorkerAgent.Effects, List(OpenAI.InputItem), WorkerAgent.OnReply => Try(Str, Str)
