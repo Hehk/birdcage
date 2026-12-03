@@ -7,6 +7,21 @@
     devShells.x86_64-linux.default =
       let
         pkgs = nixpkgs.legacyPackages.x86_64-linux;
+        zig = pkgs.stdenvNoCC.mkDerivation rec {
+          pname = "zig";
+          version = "0.17.1";
+          src = pkgs.fetchurl {
+            url = "https://ziglang.org/download/${version}/zig-x86_64-linux-${version}.tar.xz";
+            hash = "sha256-NYGGPjy8/Q/ODvxoLOfp6T2pZmipd3kdNWom0qfpsXo=";
+          };
+          patches = [ ./scripts/zig-0.17.1-uring.patch ];
+          dontStrip = true;
+          installPhase = ''
+            mkdir -p $out/bin $out/lib
+            cp zig $out/bin/
+            cp -r lib $out/lib/zig
+          '';
+        };
         smolvm = pkgs.stdenvNoCC.mkDerivation rec {
           pname = "smolvm";
           version = "1.37.6";
@@ -29,10 +44,9 @@
       pkgs.mkShell {
         packages = with pkgs; [
           smolvm
-          zig_0_15
+          zig
           pkg-config
           sqlite
-          libevent
           python3
           just
           curl

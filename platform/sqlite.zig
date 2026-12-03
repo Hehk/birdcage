@@ -1,7 +1,7 @@
 const std = @import("std");
 const h = @import("common.zig");
 const abi = h.abi;
-const c = @cImport(@cInclude("sqlite3.h"));
+const c = @import("native");
 const Unit = abi.SqliteCloseResult;
 const Id = abi.SqliteOpenResult;
 const Stmt = struct { ptr: *c.sqlite3_stmt, row: bool = false };

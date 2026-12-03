@@ -1,11 +1,13 @@
 const std = @import("std");
 pub const abi = @import("abi");
+pub var io: std.Io = undefined;
+pub var environ: std.process.Environ = undefined;
 pub const A = std.heap.c_allocator;
 pub const Str = abi.RocStr;
 pub const Strings = abi.RocList(Str);
 pub const Bytes = abi.RocListWith(u8, false);
 fn stderr(_: ?*anyopaque, bytes: []const u8) void {
-    std.fs.File.stderr().writeAll(bytes) catch {};
+    std.Io.File.stderr().writeStreamingAll(io, bytes) catch {};
 }
 fn fatal(_: ?*anyopaque) noreturn {
     std.process.exit(1);
@@ -23,5 +25,5 @@ pub fn fail(comptime T: type, value: anytype) T {
 }
 pub fn cstr(s: []const u8) ![:0]u8 {
     if (std.mem.indexOfScalar(u8, s, 0) != null) return error.EmbeddedNul;
-    return A.dupeZ(u8, s);
+    return A.dupeSentinel(u8, s, 0);
 }

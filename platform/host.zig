@@ -1,7 +1,7 @@
 const std = @import("std");
 const h = @import("common.zig");
 const task = @import("task.zig");
-const c = task.c;
+
 const abi = h.abi;
 comptime {
     _ = @import("sqlite.zig");
@@ -17,12 +17,21 @@ export fn main(argc: c_int, argv: [*][*:0]u8) c_int {
         std.debug.print("Arguments must be valid UTF-8\n", .{});
         return 2;
     };
-    task.base = c.event_base_new() orelse return 1;
-    defer c.event_base_free(task.base);
+    var evented: std.Io.Evented = undefined;
+    h.environ = .{ .block = .{ .slice = std.mem.span(std.c.environ) } };
+    evented.init(h.A, .{ .thread_limit = 0, .environ = h.environ }) catch |e| {
+        std.debug.print("Cannot initialize io_uring: {t}\n", .{e});
+        return 1;
+    };
+    defer evented.deinit();
+    h.io = evented.io();
+    const net = @import("network.zig");
+    net.pool = .init(h.A, .{ .environ = h.environ, .concurrent_limit = .limited(64) });
+    defer net.pool.deinit();
     const list = h.Strings.allocate(args.len, &h.host);
     for (args, 0..) |arg, i| list.elements_ptr.?[i] = h.str(std.mem.span(arg));
     const status = abi.roc_main(list);
-    if (c.event_base_dispatch(task.base) < 0) return 1;
+    task.group.await(h.io) catch unreachable;
     return exit_code orelse status;
 }
 export fn roc_alloc(len: usize, alignment: usize) *anyopaque {
@@ -47,10 +56,13 @@ export fn roc_crashed(p: [*]const u8, len: usize) noreturn {
 export fn roc_exit_code(code: i32) void {
     exit_code = code;
 }
-fn line(file: std.fs.File, s: h.Str) void {
+var line_lock: std.Io.Mutex = .init;
+fn line(file: std.Io.File, s: h.Str) void {
     defer s.decref(&h.host);
-    file.writeAll(s.asSlice()) catch std.process.exit(1);
-    file.writeAll("\n") catch std.process.exit(1);
+    line_lock.lockUncancelable(h.io);
+    defer line_lock.unlock(h.io);
+    file.writeStreamingAll(h.io, s.asSlice()) catch std.process.exit(1);
+    file.writeStreamingAll(h.io, "\n") catch std.process.exit(1);
 }
 export fn roc_stdout_line(s: h.Str) void {
     line(.stdout(), s);
@@ -60,12 +72,15 @@ export fn roc_stderr_line(s: h.Str) void {
 }
 export fn roc_env_var(name: h.Str) abi.EnvVarResult {
     defer name.decref(&h.host);
-    const s = std.posix.getenv(name.asSlice()) orelse return h.fail(abi.EnvVarResult, .not_found);
+    const s = h.environ.getPosix(name.asSlice()) orelse return h.fail(abi.EnvVarResult, .not_found);
     if (!std.unicode.utf8ValidateSlice(s)) return h.fail(abi.EnvVarResult, .invalid_unicode);
     return h.ok(abi.EnvVarResult, h.str(s));
 }
 export fn roc_random_bytes(len: u8) abi.RandomBytesResult {
     const bytes = h.Bytes.allocate(len, &h.host);
-    if (bytes.elements_ptr) |ptr| std.crypto.random.bytes(ptr[0..len]);
+    if (bytes.elements_ptr) |ptr| h.io.randomSecure(ptr[0..len]) catch |e| {
+        bytes.decref(&h.host);
+        return h.fail(abi.RandomBytesResult, h.str(@errorName(e)));
+    };
     return h.ok(abi.RandomBytesResult, bytes);
 }

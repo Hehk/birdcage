@@ -1,15 +1,6 @@
 const std = @import("std");
 const h = @import("common.zig");
-const c = @cImport({
-    @cInclude("fcntl.h");
-    @cInclude("unistd.h");
-    @cInclude("stdio.h");
-    @cInclude("sys/syscall.h");
-    @cInclude("sys/stat.h");
-    @cInclude("linux/openat2.h");
-    @cInclude("errno.h");
-    @cInclude("string.h");
-});
+const c = @import("native");
 const Unit = h.abi.FileAppendResult;
 const Text = h.abi.FileReadResult;
 const Names = h.abi.FileList_filesResult;
@@ -34,7 +25,7 @@ fn failed(comptime T: type, e: anyerror) T {
             error.FileNotFound => .not_found,
             error.AccessDenied => .permission_denied,
             error.InvalidPath, error.EmbeddedNul => .invalid_input,
-            error.FileTooBig, error.InvalidUtf8 => .invalid_data,
+            error.StreamTooLong, error.InvalidUtf8 => .invalid_data,
             else => .other,
         },
     };
@@ -44,13 +35,15 @@ fn failed(comptime T: type, e: anyerror) T {
         .detail = h.str(if (code != 0) std.mem.span(c.strerror(code)) else @errorName(e)),
     });
 }
-fn open(path: []const u8, flags: c_int, mode: c_uint) !std.fs.File {
+fn open(path: []const u8, flags: c_int, mode: c_uint) !std.Io.File {
     const z = try h.cstr(path);
     defer h.A.free(z);
-    return .{ .handle = try checked(c.open(z, flags | c.O_CLOEXEC, mode)) };
+    return .{ .flags = .{ .nonblocking = false }, .handle = try checked(c.open(z, flags | c.O_CLOEXEC, mode)) };
 }
-fn readFile(f: std.fs.File, max: usize) !h.Str {
-    const bytes = try f.readToEndAlloc(h.A, max);
+fn readFile(f: std.Io.File, max: usize) !h.Str {
+    var buffer: [4096]u8 = undefined;
+    var reader = f.readerStreaming(h.io, &buffer);
+    const bytes = try reader.interface.allocRemaining(h.A, .limited(max));
     defer h.A.free(bytes);
     if (!std.unicode.utf8ValidateSlice(bytes)) return error.InvalidUtf8;
     return h.str(bytes);
@@ -58,15 +51,15 @@ fn readFile(f: std.fs.File, max: usize) !h.Str {
 export fn roc_file_read(p: h.Str) Text {
     defer p.decref(&h.host);
     const f = open(p.asSlice(), c.O_RDONLY, 0) catch |e| return failed(Text, e);
-    defer f.close();
+    defer f.close(h.io);
     return h.ok(Text, readFile(f, std.math.maxInt(usize)) catch |e| return failed(Text, e));
 }
 fn write(p: h.Str, s: h.Str, flags: c_int, mode: c_uint) Unit {
     defer p.decref(&h.host);
     defer s.decref(&h.host);
     const f = open(p.asSlice(), flags | c.O_WRONLY, mode) catch |e| return failed(Unit, e);
-    defer f.close();
-    f.writeAll(s.asSlice()) catch |e| return failed(Unit, e);
+    defer f.close(h.io);
+    f.writeStreamingAll(h.io, s.asSlice()) catch |e| return failed(Unit, e);
     return h.ok(Unit, .{});
 }
 export fn roc_file_write(p: h.Str, s: h.Str) Unit {
@@ -88,7 +81,7 @@ fn mkdirs(path: []const u8) !void {
                 _ = try checked(@as(c_int, -1));
             }
             const f = try open(prefix, dir_flags, 0);
-            f.close();
+            f.close(h.io);
         }
     }
 }
@@ -100,21 +93,21 @@ export fn roc_file_create_dir_all(p: h.Str) Unit {
 export fn roc_file_directory_path(p: h.Str) Text {
     defer p.decref(&h.host);
     const f = open(p.asSlice(), dir_flags | c.O_NOFOLLOW, 0) catch |e| return failed(Text, e);
-    defer f.close();
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
-    const path = std.os.getFdPath(f.handle, &buf) catch |e| return failed(Text, e);
+    defer f.close(h.io);
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = buf[0..(f.realPath(h.io, &buf) catch |e| return failed(Text, e))];
     if (!std.unicode.utf8ValidateSlice(path)) return failed(Text, error.InvalidUtf8);
     return h.ok(Text, h.str(path));
 }
-fn list(path: []const u8, kind: std.fs.File.Kind) !h.Strings {
+fn list(path: []const u8, kind: std.Io.File.Kind) !h.Strings {
     const f = try open(path, dir_flags, 0);
-    defer f.close();
-    const d: std.fs.Dir = .{ .fd = f.handle };
+    defer f.close(h.io);
+    const d: std.Io.Dir = .{ .handle = f.handle };
     var it = d.iterate();
     var names: std.ArrayList(h.Str) = .empty;
     defer names.deinit(h.A);
     errdefer for (names.items) |s| s.decref(&h.host);
-    while (try it.next()) |entry| {
+    while (try it.next(h.io)) |entry| {
         if (entry.kind == kind and std.unicode.utf8ValidateSlice(entry.name)) {
             try names.ensureUnusedCapacity(h.A, 1);
             names.appendAssumeCapacity(h.str(entry.name));
@@ -122,7 +115,7 @@ fn list(path: []const u8, kind: std.fs.File.Kind) !h.Strings {
     }
     return h.Strings.fromSlice(names.items, &h.host);
 }
-fn entries(p: h.Str, kind: std.fs.File.Kind) Names {
+fn entries(p: h.Str, kind: std.Io.File.Kind) Names {
     defer p.decref(&h.host);
     return h.ok(Names, list(p.asSlice(), kind) catch |e| return failed(Names, e));
 }
@@ -137,19 +130,19 @@ fn relative(p: []const u8) !void {
     var it = std.mem.tokenizeScalar(u8, p, '/');
     while (it.next()) |part| if (std.mem.eql(u8, part, "..")) return error.InvalidPath;
 }
-fn beneath(dir: c_int, path: []const u8, flags: c_int) !std.fs.File {
+fn beneath(dir: c_int, path: []const u8, flags: c_int) !std.Io.File {
     const z = try h.cstr(path);
     defer h.A.free(z);
     const how = c.struct_open_how{ .flags = @intCast(flags), .resolve = c.RESOLVE_BENEATH | c.RESOLVE_NO_SYMLINKS | c.RESOLVE_NO_XDEV };
-    return .{ .handle = @intCast(try checked(c.syscall(c.SYS_openat2, @as(c_long, dir), z.ptr, &how, @as(usize, @sizeOf(@TypeOf(how)))))) };
+    return .{ .flags = .{ .nonblocking = flags & c.O_NONBLOCK != 0 }, .handle = @intCast(try checked(c.syscall(c.SYS_openat2, @as(c_long, dir), z.ptr, &how, @as(usize, @sizeOf(@TypeOf(how)))))) };
 }
 fn readBeneath(root: []const u8, path: []const u8) !h.Str {
     try relative(path);
     const dir = try open(root, dir_flags | c.O_NOFOLLOW, 0);
-    defer dir.close();
+    defer dir.close(h.io);
     const f = try beneath(dir.handle, path, c.O_RDONLY | c.O_CLOEXEC | c.O_NONBLOCK);
-    defer f.close();
-    if ((try f.stat()).kind != .file) return error.InvalidPath;
+    defer f.close(h.io);
+    if ((try f.stat(h.io)).kind != .file) return error.InvalidPath;
     return readFile(f, 64 * 1024);
 }
 export fn roc_file_read_beneath(root: h.Str, p: h.Str) Text {
@@ -161,9 +154,9 @@ fn writeBeneath(root: []const u8, path: []const u8, s: []const u8) !void {
     try relative(path);
     if (path[path.len - 1] == '/' or std.mem.eql(u8, std.fs.path.basename(path), ".")) return error.InvalidPath;
     const dir = try open(root, dir_flags | c.O_NOFOLLOW, 0);
-    defer dir.close();
+    defer dir.close(h.io);
     const parent = try beneath(dir.handle, std.fs.path.dirname(path) orelse ".", dir_flags);
-    defer parent.close();
+    defer parent.close(h.io);
     const name = try h.cstr(std.fs.path.basename(path));
     defer h.A.free(name);
     var st: c.struct_stat = undefined;
@@ -173,11 +166,13 @@ fn writeBeneath(root: []const u8, path: []const u8, s: []const u8) !void {
         _ = try checked(@as(c_int, -1));
     }
     var buf: [64]u8 = undefined;
-    const tmp = try std.fmt.bufPrintZ(&buf, ".birdcage-write-{x}", .{std.crypto.random.int(u128)});
-    const f = std.fs.File{ .handle = try checked(c.openat(parent.handle, tmp, c.O_WRONLY | c.O_CLOEXEC | c.O_CREAT | c.O_EXCL, @as(c_uint, 0o600))) };
-    defer f.close();
+    var nonce: [16]u8 = undefined;
+    try h.io.randomSecure(&nonce);
+    const tmp = try std.fmt.bufPrintSentinel(&buf, ".birdcage-write-{x}", .{@as(u128, @bitCast(nonce))}, 0);
+    const f = std.Io.File{ .flags = .{ .nonblocking = false }, .handle = try checked(c.openat(parent.handle, tmp, c.O_WRONLY | c.O_CLOEXEC | c.O_CREAT | c.O_EXCL, @as(c_uint, 0o600))) };
+    defer f.close(h.io);
     errdefer _ = c.unlinkat(parent.handle, tmp, 0);
-    try f.writeAll(s);
+    try f.writeStreamingAll(h.io, s);
     _ = try checked(c.renameat(parent.handle, tmp, parent.handle, name));
 }
 export fn roc_file_write_beneath(root: h.Str, p: h.Str, s: h.Str) Unit {
