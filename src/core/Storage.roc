@@ -56,23 +56,15 @@ Storage := { db : Sqlite.Connection }.{
 		},
 	)
 
-	pending_messages! : Storage => Try(List({ id : Str, content : Str }), Error)
-	pending_messages! = |Storage.{ db }| query_rows!(
-		db,
-		"SELECT id, content FROM chat_events WHERE role = 'user' AND routed = 0 ORDER BY id LIMIT 10",
-		[],
-		|statement| {
-			id = column!(statement, 0)?
-			content = column!(statement, 1)?
-			Ok({ id, content })
-		},
-	)
+	recoverable_sources! = |Storage.{ db }| query!(db, "SELECT id FROM chat_events WHERE role = 'user' AND routed = 0 UNION SELECT source_chat_event_id FROM worker_session_events WHERE kind = 'message_received' AND turn_id IS NULL AND source_chat_event_id IS NOT NULL ORDER BY 1", [])
 
-	queued_inputs! : Storage => Try(List(QueuedInput), Error)
-	queued_inputs! = |Storage.{ db }| query_rows!(
+	unrouted_content! = |Storage.{ db }, source| query!(db, "SELECT content FROM chat_events WHERE role = 'user' AND routed = 0 AND id = ?1", [source])
+
+	source_inputs! : Storage, Str => Try(List(QueuedInput), Error)
+	source_inputs! = |Storage.{ db }, source| query_rows!(
 		db,
-		"SELECT session_id, event_id FROM worker_session_events WHERE kind = 'message_received' AND turn_id IS NULL AND source_chat_event_id IS NOT NULL ORDER BY event_id LIMIT 10",
-		[],
+		"SELECT session_id, event_id FROM worker_session_events WHERE kind = 'message_received' AND turn_id IS NULL AND source_chat_event_id = ?1 ORDER BY event_id",
+		[source],
 		|statement| {
 			session_id = column!(statement, 0)?
 			event_id = column!(statement, 1)?

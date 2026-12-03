@@ -1,4 +1,5 @@
 """Opt-in load case for the real webserver (it currently binds port 3000)."""
+from model_stub import model
 from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPConnection
 import json
@@ -10,6 +11,12 @@ import time
 
 
 def exercise(build, env, seed):
+    with model() as (config, routes, release):
+        return exercise_server(build, {**env, **config, 'XDG_STATE_HOME': str(Path(env['HOME'])/'web')},
+                               seed, routes, release)
+
+
+def exercise_server(build, env, seed, routes, release):
     messages = [f'web-{seed}-{i}' for i in range(12)]
     token = 'local-stress-token'
 
@@ -43,6 +50,15 @@ def exercise(build, env, seed):
                 slow.sendall(b'POST /message HTTP/1.1\r\nHost: localhost\r\nContent-Length: 16\r\n\r\n{')
                 with ThreadPoolExecutor(max_workers=6) as pool:
                     ack = list(pool.map(pair, messages))
+                assert sorted(routes.get(timeout=3) for _ in messages) == sorted(messages)
+                release.set()
+                db, = Path(env['XDG_STATE_HOME']).rglob('sessions.sqlite3')
+                end = time.monotonic() + 4
+                with sqlite3.connect(db) as conn:
+                    while conn.execute("SELECT count(*) FROM chat_events WHERE role='assistant'").fetchone()[0] < len(messages):
+                        assert time.monotonic() < end
+                        time.sleep(.01)
+                    assert sorted(r[0] for r in conn.execute("SELECT content FROM chat_events WHERE role='assistant'")) == sorted('clarify ' + m for m in messages)
         finally:
             proc.terminate()
             try:
@@ -52,6 +68,6 @@ def exercise(build, env, seed):
                 proc.wait()
     db, = Path(env['XDG_STATE_HOME']).rglob('sessions.sqlite3')
     with sqlite3.connect(db) as conn:
-        rows = conn.execute("SELECT id, content FROM chat_events WHERE role='user' AND routed=0 AND content LIKE 'web-%'").fetchall()
+        rows = conn.execute("SELECT id, content FROM chat_events WHERE role='user' AND routed=1 AND content LIKE 'web-%'").fetchall()
         assert sorted(rows) == sorted(ack), (rows, ack)
     return len(ack)

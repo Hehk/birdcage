@@ -37,7 +37,7 @@ expect authorize("local-token", "Bearer local-token") == Ok({})
 expect authorize("local-token", "") == Err(Unauthorized)
 expect authorize("", "Bearer ") == Err(TokenNotConfigured)
 
-message_response! = |storage, token, request| {
+message_response! = |storage, token, key, request| {
 	match authorize(token, request.authorization) {
 		Ok({}) => {}
 		Err(TokenNotConfigured) => return { status: 503, body: "BIRDCAGE_API_TOKEN is not configured" }
@@ -47,41 +47,33 @@ message_response! = |storage, token, request| {
 		Ok(value) => value
 		Err(InvalidMessage) => return { status: 400, body: "Expected a JSON object with a message string and optional session_id string" }
 	}
-	result = match parsed.session {
-		Route => Core.submit_message!(storage, parsed.message)
-		Existing(id) => match Core.submit_session_message!(storage, id, parsed.message) {
-			Ok(event_id) => Ok(event_id)
-			Err(UnknownSession) => return { status: 404, body: "Session not found" }
-			Err(SubmitFailed(detail)) => Err(detail)
-		}
+	if key.is_empty() {
+		return { status: 503, body: "OPENAI_API_KEY is not configured" }
 	}
+	result = Task.after!(
+		|| match parsed.session {
+			Route => Core.submit_message!(storage, parsed.message).map_err(|detail| SubmitFailed(detail))
+			Existing(id) => Core.submit_session_message!(storage, id, parsed.message)
+		},
+		|id| process!(key, id),
+	)
 	match result {
 		Ok(event_id) => { status: 202, body: Json.to_str({ chat_event_id: event_id }) }
-		Err(detail) => {
+		Err(Rejected(_)) => { status: 503, body: "Background queue unavailable" }
+		Err(PrepareFailed(UnknownSession)) => { status: 404, body: "Session not found" }
+		Err(PrepareFailed(SubmitFailed(detail))) => {
 			Stderr.line!("Message failed: ${detail}")
 			{ status: 500, body: "Message failed" }
 		}
 	}
 }
 
-coordinator! : Str => {}
-coordinator! = |key| {
-	storage = match Core.open_storage!() {
-		Ok(value) => value
-		Err(detail) => {
-			Stderr.line!("Coordinator: ${detail}")
-			return {}
-		}
+process! = |key, id| {
+	match Core.with_storage!(|storage| Core.process_message!(storage, key, id)) {
+		Ok(Ok({})) => {}
+		Ok(Err(detail)) => Stderr.line!("Message ${id}: ${detail}")
+		Err(detail) => Stderr.line!("Message ${id}: ${detail}")
 	}
-	while !key.is_empty() {
-		match Core.process_pending!(storage, key) {
-			Ok({}) => {}
-			Err(detail) => Stderr.line!("Coordinator: ${detail}")
-		}
-		Task.sleep!(250)
-	}
-	_ = Core.close_storage!(storage)
-	{}
 }
 
 with_db! = |action!| match Core.with_storage!(action!) {
@@ -101,8 +93,21 @@ main! = |_args| {
 			return 1
 		}
 	}
+	key = Env.var!("OPENAI_API_KEY") ?? ""
+	recover = if key.is_empty() {
+		Ok([])
+	} else {
+		Core.recoverable_sources!(storage)
+	}
 	match Core.close_storage!(storage) {
 		Ok({}) => {}
+		Err(detail) => {
+			Stderr.line!(detail)
+			return 1
+		}
+	}
+	pending = match recover {
+		Ok(ids) => ids
 		Err(detail) => {
 			Stderr.line!(detail)
 			return 1
@@ -124,15 +129,16 @@ main! = |_args| {
 				},
 			),
 		)
-		.post("/message", |request| with_db!(|db| message_response!(db, token, request)))
+		.post("/message", |request| with_db!(|db| message_response!(db, token, key, request)))
 	match server.serve!(address) {
 		Ok({}) => {
 			Stderr.line!("Listening on http://${address}")
-			key = Env.var!("OPENAI_API_KEY") ?? ""
-			if key.is_empty() {
-				Stderr.line!("OPENAI_API_KEY is not configured; messages will remain queued")
-			} else {
-				Task.run!(|| coordinator!(key))
+			if !pending.is_empty() {
+				Task.run!(
+					|| for id in pending {
+						process!(key, id)
+					},
+				)
 			}
 			0
 		}

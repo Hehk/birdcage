@@ -40,8 +40,11 @@ platform "birdcage"
 		"roc_sqlite_version": Sqlite.version!,
 		"roc_stderr_line": Stderr.line!,
 		"roc_stdout_line": Stdout.line!,
+		"roc_task_exclusive": Task.exclusive_boxed!,
+		"roc_task_reserve": Task.reserve!,
 		"roc_task_run": Task.try_run!,
 		"roc_task_sleep": Task.sleep!,
+		"roc_task_start": Task.start!,
 	}
 	targets: {
 		x64glibc: {

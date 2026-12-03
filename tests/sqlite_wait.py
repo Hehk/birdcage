@@ -1,4 +1,5 @@
 """A separate process owns the WAL writer while the real server handles GET /."""
+from model_stub import model
 from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPConnection
 import json
@@ -27,8 +28,9 @@ def check(binary):
         finally:
             conn.close()
 
-    with TemporaryDirectory() as tmp:
-        env = {**os.environ, 'HOME': tmp, 'XDG_STATE_HOME': tmp, 'OPENAI_API_KEY': '',
+    with TemporaryDirectory() as tmp, model() as (config, _, release_model):
+        release_model.set()
+        env = {**os.environ, 'HOME': tmp, 'XDG_STATE_HOME': tmp, **config,
                'BIRDCAGE_API_TOKEN': 'test', 'BIRDCAGE_LISTEN': f'127.0.0.1:{port}'}
         with subprocess.Popen([binary], env=env) as host:
             try:

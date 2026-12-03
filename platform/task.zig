@@ -18,6 +18,65 @@ export fn roc_defer(cb: Callback) void {
     defer result.decref(&h.host);
     if (result.tag == .Err) std.debug.print("Deferred task rejected: {s}\n", .{result.payload.err.asSlice()});
 }
+const Slot = struct {
+    ready: std.Io.Event = .unset,
+    callback: Callback = null,
+    fn run(slot: *Slot) void {
+        defer h.A.destroy(slot);
+        slot.ready.waitUncancelable(h.io);
+        invoke(slot.callback);
+    }
+};
+var slots: std.AutoHashMapUnmanaged(u64, *Slot) = .empty;
+var next_slot: u64 = 0;
+export fn roc_task_reserve() h.abi.TaskReserveResult {
+    const R = h.abi.TaskReserveResult;
+    const slot = h.A.create(Slot) catch return h.fail(R, h.str("OutOfMemory"));
+    slot.* = .{};
+    const id = next_slot;
+    slots.put(h.A, id, slot) catch {
+        h.A.destroy(slot);
+        return h.fail(R, h.str("OutOfMemory"));
+    };
+    jobs.submit(.background, Slot.run, .{slot}) catch |err| {
+        _ = slots.remove(id);
+        h.A.destroy(slot);
+        return h.fail(R, h.str(@errorName(err)));
+    };
+    next_slot += 1;
+    return h.ok(R, id);
+}
+export fn roc_task_start(id: u64, cb: Callback) void {
+    const entry = slots.fetchRemove(id) orelse {
+        h.abi.decrefErasedCallable(cb, &h.host);
+        return;
+    };
+    entry.value.callback = cb;
+    entry.value.ready.set(h.io);
+}
+
+const Lock = struct { mutex: std.Io.Mutex = .init, users: usize = 0 };
+var locks: std.StringHashMapUnmanaged(*Lock) = .empty;
+export fn roc_task_exclusive(key: h.Str, cb: Callback) void {
+    defer key.decref(&h.host);
+    const item = locks.getOrPut(h.A, key.asSlice()) catch @panic("out of memory");
+    if (!item.found_existing) {
+        item.key_ptr.* = h.A.dupe(u8, key.asSlice()) catch @panic("out of memory");
+        item.value_ptr.* = h.A.create(Lock) catch @panic("out of memory");
+        item.value_ptr.*.* = .{};
+    }
+    const lock = item.value_ptr.*;
+    lock.users += 1;
+    lock.mutex.lockUncancelable(h.io);
+    invoke(cb);
+    lock.mutex.unlock(h.io);
+    lock.users -= 1;
+    if (lock.users == 0) {
+        h.A.free(locks.fetchRemove(key.asSlice()).?.key);
+        h.A.destroy(lock);
+    }
+}
+
 export fn roc_task_sleep(ms: u64) void {
     h.io.sleep(.fromNanoseconds(@as(i96, ms) * std.time.ns_per_ms), .awake) catch unreachable;
 }

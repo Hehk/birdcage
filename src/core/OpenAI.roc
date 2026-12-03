@@ -1,4 +1,5 @@
 import pf.Http
+import pf.Env
 
 OpenAI := [].{
 	Error : [TransportError(Str), HttpError(U16, Str), InvalidUnicode, InvalidResponse, ResponseNotCompleted({ status : Str, reason : Str }), MissingContent, MissingText, Refused, InvalidToolCall]
@@ -51,7 +52,9 @@ OpenAI := [].{
 
 	request! : RequestOptions(text, tools) => Try(List(Reply), Error) where [text.Json.Encodable([]), tools.Json.Encodable([])]
 	request! = |options| {
-		http_response = Http.send!(build_request(options)).map_err(|error| TransportError(error))?
+		request = build_request(options)
+		url = Env.var!("BIRDCAGE_RESPONSES_URL") ?? request.url
+		http_response = Http.send!({ ..request, url }).map_err(|error| TransportError(error))?
 		decode(http_response.status, http_response.body)
 	}
 

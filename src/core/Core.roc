@@ -1,3 +1,5 @@
+import pf.Task
+import pf.Stderr
 import RouterAgent
 import Session
 import Storage
@@ -49,19 +51,29 @@ Core := [].{
 		)
 	}
 
-	process_pending! : Storage, Str => Try({}, Str)
-	process_pending! = |storage, key| {
-		queued = storage.queued_inputs!().map_err(Storage.error_message)?
-		if !queued.is_empty() {
-			return run_queued!(storage, queued, WorkerAgent.live(key), |completion| RouterAgent.completion_update!(key, completion), |_| {})
-		}
-		pending = storage.pending_messages!().map_err(Storage.error_message)?
-		for { id, content } in pending {
+	recoverable_sources! = |storage| storage.recoverable_sources!().map_err(Storage.error_message)
+
+	process_message! : Storage, Str, Str => Try({}, Str)
+	process_message! = |storage, key, id| {
+		pending = storage.unrouted_content!(id).map_err(Storage.error_message)?
+		for content in pending {
 			plan = match RouterAgent.route!(storage, key, content) {
 				Ok(decision) => prepare_route!(decision)?
 				Err(error) => { reply: "Could not route message ${id}: ${Str.inspect(error)}", instructions: [] }
 			}
 			_ = storage.queue_route_for_source!(id, plan.reply, plan.instructions).map_err(Storage.error_message)?
+		}
+		inputs = storage.source_inputs!(id).map_err(Storage.error_message)?
+		for input in inputs {
+			Task.exclusive!(
+				input.session_id,
+				|| {
+					match run_queued_input!(storage, input, WorkerAgent.live(key), |completion| RouterAgent.completion_update!(key, completion)) {
+						Ok(_) => {}
+						Err(detail) => Stderr.line!("Message ${id}: ${detail}")
+					}
+				},
+			)
 		}
 		Ok({})
 	}

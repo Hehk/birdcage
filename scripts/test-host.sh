@@ -14,3 +14,4 @@ BIRDCAGE_UTF8_TEST=🦜 build/effects "$tmp"
 python3 tests/overlap.py
 python3 -B tests/reserve.py
 python3 -B tests/sqlite_wait.py
+python3 -B tests/direct_dispatch.py
