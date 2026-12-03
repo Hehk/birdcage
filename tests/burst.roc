@@ -17,16 +17,14 @@ send! = |base, id| {
 burst! = |base, ids| {
 	for id in ids {
 		Task.run!(
-			Box.box(
-				|| {
-					if id.starts_with("nested") {
-						Task.sleep!(1)
-						Task.run!(Box.box(|| send!(base, id)))
-					} else {
-						send!(base, id)
-					}
-				},
-			),
+			|| {
+				if id.starts_with("nested") {
+					Task.sleep!(1)
+					Task.run!(|| send!(base, id))
+				} else {
+					send!(base, id)
+				}
+			},
 		)
 	}
 	0

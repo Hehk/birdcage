@@ -132,7 +132,7 @@ main! = |_args| {
 			if key.is_empty() {
 				Stderr.line!("OPENAI_API_KEY is not configured; messages will remain queued")
 			} else {
-				Task.run!(Box.box(|| coordinator!(key)))
+				Task.run!(|| coordinator!(key))
 			}
 			0
 		}

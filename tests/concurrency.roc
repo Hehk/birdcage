@@ -24,25 +24,21 @@ main! = |args| match args {
 	}
 	["timer"] => {
 		Task.run!(
-			Box.box(
-				|| {
-					Task.run!(Box.box(|| Stdout.line!("peer")))
-					Task.sleep!(50)
-					Stdout.line!("awake")
-				},
-			),
+			|| {
+				Task.run!(|| Stdout.line!("peer"))
+				Task.sleep!(50)
+				Stdout.line!("awake")
+			},
 		)
 		0
 	}
 	[url] => {
-		Task.run!(Box.box(|| send!(url)))
+		Task.run!(|| send!(url))
 		Task.run!(
-			Box.box(
-				|| {
-					Task.sleep!(10)
-					Task.run!(Box.box(|| send!(url)))
-				},
-			),
+			|| {
+				Task.sleep!(10)
+				Task.run!(|| send!(url))
+			},
 		)
 		0
 	}
