@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+for test in effects concurrency; do
+    .tools/roc/roc build --opt=dev --target=x64glibc --output="build/lib$test.a" "tests/$test.roc"
+    bash scripts/link.sh "build/lib$test.a" "build/$test"
+done
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+ln -s note "$tmp/link"
+truncate -s 65537 "$tmp/large"
+BIRDCAGE_UTF8_TEST=🦜 build/effects "$tmp"
+[[ $(timeout 5 build/concurrency timer) == $'peer\nawake' ]]
+python3 tests/overlap.py

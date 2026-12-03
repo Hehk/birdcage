@@ -1,0 +1,107 @@
+const std = @import("std");
+const h = @import("common.zig");
+const abi = h.abi;
+const c = @cImport(@cInclude("sqlite3.h"));
+const Unit = abi.SqliteCloseResult;
+const Id = abi.SqliteOpenResult;
+const Stmt = struct { ptr: *c.sqlite3_stmt, row: bool = false };
+var connections: std.AutoHashMapUnmanaged(u64, *c.sqlite3) = .empty;
+var statements: std.AutoHashMapUnmanaged(u64, Stmt) = .empty;
+var next: u64 = 0;
+fn insert(map: anytype, value: anytype) u64 {
+    const id = next;
+    next += 1;
+    map.put(h.A, id, value) catch @panic("out of memory");
+    return id;
+}
+fn invalid(comptime T: type, comptime tag: abi.SqliteBind_textErrTag) T {
+    return h.fail(T, abi.SqliteBind_textErr{ .tag = tag, .payload = undefined });
+}
+fn failure(comptime T: type, code: c_int, msg: []const u8) T {
+    return h.fail(T, abi.SqliteBind_textErr{ .tag = .SqliteError, .payload = .{ .sqlite_error = .{ .code = code, .detail = h.str(msg) } } });
+}
+fn status(comptime T: type, code: c_int) T {
+    return failure(T, code, std.mem.span(c.sqlite3_errstr(code)));
+}
+fn unit(code: c_int) Unit {
+    return if (code == c.SQLITE_OK) h.ok(Unit, .{}) else status(Unit, code);
+}
+export fn roc_sqlite_version() abi.SqliteVersionResult {
+    return h.ok(abi.SqliteVersionResult, h.str(std.mem.span(c.sqlite3_libversion())));
+}
+export fn roc_sqlite_open(path: h.Str) Id {
+    defer path.decref(&h.host);
+    const s = h.cstr(path.asSlice()) catch return status(Id, c.SQLITE_MISUSE);
+    defer h.A.free(s);
+    var db: ?*c.sqlite3 = null;
+    const rc = c.sqlite3_open(s, &db);
+    if (rc != c.SQLITE_OK) {
+        defer _ = c.sqlite3_close(db);
+        return status(Id, rc);
+    }
+    _ = c.sqlite3_extended_result_codes(db, 1);
+    _ = c.sqlite3_busy_timeout(db, 5000);
+    return h.ok(Id, insert(&connections, db.?));
+}
+export fn roc_sqlite_close(id: u64) Unit {
+    const db = connections.get(id) orelse return invalid(Unit, .InvalidConnection);
+    const rc = c.sqlite3_close(db);
+    if (rc == c.SQLITE_OK) _ = connections.remove(id);
+    return unit(rc);
+}
+export fn roc_sqlite_exec(id: u64, sql: h.Str) Unit {
+    defer sql.decref(&h.host);
+    const db = connections.get(id) orelse return invalid(Unit, .InvalidConnection);
+    const s = h.cstr(sql.asSlice()) catch return status(Unit, c.SQLITE_MISUSE);
+    defer h.A.free(s);
+    const rc = c.sqlite3_exec(db, s, null, null, null);
+    return if (rc == c.SQLITE_OK) unit(rc) else failure(Unit, rc, std.mem.span(c.sqlite3_errmsg(db)));
+}
+export fn roc_sqlite_prepare(id: u64, sql: h.Str) abi.SqlitePrepareResult {
+    const T = abi.SqlitePrepareResult;
+    defer sql.decref(&h.host);
+    const db = connections.get(id) orelse return invalid(T, .InvalidConnection);
+    const s = h.cstr(sql.asSlice()) catch return status(T, c.SQLITE_MISUSE);
+    defer h.A.free(s);
+    var stmt: ?*c.sqlite3_stmt = null;
+    var tail: [*c]const u8 = null;
+    const rc = c.sqlite3_prepare_v2(db, s, -1, &stmt, &tail);
+    if (rc != c.SQLITE_OK) return failure(T, rc, std.mem.span(c.sqlite3_errmsg(db)));
+    if (stmt == null or std.mem.trim(u8, std.mem.span(tail), &std.ascii.whitespace).len != 0) {
+        _ = c.sqlite3_finalize(stmt);
+        return failure(T, c.SQLITE_MISUSE, "expected one SQL statement");
+    }
+    return h.ok(T, insert(&statements, Stmt{ .ptr = stmt.? }));
+}
+export fn roc_sqlite_bind_text(id: u64, index: i32, text: h.Str) Unit {
+    defer text.decref(&h.host);
+    const stmt = statements.get(id) orelse return invalid(Unit, .InvalidStatement);
+    const s = text.asSlice();
+    return unit(c.sqlite3_bind_text64(stmt.ptr, index, s.ptr, s.len, @ptrFromInt(std.math.maxInt(usize)), c.SQLITE_UTF8));
+}
+export fn roc_sqlite_step(id: u64) abi.SqliteStepResult {
+    const T = abi.SqliteStepResult;
+    const stmt = statements.getPtr(id) orelse return invalid(T, .InvalidStatement);
+    const rc = c.sqlite3_step(stmt.ptr);
+    stmt.row = rc == c.SQLITE_ROW;
+    return switch (rc) {
+        c.SQLITE_ROW => h.ok(T, .row),
+        c.SQLITE_DONE => h.ok(T, .done),
+        else => status(T, rc),
+    };
+}
+export fn roc_sqlite_column_text(id: u64, index: i32) abi.SqliteColumn_textResult {
+    const T = abi.SqliteColumn_textResult;
+    const stmt = statements.get(id) orelse return invalid(T, .InvalidStatement);
+    if (!stmt.row) return status(T, c.SQLITE_MISUSE);
+    if (index < 0 or index >= c.sqlite3_column_count(stmt.ptr)) return status(T, c.SQLITE_RANGE);
+    if (c.sqlite3_column_type(stmt.ptr, index) == c.SQLITE_NULL) return status(T, c.SQLITE_MISMATCH);
+    const ptr = c.sqlite3_column_text(stmt.ptr, index) orelse return status(T, c.SQLITE_NOMEM);
+    const s = ptr[0..@intCast(c.sqlite3_column_bytes(stmt.ptr, index))];
+    if (!std.unicode.utf8ValidateSlice(s)) return status(T, c.SQLITE_MISMATCH);
+    return h.ok(T, h.str(s));
+}
+export fn roc_sqlite_finalize(id: u64) Unit {
+    const entry = statements.fetchRemove(id) orelse return invalid(Unit, .InvalidStatement);
+    return unit(c.sqlite3_finalize(entry.value.ptr));
+}

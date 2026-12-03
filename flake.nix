@@ -29,10 +29,11 @@
       pkgs.mkShell {
         packages = with pkgs; [
           smolvm
-          rustc
-          cargo
-          clippy
-          rustfmt
+          zig_0_15
+          pkg-config
+          sqlite
+          libevent
+          python3
           just
           curl
           gnutar

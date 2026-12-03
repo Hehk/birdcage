@@ -9,17 +9,17 @@ main! = |_args| {
 	common = [Path.utf8("scripts/build.roc"), ".tools/roc/roc", ".tools/roc/pins"]
 	platform_sources = sources!("platform")?
 
-	if stale!("build/roc_platform_abi.rs", common.concat(platform_sources).append(".tools/roc/RustGlue.roc"))? {
-		Stdout.line!("Generating Rust bindings")?
-		Cmd.call!(".tools/roc/roc", ["glue", ".tools/roc/RustGlue.roc", "build/glue", "platform/main.roc"])?
-		Path.rename!("build/glue/roc_platform_abi.rs", "build/roc_platform_abi.rs")?
+	if stale!("build/roc_platform_abi.zig", common.concat(platform_sources).append(".tools/roc/ZigGlue.roc"))? {
+		Stdout.line!("Generating Zig bindings")?
+		Cmd.call!(".tools/roc/roc", ["glue", ".tools/roc/ZigGlue.roc", "build/glue", "platform/main.roc"])?
+		Path.rename!("build/glue/roc_platform_abi.zig", "build/roc_platform_abi.zig")?
 	}
 
 	inputs = common.concat(platform_sources).concat(sources!("src")?)
 	build_app!("app", "src/cli/main.roc", inputs)?
 	build_app!("server", "src/webserver/main.roc", inputs)?
 
-	Cmd.call!("cargo", ["build", "--quiet"])
+	Cmd.call!("bash", ["scripts/link.sh"])
 }
 
 build_app! = |name, entry, inputs| {

@@ -12,5 +12,5 @@ main! = |_args| {
 			Cmd.call!(".tools/roc/roc", ["check", Path.to_os_str(path)])?
 		}
 	}
-	Cmd.call!("cargo", ["clippy", "--all-targets", "--", "-D", "warnings"])
+	Ok({})
 }

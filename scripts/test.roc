@@ -6,6 +6,6 @@ main! = |_args| {
 	Cmd.call!(".tools/roc/roc", ["test", "src/core/main.roc"])?
 	Cmd.call!(".tools/roc/roc", ["test", "src/cli/main.roc"])?
 	Cmd.call!(".tools/roc/roc", ["test", "src/webserver/main.roc"])?
-	Cmd.call!("cargo", ["test", "--quiet"])?
+	Cmd.call!("bash", ["scripts/test-host.sh"])?
 	Ok({})
 }

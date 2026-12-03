@@ -8,10 +8,10 @@ build: setup
 
 [positional-arguments]
 cli *args: build
-    @cargo run --quiet --bin birdcage -- "$@"
+    @build/birdcage "$@"
 
 webserver: build
-    @cargo run --quiet --bin birdcage-server
+    @build/birdcage-server
 
 test: build
     @.tools/roc/roc scripts/test.roc
@@ -23,5 +23,4 @@ lint: build
     @.tools/roc/roc scripts/lint.roc
 
 clean:
-    @cargo clean
     @rm -rf build
