@@ -84,10 +84,25 @@ coordinator! = |key| {
 	{}
 }
 
+with_db! = |action!| match Core.with_storage!(action!) {
+	Ok(response) => response
+	Err(detail) => {
+		Stderr.line!(detail)
+		{ status: 500, body: "Database unavailable" }
+	}
+}
+
 main! : List(Str) => I32
 main! = |_args| {
 	storage = match Core.open_storage!() {
 		Ok(value) => value
+		Err(detail) => {
+			Stderr.line!(detail)
+			return 1
+		}
+	}
+	match Core.close_storage!(storage) {
+		Ok({}) => {}
 		Err(detail) => {
 			Stderr.line!(detail)
 			return 1
@@ -99,15 +114,17 @@ main! = |_args| {
 		.get("/", |_path| HttpServer.text("Hello, world!"))
 		.get(
 			"/sessions",
-			|_path| match Core.list_sessions!(storage) {
-				Ok(ids) => HttpServer.text(Json.to_str({ sessions: ids }))
-				Err(detail) => {
-					Stderr.line!("Could not list sessions: ${detail}")
-					{ status: 500, body: "Could not list sessions" }
-				}
-			},
+			|_path| with_db!(
+				|db| match Core.list_sessions!(db) {
+					Ok(ids) => HttpServer.text(Json.to_str({ sessions: ids }))
+					Err(detail) => {
+						Stderr.line!("Could not list sessions: ${detail}")
+						{ status: 500, body: "Could not list sessions" }
+					}
+				},
+			),
 		)
-		.post("/message", |request| message_response!(storage, token, request))
+		.post("/message", |request| with_db!(|db| message_response!(db, token, request)))
 	match server.serve!(address) {
 		Ok({}) => {
 			Stderr.line!("Listening on http://${address}")
@@ -120,7 +137,6 @@ main! = |_args| {
 			0
 		}
 		Err(detail) => {
-			_ = Core.close_storage!(storage)
 			Stderr.line!("Web server: ${detail}")
 			1
 		}

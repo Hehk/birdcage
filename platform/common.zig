@@ -1,5 +1,14 @@
 const std = @import("std");
 pub const abi = @import("abi");
+// The Roc ABI does not guarantee parallel access to shared captures. Workers
+// hold this gate in generated code and release it across blocking effects.
+var roc: std.Io.Mutex = .init;
+pub fn enter() void {
+    roc.lockUncancelable(io);
+}
+pub fn leave() void {
+    roc.unlock(io);
+}
 pub var io: std.Io = undefined;
 pub var environ: std.process.Environ = undefined;
 pub const A = std.heap.c_allocator;

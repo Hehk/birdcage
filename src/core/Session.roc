@@ -21,6 +21,11 @@ Session := [].{
 		Storage.open!(database_path(directory)).map_err(|error| OpenStorageFailed(error))
 	}
 
+	connect_storage! = || {
+		directory = directory!().map_err(|_| "No session storage directory")?
+		Storage.connect!(database_path(directory)).map_err(Storage.error_message)
+	}
+
 	create! : Storage => Try(Conversation, [RandomFailure(Str), StateDirectoryFailed(DirectoryError), CreateWorkspaceFailed(File.Error), CreateSessionFailed(Storage.Error)])
 	create! = |storage| {
 		id = Uuid.v4!().map_err(|RandomFailure(detail)| RandomFailure(detail))?

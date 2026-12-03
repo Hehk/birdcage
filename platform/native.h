@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include <curl/curl.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/openat2.h>

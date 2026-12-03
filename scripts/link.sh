@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
-libs=(sqlite3)
+libs=(sqlite3 libcurl)
+pkg-config --atleast-version=7.85 libcurl
 # Use the system C linker for both Roc archives and their native dependencies.
 read -ra cflags <<< "$(pkg-config --cflags "${libs[@]}")"
 read -ra ldflags <<< "$(pkg-config --libs "${libs[@]}")"

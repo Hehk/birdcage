@@ -20,6 +20,13 @@ Core := [].{
 		},
 	)
 
+	with_storage! = |action!| {
+		storage = Session.connect_storage!()?
+		result = action!(storage)
+		Core.close_storage!(storage)?
+		Ok(result)
+	}
+
 	close_storage! : Storage => Try({}, Str)
 	close_storage! = |storage| storage.close!().map_err(|error| "Could not close session storage: ${Storage.error_message(error)}")
 

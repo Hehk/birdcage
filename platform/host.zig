@@ -17,22 +17,28 @@ export fn main(argc: c_int, argv: [*][*:0]u8) c_int {
         std.debug.print("Arguments must be valid UTF-8\n", .{});
         return 2;
     };
-    var evented: std.Io.Evented = undefined;
     h.environ = .{ .block = .{ .slice = std.mem.span(std.c.environ) } };
-    evented.init(h.A, .{ .thread_limit = 0, .environ = h.environ }) catch |e| {
-        std.debug.print("Cannot initialize io_uring: {t}\n", .{e});
-        return 1;
-    };
-    defer evented.deinit();
-    h.io = evented.io();
-    const net = @import("network.zig");
-    net.pool = .init(h.A, .{ .environ = h.environ, .concurrent_limit = .limited(64) });
-    defer net.pool.deinit();
+    var pool: std.Io.Threaded = .init(h.A, .{ .environ = h.environ, .async_limit = .nothing, .concurrent_limit = .limited(64) });
+    defer pool.deinit();
+    h.io = pool.io();
+    const c = @import("native");
+    if (c.curl_global_init(c.CURL_GLOBAL_DEFAULT) != c.CURLE_OK) return 1;
+    defer c.curl_global_cleanup();
+    task.pool.init(h.io, .{});
     const list = h.Strings.allocate(args.len, &h.host);
     for (args, 0..) |arg, i| list.elements_ptr.?[i] = h.str(std.mem.span(arg));
-    const status = abi.roc_main(list);
-    task.group.await(h.io) catch unreachable;
+    var status: i32 = undefined;
+    task.pool.submit(.foreground, runMain, .{ list, &status }) catch {
+        abi.decrefListOfStr(list, &h.host);
+        return 1;
+    };
+    task.pool.finish();
     return exit_code orelse status;
+}
+fn runMain(list: h.Strings, status: *i32) void {
+    h.enter();
+    defer h.leave();
+    status.* = abi.roc_main(list);
 }
 export fn roc_alloc(len: usize, alignment: usize) *anyopaque {
     return h.host.roc_alloc(&h.host, len, alignment);
@@ -59,6 +65,8 @@ export fn roc_exit_code(code: i32) void {
 var line_lock: std.Io.Mutex = .init;
 fn line(file: std.Io.File, s: h.Str) void {
     defer s.decref(&h.host);
+    h.leave();
+    defer h.enter();
     line_lock.lockUncancelable(h.io);
     defer line_lock.unlock(h.io);
     file.writeStreamingAll(h.io, s.asSlice()) catch std.process.exit(1);

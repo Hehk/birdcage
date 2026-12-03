@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
-for test in effects concurrency; do
+timeout 60 zig test -lc platform/scheduler_test.zig
+for test in effects concurrency burst; do
     .tools/roc/roc build --opt=dev --target=x64glibc --output="build/lib$test.a" "tests/$test.roc"
     bash scripts/link.sh "build/lib$test.a" "build/$test"
 done
@@ -11,3 +12,4 @@ truncate -s 65537 "$tmp/large"
 BIRDCAGE_UTF8_TEST=🦜 build/effects "$tmp"
 [[ $(timeout 5 build/concurrency timer) == $'peer\nawake' ]]
 python3 tests/overlap.py
+python3 -B tests/reserve.py

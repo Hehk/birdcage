@@ -5,7 +5,7 @@ const Unit = h.abi.FileAppendResult;
 const Text = h.abi.FileReadResult;
 const Names = h.abi.FileList_filesResult;
 const dir_flags = c.O_RDONLY | c.O_DIRECTORY | c.O_CLOEXEC;
-var last_errno: c_int = 0;
+threadlocal var last_errno: c_int = 0;
 fn checked(n: anytype) !@TypeOf(n) {
     if (n < 0) {
         last_errno = c.__errno_location().*;
@@ -50,6 +50,8 @@ fn readFile(f: std.Io.File, max: usize) !h.Str {
 }
 export fn roc_file_read(p: h.Str) Text {
     defer p.decref(&h.host);
+    h.leave();
+    defer h.enter();
     const f = open(p.asSlice(), c.O_RDONLY, 0) catch |e| return failed(Text, e);
     defer f.close(h.io);
     return h.ok(Text, readFile(f, std.math.maxInt(usize)) catch |e| return failed(Text, e));
@@ -57,6 +59,8 @@ export fn roc_file_read(p: h.Str) Text {
 fn write(p: h.Str, s: h.Str, flags: c_int, mode: c_uint) Unit {
     defer p.decref(&h.host);
     defer s.decref(&h.host);
+    h.leave();
+    defer h.enter();
     const f = open(p.asSlice(), flags | c.O_WRONLY, mode) catch |e| return failed(Unit, e);
     defer f.close(h.io);
     f.writeStreamingAll(h.io, s.asSlice()) catch |e| return failed(Unit, e);
@@ -87,11 +91,15 @@ fn mkdirs(path: []const u8) !void {
 }
 export fn roc_file_create_dir_all(p: h.Str) Unit {
     defer p.decref(&h.host);
+    h.leave();
+    defer h.enter();
     mkdirs(p.asSlice()) catch |e| return failed(Unit, e);
     return h.ok(Unit, .{});
 }
 export fn roc_file_directory_path(p: h.Str) Text {
     defer p.decref(&h.host);
+    h.leave();
+    defer h.enter();
     const f = open(p.asSlice(), dir_flags | c.O_NOFOLLOW, 0) catch |e| return failed(Text, e);
     defer f.close(h.io);
     var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -117,6 +125,8 @@ fn list(path: []const u8, kind: std.Io.File.Kind) !h.Strings {
 }
 fn entries(p: h.Str, kind: std.Io.File.Kind) Names {
     defer p.decref(&h.host);
+    h.leave();
+    defer h.enter();
     return h.ok(Names, list(p.asSlice(), kind) catch |e| return failed(Names, e));
 }
 export fn roc_file_list_files(p: h.Str) Names {
@@ -148,6 +158,8 @@ fn readBeneath(root: []const u8, path: []const u8) !h.Str {
 export fn roc_file_read_beneath(root: h.Str, p: h.Str) Text {
     defer root.decref(&h.host);
     defer p.decref(&h.host);
+    h.leave();
+    defer h.enter();
     return h.ok(Text, readBeneath(root.asSlice(), p.asSlice()) catch |e| return failed(Text, e));
 }
 fn writeBeneath(root: []const u8, path: []const u8, s: []const u8) !void {
@@ -179,6 +191,8 @@ export fn roc_file_write_beneath(root: h.Str, p: h.Str, s: h.Str) Unit {
     defer root.decref(&h.host);
     defer p.decref(&h.host);
     defer s.decref(&h.host);
+    h.leave();
+    defer h.enter();
     writeBeneath(root.asSlice(), p.asSlice(), s.asSlice()) catch |e| return failed(Unit, e);
     return h.ok(Unit, .{});
 }

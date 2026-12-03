@@ -1,6 +1,7 @@
 app [main!] { pf: platform "../platform/main.roc" }
 
 import pf.Http
+import pf.HttpServer
 import pf.Stdout
 import pf.Task
 
@@ -13,23 +14,32 @@ send! = |base, id| {
 	}
 }
 
-main! = |args| match args {
-	[base, .. as ids] => {
-		for id in ids {
-			Task.run!(
-				Box.box(
-					|| {
-						if id.starts_with("nested") {
-							Task.sleep!(1)
-							Task.run!(Box.box(|| send!(base, id)))
-						} else {
-							send!(base, id)
-						}
-					},
-				),
-			)
-		}
-		0
+burst! = |base, ids| {
+	for id in ids {
+		Task.run!(
+			Box.box(
+				|| {
+					if id.starts_with("nested") {
+						Task.sleep!(1)
+						Task.run!(Box.box(|| send!(base, id)))
+					} else {
+						send!(base, id)
+					}
+				},
+			),
+		)
 	}
+	0
+}
+
+main! = |args| match args {
+	["listen", address, base, .. as ids] => {
+		server = HttpServer.create().get("/probe", |_| HttpServer.text("foreground"))
+		match server.serve!(address) {
+			Ok({}) => burst!(base, ids)
+			Err(_) => 1
+		}
+	}
+	[base, .. as ids] => burst!(base, ids)
 	_ => 2
 }

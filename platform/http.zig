@@ -1,65 +1,84 @@
 const std = @import("std");
 const h = @import("common.zig");
+const c = @import("native");
 const T = h.abi.HttpSendResult;
 const Request = h.abi.HttpSendArgs;
-
-const network = @import("network.zig");
-const Reply = struct { status: u16, headers: []std.http.Header, body: []u8 };
-fn send(arena: std.mem.Allocator, req: *const Request) anyerror!Reply {
-    var client: std.http.Client = .{ .allocator = h.A, .io = network.pool.io() };
-    defer client.deinit();
-    const method = std.meta.stringToEnum(std.http.Method, req.method.asSlice()) orelse return error.InvalidMethod;
-    const uri = try std.Uri.parse(req.url.asSlice());
-    const headers = try h.A.alloc(std.http.Header, req.headers.len());
-    defer h.A.free(headers);
-    for (headers, req.headers.items()) |*header, *field| {
-        const name = field.name.asSlice();
-        if (name.len == 0) return error.InvalidHeader;
-        for (name) |ch| if (!std.ascii.isAlphanumeric(ch) and std.mem.findScalar(u8, "!#$%&'*+-.^_`|~", ch) == null) return error.InvalidHeader;
-        for (field.value.asSlice()) |ch| if ((ch < 32 and ch != '\t') or ch == 127) return error.InvalidHeader;
-        header.* = .{ .name = name, .value = field.value.asSlice() };
-    }
-    var r = try client.request(method, uri, .{ .keep_alive = false, .redirect_behavior = .unhandled, .extra_headers = headers, .headers = .{ .accept_encoding = .omit } });
-    defer r.deinit();
-    if (method.requestHasBody()) {
-        try r.sendBodyComplete(@constCast(req.body.items()));
-    } else if (req.body.len() == 0) {
-        try r.sendBodiless();
-    } else return error.MethodDoesNotAcceptBody;
-    var response = try r.receiveHead(&.{});
-    var fields: std.ArrayList(std.http.Header) = .empty;
-    var it = response.head.iterateHeaders();
-    while (it.next()) |field| {
-        if (!std.unicode.utf8ValidateSlice(field.value)) return error.InvalidHeader;
-        try fields.append(arena, .{ .name = try std.ascii.allocLowerString(arena, field.name), .value = try arena.dupe(u8, field.value) });
-    }
-    var buffer: [8192]u8 = undefined;
-    const bytes = try response.reader(&buffer).allocRemaining(arena, .unlimited);
-    return .{ .status = @backingInt(response.head.status), .headers = fields.items, .body = bytes };
+fn set(e: *c.CURL, option: c.CURLoption, value: anytype) !void {
+    if (c.curl_easy_setopt(e, option, value) != c.CURLE_OK) return error.CurlOption;
 }
-
-fn fetch(arena: std.mem.Allocator, req: *const Request) anyerror!Reply {
-    return network.run(send, .{ arena, req });
+fn receive(data: [*]const u8, size: usize, n: usize, ctx: ?*anyopaque) callconv(.c) usize {
+    const body: *std.ArrayList(u8) = @ptrCast(@alignCast(ctx.?));
+    const len = size * n;
+    body.appendSlice(h.A, data[0..len]) catch return 0;
+    return len;
 }
-const Finish = union(enum) { response: anyerror!Reply, timeout: std.Io.Cancelable!void };
-fn timed(arena: std.mem.Allocator, req: *const Request) !Reply {
-    if (req.timeout_ms == 0) return error.InvalidTimeout;
-    var completions: [2]Finish = undefined;
-    var select = std.Io.Select(Finish).init(h.io, &completions);
-    defer select.cancelDiscard();
-    try select.concurrent(.timeout, std.Io.sleep, .{ h.io, .fromNanoseconds(@as(i96, req.timeout_ms) * std.time.ns_per_ms), .awake });
-    try select.concurrent(.response, fetch, .{ arena, req });
-    return switch (try select.await()) {
-        .timeout => error.Timeout,
-        .response => |result| result,
-    };
+fn token(s: []const u8) bool {
+    if (s.len == 0) return false;
+    for (s) |ch| if (!std.ascii.isAlphanumeric(ch) and std.mem.indexOfScalar(u8, "!#$%&'*+-.^_`|~", ch) == null) return false;
+    return true;
+}
+fn send(req: *const Request) !T {
+    if (req.timeout_ms == 0 or req.timeout_ms > std.math.maxInt(c_long)) return error.InvalidTimeout;
+    const e = c.curl_easy_init() orelse return error.OutOfMemory;
+    defer c.curl_easy_cleanup(e);
+    const url = try h.cstr(req.url.asSlice());
+    defer h.A.free(url);
+    try set(e, c.CURLOPT_URL, url.ptr);
+    try set(e, c.CURLOPT_PROTOCOLS_STR, @as([*:0]const u8, "http,https"));
+    if (!token(req.method.asSlice())) return error.InvalidMethod;
+    const method = try h.cstr(req.method.asSlice());
+    defer h.A.free(method);
+    try set(e, c.CURLOPT_CUSTOMREQUEST, method.ptr);
+    try set(e, c.CURLOPT_TIMEOUT_MS, @as(c_long, @intCast(req.timeout_ms)));
+    var headers: [*c]c.curl_slist = null;
+    defer c.curl_slist_free_all(headers);
+    for (req.headers.items()) |hdr| {
+        if (!token(hdr.name.asSlice())) return error.InvalidHeader;
+        for (hdr.value.asSlice()) |ch| if ((ch < 32 and ch != '\t') or ch == 127) return error.InvalidHeader;
+        const field = try std.fmt.allocPrintSentinel(h.A, "{s}{s}{s}", .{ hdr.name.asSlice(), if (hdr.value.isEmpty()) ";" else ": ", hdr.value.asSlice() }, 0);
+        defer h.A.free(field);
+        headers = c.curl_slist_append(headers, field.ptr) orelse return error.OutOfMemory;
+    }
+    try set(e, c.CURLOPT_HTTPHEADER, headers);
+    const body = req.body.items();
+    if (body.len != 0) {
+        try set(e, c.CURLOPT_POSTFIELDSIZE_LARGE, @as(c.curl_off_t, @intCast(body.len)));
+        try set(e, c.CURLOPT_POSTFIELDS, body.ptr);
+    }
+    if (std.mem.eql(u8, method, "HEAD")) try set(e, c.CURLOPT_NOBODY, @as(c_long, 1));
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(h.A);
+    try set(e, c.CURLOPT_WRITEFUNCTION, &receive);
+    try set(e, c.CURLOPT_WRITEDATA, &bytes);
+    try set(e, c.CURLOPT_NOSIGNAL, @as(c_long, 1));
+    // One total deadline on this worker; do not enqueue a fetch and timer
+    // that a saturated pool would have to run before this job could finish.
+    h.leave();
+    const rc = c.curl_easy_perform(e);
+    h.enter();
+    if (rc == c.CURLE_OPERATION_TIMEDOUT) return error.Timeout;
+    if (rc != c.CURLE_OK) return h.fail(T, h.str(std.mem.span(c.curl_easy_strerror(rc))));
+    var status: c_long = 0;
+    if (c.curl_easy_getinfo(e, c.CURLINFO_RESPONSE_CODE, &status) != c.CURLE_OK) return error.CurlInfo;
+    var fields: std.ArrayList(h.abi.HttpSendOkHeaders) = .empty;
+    defer fields.deinit(h.A);
+    errdefer for (fields.items) |hdr| hdr.decref(&h.host);
+    var hdr = c.curl_easy_nextheader(e, c.CURLH_HEADER, -1, null);
+    while (hdr != null) : (hdr = c.curl_easy_nextheader(e, c.CURLH_HEADER, -1, hdr)) {
+        const value = std.mem.span(hdr.*.value);
+        if (!std.unicode.utf8ValidateSlice(value)) return error.InvalidHeader;
+        const name = try std.ascii.allocLowerString(h.A, std.mem.span(hdr.*.name));
+        defer h.A.free(name);
+        try fields.ensureUnusedCapacity(h.A, 1);
+        fields.appendAssumeCapacity(.{ .name = h.str(name), .value = h.str(value) });
+    }
+    return h.ok(T, h.abi.HttpSendOk{
+        .status = @intCast(status),
+        .headers = h.abi.RocList(h.abi.HttpSendOkHeaders).fromSlice(fields.items, &h.host),
+        .body = h.Bytes.fromSlice(bytes.items, &h.host),
+    });
 }
 export fn roc_http_send(req: Request) T {
     defer req.decref(&h.host);
-    var arena = std.heap.ArenaAllocator.init(h.A);
-    defer arena.deinit();
-    const reply = timed(arena.allocator(), &req) catch |e| return h.fail(T, h.str(@errorName(e)));
-    const headers = h.abi.RocList(h.abi.HttpSendOkHeaders).allocate(reply.headers.len, &h.host);
-    for (reply.headers, 0..) |field, i| headers.elements_ptr.?[i] = .{ .name = h.str(field.name), .value = h.str(field.value) };
-    return h.ok(T, h.abi.HttpSendOk{ .status = reply.status, .body = h.Bytes.fromSlice(reply.body, &h.host), .headers = headers });
+    return send(&req) catch |e| h.fail(T, h.str(@errorName(e)));
 }

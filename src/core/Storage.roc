@@ -19,6 +19,19 @@ Storage := { db : Sqlite.Connection }.{
 		}
 	}
 
+	# For request-local connections after startup has finished migrating the DB.
+	connect! : Str => Try(Storage, Error)
+	connect! = |path| {
+		db = Sqlite.open!(path).map_err(|error| DatabaseFailed(error))?
+		match Sqlite.exec!(db, "PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 2000;") {
+			Ok({}) => Ok(Storage.{ db })
+			Err(error) => {
+				_ = Sqlite.close!(db)
+				Err(DatabaseFailed(error))
+			}
+		}
+	}
+
 	close! : Storage => Try({}, Error)
 	close! = |Storage.{ db }| Sqlite.close!(db).map_err(|error| DatabaseFailed(error))
 

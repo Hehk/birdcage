@@ -29,15 +29,15 @@ def burst(rng, size, env, trace):
             for i in range(size)]
     rng.shuffle(keys)
     delays = {k: rng.randrange(8) / 1000 for k in keys}
-    # Characterization of the *current* network pool, not the intended queue.
-    capacity = 64
-    admitted = min(size, capacity)
-    seen, lines, rejected = [], [], []
+    # First wave must fill the general slots. Remaining callbacks wait and
+    # then run; getting the right count by rejecting the excess is not enough.
+    admitted = min(size, 60)
+    seen, lines = [], []
     trace.update(size=size, keys=keys, seen=seen, completions=lines)
     lock, release = Lock(), Event()
 
     def check_gate():
-        if len(seen) == admitted and len(rejected) == size - admitted:
+        if len(seen) == admitted:
             release.set()
 
     class Peer(BaseHTTPRequestHandler):
@@ -67,9 +67,7 @@ def burst(rng, size, env, trace):
             result = line.strip().split()
             with lock:
                 lines.append(result)
-                if len(result) == 2 and result[0] == 'ConcurrencyUnavailable':
-                    rejected.append(result[1])
-                    check_gate()
+
 
     with Loopback(('127.0.0.1', 0), Peer) as server:
         serving = Thread(target=server.serve_forever, args=(0.025,))
@@ -94,7 +92,7 @@ def burst(rng, size, env, trace):
     assert code == 0 and all(len(line) == 2 for line in lines), trace
     assert Counter(k for _, k in lines) == Counter(keys), trace
     assert Counter(k for status, k in lines if status == 'ok') == Counter(seen), trace
-    assert len(seen) == admitted and len(rejected) == size - admitted, trace
+    assert Counter(seen) == Counter(keys), trace
 
 
 def submissions(rng, env, trace):
