@@ -26,10 +26,53 @@ Core := [].{
 	list_sessions! : Storage => Try(List(Str), Str)
 	list_sessions! = |storage| storage.list_sessions!().map_err(Storage.error_message)
 
+	submit_message! : Storage, Str => Try(Str, Str)
+	submit_message! = |storage, message| storage.append_user_message!(message).map_err(|error| "Could not save message: ${Storage.error_message(error)}")
+
+	submit_session_message! : Storage, Str, Str => Try(Str, [UnknownSession, SubmitFailed(Str)])
+	submit_session_message! = |storage, id, message| {
+		if !Session.is_session_id(id) {
+			return Err(UnknownSession)
+		}
+		storage.append_session_message!(id, message).map_err(
+			|error| match error {
+				NotFound => UnknownSession
+				_ => SubmitFailed(Storage.error_message(error))
+			},
+		)
+	}
+
+	process_pending! : Storage, Str => Try({}, Str)
+	process_pending! = |storage, key| {
+		queued = storage.queued_inputs!().map_err(Storage.error_message)?
+		if !queued.is_empty() {
+			return run_queued!(storage, queued, WorkerAgent.live(key), |completion| RouterAgent.completion_update!(key, completion), |_| {})
+		}
+		pending = storage.pending_messages!().map_err(Storage.error_message)?
+		for { id, content } in pending {
+			plan = match RouterAgent.route!(storage, key, content) {
+				Ok(decision) => prepare_route!(decision)?
+				Err(error) => { reply: "Could not route message ${id}: ${Str.inspect(error)}", instructions: [] }
+			}
+			_ = storage.queue_route_for_source!(id, plan.reply, plan.instructions).map_err(Storage.error_message)?
+		}
+		Ok({})
+	}
+
 	message! : Storage, Str, Str, OnChat => Try(Str, Str)
 	message! = |storage, key, message, on_chat!| {
 		decision = RouterAgent.route!(storage, key, message).map_err(|error| "Could not route message: ${Str.inspect(error)}")?
-		{ reply, instructions } = match decision {
+		{ reply, instructions } = prepare_route!(decision)?
+		queued = storage.queue_route!(message, reply, instructions).map_err(|error| "Could not save router decision: ${Storage.error_message(error)}")?
+		# TODO(step 5): Remove the inline chat callback when clients can read committed chat events while workers run.
+		on_chat!(reply)
+		run_queued!(storage, queued, WorkerAgent.live(key), |completion| RouterAgent.completion_update!(key, completion), on_chat!)?
+		Ok(reply)
+	}
+
+	prepare_route! : RouterAgent.Decision => Try({ reply : Str, instructions : List(Storage.QueuedInstruction) }, Str)
+	prepare_route! = |decision| {
+		plan = match decision {
 			Clarify(question) => { reply: question, instructions: [] }
 			Route({ acknowledgment, instructions: assignments }) => {
 				var $instructions = []
@@ -46,11 +89,7 @@ Core := [].{
 				{ reply: acknowledgment, instructions: $instructions }
 			}
 		}
-		queued = storage.queue_route!(message, reply, instructions).map_err(|error| "Could not save router decision: ${Storage.error_message(error)}")?
-		# TODO(step 5): Remove the inline chat callback when clients can read committed chat events while workers run.
-		on_chat!(reply)
-		run_queued!(storage, queued, WorkerAgent.live(key), |completion| RouterAgent.completion_update!(key, completion), on_chat!)?
-		Ok(reply)
+		Ok(plan)
 	}
 
 	run_queued! : Storage, List(Storage.QueuedInput), WorkerAgent.Effects, WriteUpdate, OnChat => Try({}, Str)

@@ -11,6 +11,9 @@ Session := [].{
 	ToolResult : { call_id : Str, name : Str, output : Str }
 	ToolRecord : [Call(ToolCall), Result(ToolResult)]
 
+	is_session_id : Str -> Bool
+	is_session_id = valid_session_id
+
 	open_storage! : () => Try(Storage, [StateDirectoryFailed(DirectoryError), CreateStorageDirectoryFailed(File.Error), OpenStorageFailed(Storage.Error)])
 	open_storage! = || {
 		directory = directory!().map_err(|error| StateDirectoryFailed(error))?
@@ -82,8 +85,8 @@ directory! = || {
 	}
 }
 
-is_session_id : Str -> Bool
-is_session_id = |id| {
+valid_session_id : Str -> Bool
+valid_session_id = |id| {
 	bytes = id.to_utf8()
 	if bytes.len() != 36 {
 		return False
@@ -102,7 +105,7 @@ is_session_id = |id| {
 	True
 }
 
-expect is_session_id("00000000-0000-4000-8000-000000000000") and !is_session_id("00000000-0000-4000-8000-00000000000g") and !is_session_id("unrelated")
+expect valid_session_id("00000000-0000-4000-8000-000000000000") and !valid_session_id("00000000-0000-4000-8000-00000000000g") and !valid_session_id("unrelated")
 
 ensure_workspace! : Str, Str => Try(Str, File.Error)
 ensure_workspace! = |directory, id| {

@@ -29,11 +29,49 @@ Storage := { db : Sqlite.Connection }.{
 	QueuedInput : { session_id : Str, event_id : Str }
 	ClaimedInput : { turn_id : Str, text : Str }
 
+	append_user_message! : Storage, Str => Try(Str, Error)
+	append_user_message! = |Storage.{ db }, message| insert_user_message!(db, message)
+
+	append_session_message! : Storage, Str, Str => Try(Str, Error)
+	append_session_message! = |Storage.{ db }, session, message| transaction!(
+		db,
+		|| {
+			require_session!(db, session)?
+			source = insert_id!(db, "INSERT INTO chat_events (role, content, routed) VALUES ('user', ?1, 1) RETURNING CAST(id AS TEXT)", [message])?
+			_ = insert_input!(db, session, message, source)?
+			Ok(source)
+		},
+	)
+
+	pending_messages! : Storage => Try(List({ id : Str, content : Str }), Error)
+	pending_messages! = |Storage.{ db }| query_rows!(
+		db,
+		"SELECT id, content FROM chat_events WHERE role = 'user' AND routed = 0 ORDER BY id LIMIT 10",
+		[],
+		|statement| {
+			id = column!(statement, 0)?
+			content = column!(statement, 1)?
+			Ok({ id, content })
+		},
+	)
+
+	queued_inputs! : Storage => Try(List(QueuedInput), Error)
+	queued_inputs! = |Storage.{ db }| query_rows!(
+		db,
+		"SELECT session_id, event_id FROM worker_session_events WHERE kind = 'message_received' AND turn_id IS NULL AND source_chat_event_id IS NOT NULL ORDER BY event_id LIMIT 10",
+		[],
+		|statement| {
+			session_id = column!(statement, 0)?
+			event_id = column!(statement, 1)?
+			Ok({ session_id, event_id })
+		},
+	)
+
 	queue_route! : Storage, Str, Str, List(QueuedInstruction) => Try(List(QueuedInput), Error)
 	queue_route! = |Storage.{ db }, message, reply, instructions| transaction!(
 		db,
 		|| {
-			source = insert_id!(db, "INSERT INTO chat_events (role, content) VALUES ('user', ?1) RETURNING CAST(id AS TEXT)", [message])?
+			source = insert_user_message!(db, message)?
 			queue_source!(db, source, reply, instructions)
 		},
 	)
@@ -127,6 +165,9 @@ Storage := { db : Sqlite.Connection }.{
 	}
 }
 
+insert_user_message! : Sqlite.Connection, Str => Try(Str, Storage.Error)
+insert_user_message! = |db, message| insert_id!(db, "INSERT INTO chat_events (role, content) VALUES ('user', ?1) RETURNING CAST(id AS TEXT)", [message])
+
 queue_source! : Sqlite.Connection, Str, Str, List(Storage.QueuedInstruction) => Try(List(Storage.QueuedInput), Storage.Error)
 queue_source! = |db, source, reply, instructions| {
 	status = query!(db, "SELECT routed FROM chat_events WHERE id = ?1 AND role = 'user'", [source])?
@@ -179,7 +220,7 @@ read_chat! = |statement| {
 recent_chat_sql : Str
 recent_chat_sql = Str.join_with(
 	[
-		"WITH recent AS (SELECT * FROM chat_events ORDER BY id DESC LIMIT 20)",
+		"WITH recent AS (SELECT * FROM chat_events WHERE role != 'user' OR routed = 1 ORDER BY id DESC LIMIT 20)",
 		"SELECT recent.role, substr(recent.content, 1, 2000), outcome.session_id IS NOT NULL, outcome.session_id",
 		"FROM recent",
 		"LEFT JOIN worker_session_events AS outcome ON outcome.event_id = recent.worker_outcome_event_id",

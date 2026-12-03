@@ -7,7 +7,13 @@ use crate::abi::{self, RocList, RocListWith, RocStr};
 
 #[unsafe(no_mangle)]
 extern "C" fn roc_http_send(request: abi::HttpSendArg0) -> abi::HttpSendResult {
-    let result = send(&request);
+    let result = if request.timeout_ms == 0 {
+        Err("HTTP timeout must be greater than zero".into())
+    } else if crate::task::is_running() {
+        send_in_task(&request)
+    } else {
+        send(&request).map_err(|error| error.to_string())
+    };
     let host = abi::make_roc_host(null_mut());
     unsafe { request.decref(&host) };
     match result {
@@ -20,16 +26,13 @@ extern "C" fn roc_http_send(request: abi::HttpSendArg0) -> abi::HttpSendResult {
         Err(error) => abi::HttpSendResult {
             tag: abi::HttpSendResultTag::Err,
             payload: abi::HttpSendResultPayload {
-                err: ManuallyDrop::new(RocStr::from_str(&error.to_string(), &host)),
+                err: ManuallyDrop::new(RocStr::from_str(&error, &host)),
             },
         },
     }
 }
 
 fn send(request: &abi::HttpSendArg0) -> Result<abi::HttpSendOk, Box<dyn Error>> {
-    if request.timeout_ms == 0 {
-        return Err("HTTP timeout must be greater than zero".into());
-    }
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_millis(request.timeout_ms)))
         .http_status_as_error(false)
@@ -49,6 +52,49 @@ fn send(request: &abi::HttpSendArg0) -> Result<abi::HttpSendOk, Box<dyn Error>> 
         .iter()
         .map(|(name, value)| Ok((name.as_str(), value.to_str()?)))
         .collect::<Result<_, ureq::http::header::ToStrError>>()?;
+    Ok(response_to_roc(response.status().as_u16(), headers, &bytes))
+}
+
+fn send_in_task(request: &abi::HttpSendArg0) -> Result<abi::HttpSendOk, String> {
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .timeout(Duration::from_millis(request.timeout_ms))
+        .build()
+        .map_err(|err| err.to_string())?;
+    let method = reqwest::Method::from_bytes(request.method.as_str().as_bytes())
+        .map_err(|err| err.to_string())?;
+    let mut builder = client.request(method, request.url.as_str());
+    for header in request.headers.as_slice() {
+        builder = builder.header(header.name.as_str(), header.value.as_str());
+    }
+    let builder = builder.body(request.body.as_slice().to_vec());
+    let (status, headers, bytes) = crate::task::wait(async move {
+        let response = builder
+            .send()
+            .await
+            .map_err(|err| err.without_url().to_string())?;
+        let status = response.status().as_u16();
+        let headers = response.headers().clone();
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|err| err.without_url().to_string())?;
+        Ok::<_, String>((status, headers, bytes))
+    })?;
+    let headers = headers
+        .iter()
+        .map(|(name, value)| {
+            Ok((
+                name.as_str(),
+                value.to_str().map_err(|err| err.to_string())?,
+            ))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok(response_to_roc(status, headers, &bytes))
+}
+
+fn response_to_roc(status: u16, headers: Vec<(&str, &str)>, bytes: &[u8]) -> abi::HttpSendOk {
     let host = abi::make_roc_host(null_mut());
     let body = unsafe { RocListWith::<u8, false>::allocate(bytes.len(), &host) };
     if !bytes.is_empty() {
@@ -66,11 +112,11 @@ fn send(request: &abi::HttpSendArg0) -> Result<abi::HttpSendOk, Box<dyn Error>> 
                 });
         }
     }
-    Ok(abi::HttpSendOk {
-        status: response.status().as_u16(),
+    abi::HttpSendOk {
+        status,
         headers: roc_headers,
         body,
-    })
+    }
 }
 
 #[cfg(test)]

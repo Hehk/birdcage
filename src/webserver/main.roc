@@ -3,6 +3,7 @@ app [main!] { core: "../core/main.roc", pf: platform "../../platform/main.roc" }
 import pf.Env
 import pf.HttpServer
 import pf.Stderr
+import pf.Task
 import core.Core
 
 decode_message : Str -> Try({ message : Str, session : [Route, Existing(Str)] }, [InvalidMessage])
@@ -46,39 +47,41 @@ message_response! = |storage, token, request| {
 		Ok(value) => value
 		Err(InvalidMessage) => return { status: 400, body: "Expected a JSON object with a message string and optional session_id string" }
 	}
-	key = Env.var!("OPENAI_API_KEY") ?? ""
-	if key.is_empty() {
-		return { status: 503, body: "OPENAI_API_KEY is not configured" }
-	}
 	result = match parsed.session {
-		Route => match Core.message!(storage, key, parsed.message, |_update| {}) {
-			Ok(reply) => Ok(
-				Json.to_str(
-					{
-						reply
-					},
-				),
-			)
-			Err(detail) => Err(detail)
-		}
-		Existing(id) => match Core.message_session!(storage, key, id, parsed.message, |_reply| {}) {
-			Ok({ id: session_id, answer: _ }) => Ok(
-				Json.to_str(
-					{
-						session_id
-					},
-				),
-			)
-			Err(detail) => Err(detail)
+		Route => Core.submit_message!(storage, parsed.message)
+		Existing(id) => match Core.submit_session_message!(storage, id, parsed.message) {
+			Ok(event_id) => Ok(event_id)
+			Err(UnknownSession) => return { status: 404, body: "Session not found" }
+			Err(SubmitFailed(detail)) => Err(detail)
 		}
 	}
 	match result {
-		Ok(body) => HttpServer.text(body)
+		Ok(event_id) => { status: 202, body: Json.to_str({ chat_event_id: event_id }) }
 		Err(detail) => {
 			Stderr.line!("Message failed: ${detail}")
 			{ status: 500, body: "Message failed" }
 		}
 	}
+}
+
+coordinator! : Str => {}
+coordinator! = |key| {
+	storage = match Core.open_storage!() {
+		Ok(value) => value
+		Err(detail) => {
+			Stderr.line!("Coordinator: ${detail}")
+			return {}
+		}
+	}
+	while !key.is_empty() {
+		match Core.process_pending!(storage, key) {
+			Ok({}) => {}
+			Err(detail) => Stderr.line!("Coordinator: ${detail}")
+		}
+		Task.sleep!(250)
+	}
+	_ = Core.close_storage!(storage)
+	{}
 }
 
 main! : List(Str) => I32
@@ -108,6 +111,12 @@ main! = |_args| {
 	match server.serve!(address) {
 		Ok({}) => {
 			Stderr.line!("Listening on http://${address}")
+			key = Env.var!("OPENAI_API_KEY") ?? ""
+			if key.is_empty() {
+				Stderr.line!("OPENAI_API_KEY is not configured; messages will remain queued")
+			} else {
+				Task.run!(Box.box(|| coordinator!(key)))
+			}
 			0
 		}
 		Err(detail) => {

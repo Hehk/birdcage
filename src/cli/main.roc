@@ -22,6 +22,22 @@ expect parse_message_args(["hello", "--session"]) == Err(InvalidMessageArgs)
 handle_message! : List(Str) => Try({}, Str)
 handle_message! = |args| {
 	parsed = parse_message_args(args).map_err(|InvalidMessageArgs| "Invalid message")?
+	storage = Core.open_storage!()?
+	result = match parsed.session {
+		Route => match Core.submit_message!(storage, parsed.message) {
+			Ok(id) => Ok("chat_event_id: ${id}")
+			Err(error) => Err(error)
+		}
+		Existing(id) => message_session!(storage, id, parsed.message)
+	}
+	closed = Core.close_storage!(storage)
+	reply = result?
+	closed?
+	Stdout.line!(reply)
+	Ok({})
+}
+
+message_session! = |storage, id, message| {
 	key = Env.var!("OPENAI_API_KEY").map_err(
 		|error| match error {
 			NotFound => "OPENAI_API_KEY not found"
@@ -31,27 +47,12 @@ handle_message! = |args| {
 	if key.is_empty() {
 		return Err("OPENAI_API_KEY is empty")
 	}
-	storage = Core.open_storage!()?
-	result = match parsed.session {
-		Route => match Core.message!(storage, key, parsed.message, Stdout.line!) {
-			Ok(_) => Ok({})
-			Err(error) => Err(error)
-		}
-		Existing(id) => match Core.message_session!(storage, key, id, parsed.message, |_reply| {}) {
-			Ok({ answer, id: session_id }) => {
-				Stdout.line!("${answer}\nsession_id: ${session_id}")
-				Ok({})
-			}
-			Err(error) => Err(error)
-		}
-	}
-	closed = Core.close_storage!(storage)
-	result?
-	closed
+	{ answer, id: session_id } = Core.message_session!(storage, key, id, message, |_reply| {})?
+	Ok("${answer}\nsession_id: ${session_id}")
 }
 
 handle_help! = || {
-	Stdout.line!("Usage: birdcage message [--session <id>] <text>\n       birdcage message <text> --session <id>")
+	Stdout.line!("Usage: birdcage message [--session <id>] <text>\n       birdcage message <text> --session <id>\nWithout --session, message saves the request and returns its chat event ID.")
 	0
 }
 

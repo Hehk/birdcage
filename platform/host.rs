@@ -9,6 +9,7 @@ mod http_server;
 mod process;
 mod random;
 mod sqlite;
+mod task;
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
@@ -34,6 +35,7 @@ fn main() -> std::process::ExitCode {
     EXIT_CODE.set(None);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_io()
+        .enable_time()
         .build()
         .unwrap();
     let status = tokio::task::LocalSet::new().block_on(&runtime, async {
@@ -59,7 +61,11 @@ fn roc_strings(args: &[String]) -> abi::RocList<RocStr> {
 
 fn spawn(future: impl Future<Output = ()> + 'static) {
     let task = tokio::task::spawn_local(future);
-    PENDING.with(|pending| pending.borrow_mut().push(task));
+    PENDING.with(|pending| {
+        let mut pending = pending.borrow_mut();
+        pending.retain(|task| !task.is_finished());
+        pending.push(task);
+    });
 }
 
 #[unsafe(no_mangle)]
