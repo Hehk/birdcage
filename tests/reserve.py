@@ -2,6 +2,7 @@
 from collections import Counter
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler
+from pathlib import Path
 from queue import Queue
 import socket
 from subprocess import PIPE, Popen
@@ -52,6 +53,9 @@ def check():
                 reader.start()
                 try:
                     assert reached.wait(6), 'never filled the 60 general slots'
+                    # Linux exposes io_uring's kernel I/O workers as tasks too.
+                    names = [p.read_text().strip() for p in Path(f'/proc/{proc.pid}/task').glob('*/comm')]
+                    assert [n for n in names if not n.startswith('iou-wrk-')] == ['burst'], names
                     conn = HTTPConnection('127.0.0.1', port, timeout=2)
                     try:
                         conn.request('GET', '/probe')

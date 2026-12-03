@@ -99,7 +99,8 @@ def submissions(rng, env, trace):
     # Initialize first: exercise concurrent message commits, not database creation.
     def submit(msg):
         result = subprocess.run([BUILD/'birdcage', 'message', msg], env=env,
-                                check=True, timeout=12, capture_output=True, text=True)
+                                timeout=12, capture_output=True, text=True)
+        assert result.returncode == 0, (msg, result.returncode, result.stderr)
         prefix, sep, value = result.stdout.strip().partition(': ')
         assert (prefix, sep) == ('chat_event_id', ': '), result.stdout
         return int(value), msg

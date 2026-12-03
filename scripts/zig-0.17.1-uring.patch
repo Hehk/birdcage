@@ -1,0 +1,38 @@
+--- a/lib/std/Io/Uring.zig
++++ b/lib/std/Io/Uring.zig
+@@ -2405,4 +2404,0 @@
+-            .net_accept => |o| {
+-                _ = o;
+-                @panic("TODO implement batchDrainSubmitted for net_receive");
+-            },
+@@ -2528 +2523,0 @@
+-                .net_accept => @panic("TODO"),
+@@ -5071,2 +5065,0 @@
+-    _ = ev;
+-    _ = listen_handle;
+@@ -5074 +5067,24 @@
+-    return error.NetworkDown;
++    var region: CancelRegion = .init();
++    defer region.deinit();
++    var storage: PosixAddress = undefined;
++    while (true) {
++        var len: linux.socklen_t = @sizeOf(PosixAddress);
++        const thread = try region.awaitIoUring();
++        const sqe = thread.enqueue();
++        sqe.prep_accept(listen_handle, &storage.any, &len, linux.SOCK.CLOEXEC);
++        sqe.user_data = @intFromPtr(region.fiber);
++        ev.yield(null, .nothing);
++        const completion = region.completion();
++        switch (completion.errno()) {
++            .SUCCESS => return .{ .handle = completion.result, .address = addressFromPosix(&storage) },
++            .INTR, .CANCELED, .CONNABORTED => continue,
++            .NFILE => return error.SystemFdQuotaExceeded,
++            .MFILE => return error.ProcessFdQuotaExceeded,
++            .NOMEM, .NOBUFS => return error.SystemResources,
++            .INVAL => return error.SocketNotListening,
++            .AGAIN => return error.WouldBlock,
++            .PERM => return error.BlockedByFirewall,
++            .NETDOWN => return error.NetworkDown,
++            else => |err| return unexpectedErrno(err),
++        }
++    }

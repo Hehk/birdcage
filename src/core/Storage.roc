@@ -23,7 +23,7 @@ Storage := { db : Sqlite.Connection }.{
 	connect! : Str => Try(Storage, Error)
 	connect! = |path| {
 		db = Sqlite.open!(path).map_err(|error| DatabaseFailed(error))?
-		match Sqlite.exec!(db, "PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 2000;") {
+		match Sqlite.exec!(db, "PRAGMA foreign_keys = ON;") {
 			Ok({}) => Ok(Storage.{ db })
 			Err(error) => {
 				_ = Sqlite.close!(db)
@@ -36,14 +36,14 @@ Storage := { db : Sqlite.Connection }.{
 	close! = |Storage.{ db }| Sqlite.close!(db).map_err(|error| DatabaseFailed(error))
 
 	add_session! : Storage, Str => Try({}, Error)
-	add_session! = |Storage.{ db }, id| execute!(db, "INSERT INTO worker_sessions (id) VALUES (?1)", [id])
+	add_session! = |Storage.{ db }, id| transaction!(db, || execute!(db, "INSERT INTO worker_sessions (id) VALUES (?1)", [id]))
 
 	QueuedInstruction : { session_id : Str, create_session : Bool, text : Str }
 	QueuedInput : { session_id : Str, event_id : Str }
 	ClaimedInput : { turn_id : Str, text : Str }
 
 	append_user_message! : Storage, Str => Try(Str, Error)
-	append_user_message! = |Storage.{ db }, message| insert_user_message!(db, message)
+	append_user_message! = |Storage.{ db }, message| transaction!(db, || insert_user_message!(db, message))
 
 	append_session_message! : Storage, Str, Str => Try(Str, Error)
 	append_session_message! = |Storage.{ db }, session, message| transaction!(
@@ -119,11 +119,14 @@ Storage := { db : Sqlite.Connection }.{
 	)
 
 	append_event! : Storage, Str, Event => Try({}, Error)
-	append_event! = |Storage.{ db }, id, event| match event {
-		Assistant(content) => execute!(db, "INSERT INTO worker_session_events (session_id, kind, content) VALUES (?1, 'assistant', ?2)", [id, content])
-		ToolCall({ tool, call_id, arguments }) => execute!(db, "INSERT INTO worker_session_events (session_id, kind, tool, call_id, arguments) VALUES (?1, 'tool_call', ?2, ?3, ?4)", [id, tool, call_id, arguments])
-		ToolResult({ tool, call_id, content }) => execute!(db, "INSERT INTO worker_session_events (session_id, kind, tool, call_id, content) VALUES (?1, 'tool_result', ?2, ?3, ?4)", [id, tool, call_id, content])
-	}
+	append_event! = |Storage.{ db }, id, event| transaction!(
+		db,
+		|| match event {
+			Assistant(content) => execute!(db, "INSERT INTO worker_session_events (session_id, kind, content) VALUES (?1, 'assistant', ?2)", [id, content])
+			ToolCall({ tool, call_id, arguments }) => execute!(db, "INSERT INTO worker_session_events (session_id, kind, tool, call_id, arguments) VALUES (?1, 'tool_call', ?2, ?3, ?4)", [id, tool, call_id, arguments])
+			ToolResult({ tool, call_id, content }) => execute!(db, "INSERT INTO worker_session_events (session_id, kind, tool, call_id, content) VALUES (?1, 'tool_result', ?2, ?3, ?4)", [id, tool, call_id, content])
+		},
+	)
 
 	load_messages! : Storage, Str => Try(List(Message), Error)
 	load_messages! = |Storage.{ db }, id| {
@@ -267,8 +270,9 @@ routing_candidates_sql = Str.join_with(
 
 initialize! : Sqlite.Connection => Try({}, Storage.Error)
 initialize! = |db| {
+	Sqlite.enable_wal!(db).map_err(|error| DatabaseFailed(error))?
 	# Table rebuilds must not invalidate incoming references mid-migration.
-	Sqlite.exec!(db, "PRAGMA foreign_keys = OFF; PRAGMA busy_timeout = 2000; PRAGMA journal_mode = WAL;").map_err(|error| DatabaseFailed(error))?
+	Sqlite.exec!(db, "PRAGMA foreign_keys = OFF;").map_err(|error| DatabaseFailed(error))?
 	transaction!(
 		db,
 		|| {
@@ -460,7 +464,7 @@ schema = Str.join_with(
 
 transaction! : Sqlite.Connection, (() => Try(a, Storage.Error)) => Try(a, Storage.Error)
 transaction! = |db, action!| {
-	Sqlite.exec!(db, "BEGIN IMMEDIATE").map_err(|error| DatabaseFailed(error))?
+	Sqlite.begin_immediate!(db).map_err(|error| DatabaseFailed(error))?
 	result = match action!() {
 		Ok(value) => match Sqlite.exec!(db, "COMMIT") {
 			Ok({}) => Ok(value)

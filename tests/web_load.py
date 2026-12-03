@@ -31,7 +31,7 @@ def exercise(build, env, seed):
 
     log = Path(env['HOME'])/'server.log'
     with log.open('w') as output, subprocess.Popen([build/'birdcage-server'], stderr=output,
-            env={**env, 'BIRDCAGE_API_TOKEN': token}) as proc:
+            env={**env, 'BIRDCAGE_LISTEN': '127.0.0.1:3000', 'BIRDCAGE_API_TOKEN': token}) as proc:
         try:
             end = time.monotonic() + 5
             while 'Listening on http://127.0.0.1:3000' not in log.read_text():

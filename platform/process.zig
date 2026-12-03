@@ -10,7 +10,7 @@ fn run(program: []const u8, args: []const h.Str) !h.abi.ProcessRunOk {
         slot.* = if (i == 0) program else args[i - 1].asSlice();
         if (std.mem.findScalar(u8, slot.*, 0) != null) return error.EmbeddedNul;
     }
-    const fds = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    const fds = try std.Io.Uring.pipe2(.{ .CLOEXEC = true });
     const reader: std.Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = false } };
     defer reader.close(h.io);
     var child = blk: {
@@ -53,7 +53,5 @@ fn run(program: []const u8, args: []const h.Str) !h.abi.ProcessRunOk {
 export fn roc_process_run(p: h.Str, args: h.Strings) T {
     defer p.decref(&h.host);
     defer h.abi.decrefListOfStr(args, &h.host);
-    h.leave();
-    defer h.enter();
     return h.ok(T, run(p.asSlice(), args.items()) catch |e| return h.fail(T, h.str(@errorName(e))));
 }

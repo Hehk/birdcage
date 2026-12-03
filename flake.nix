@@ -14,6 +14,7 @@
             url = "https://ziglang.org/download/${version}/zig-x86_64-linux-${version}.tar.xz";
             hash = "sha256-NYGGPjy8/Q/ODvxoLOfp6T2pZmipd3kdNWom0qfpsXo=";
           };
+          patches = [ ./scripts/zig-0.17.1-uring.patch ];
           dontStrip = true;
           installPhase = ''
             mkdir -p $out/bin $out/lib
@@ -48,7 +49,7 @@
           sqlite
           python3
           just
-          curl
+          (curl.override { c-aresSupport = true; })
           gnutar
           gzip
           coreutils

@@ -18,26 +18,32 @@ export fn main(argc: c_int, argv: [*][*:0]u8) c_int {
         return 2;
     };
     h.environ = .{ .block = .{ .slice = std.mem.span(std.c.environ) } };
-    var pool: std.Io.Threaded = .init(h.A, .{ .environ = h.environ, .async_limit = .nothing, .concurrent_limit = .limited(64) });
-    defer pool.deinit();
-    h.io = pool.io();
+    var loop: std.Io.Evented = undefined;
+    loop.init(h.A, .{ .thread_limit = 0, .environ = h.environ }) catch |err| {
+        std.debug.print("Cannot initialize io_uring: {t}\n", .{err});
+        return 1;
+    };
+    defer loop.deinit();
+    h.io = loop.io();
     const c = @import("native");
     if (c.curl_global_init(c.CURL_GLOBAL_DEFAULT) != c.CURLE_OK) return 1;
     defer c.curl_global_cleanup();
-    task.pool.init(h.io, .{});
+    if (c.curl_version_info(c.CURLVERSION_NOW).*.ares == null) {
+        std.debug.print("Birdcage needs libcurl with c-ares, not threaded DNS\n", .{});
+        return 1;
+    }
+    task.jobs.init(h.io, .{});
     const list = h.Strings.allocate(args.len, &h.host);
     for (args, 0..) |arg, i| list.elements_ptr.?[i] = h.str(std.mem.span(arg));
     var status: i32 = undefined;
-    task.pool.submit(.foreground, runMain, .{ list, &status }) catch {
+    task.jobs.submit(.foreground, runMain, .{ list, &status }) catch {
         abi.decrefListOfStr(list, &h.host);
         return 1;
     };
-    task.pool.finish();
+    task.jobs.finish();
     return exit_code orelse status;
 }
 fn runMain(list: h.Strings, status: *i32) void {
-    h.enter();
-    defer h.leave();
     status.* = abi.roc_main(list);
 }
 export fn roc_alloc(len: usize, alignment: usize) *anyopaque {
@@ -65,8 +71,6 @@ export fn roc_exit_code(code: i32) void {
 var line_lock: std.Io.Mutex = .init;
 fn line(file: std.Io.File, s: h.Str) void {
     defer s.decref(&h.host);
-    h.leave();
-    defer h.enter();
     line_lock.lockUncancelable(h.io);
     defer line_lock.unlock(h.io);
     file.writeStreamingAll(h.io, s.asSlice()) catch std.process.exit(1);

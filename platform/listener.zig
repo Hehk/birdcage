@@ -10,8 +10,9 @@ fn handle(stream: net.Stream, cb: Callback) !void {
     defer stream.close(h.io);
     var in: [8192]u8 = undefined;
     var out: [8192]u8 = undefined;
-    var reader = stream.reader(h.io, &in);
-    var writer = stream.writer(h.io, &out);
+    const file: std.Io.File = .{ .handle = stream.socket.handle, .flags = .{ .nonblocking = false } };
+    var reader = file.readerStreaming(h.io, &in);
+    var writer = file.writerStreaming(h.io, &out);
     var http = std.http.Server.init(&reader.interface, &writer.interface);
     var r = try http.receiveHead();
     const method = r.head.method;
@@ -20,22 +21,14 @@ fn handle(stream: net.Stream, cb: Callback) !void {
     if (!std.unicode.utf8ValidateSlice(path)) return r.respond("Invalid path", .{ .status = .bad_request, .keep_alive = false });
     // The server reader invalidates header slices when the request body is read.
     const owned_path = h.str(path);
-    defer {
-        h.enter();
-        owned_path.decref(&h.host);
-        h.leave();
-    }
+    defer owned_path.decref(&h.host);
     var auth = h.Str.empty();
     var headers = r.iterateHeaders();
     while (headers.next()) |field| if (std.ascii.eqlIgnoreCase(field.name, "authorization")) {
         if (std.unicode.utf8ValidateSlice(field.value)) auth = h.str(field.value);
         break;
     };
-    defer {
-        h.enter();
-        auth.decref(&h.host);
-        h.leave();
-    }
+    defer auth.decref(&h.host);
     const body_reader = try r.readerExpectContinue(&.{});
     const body = body_reader.allocRemaining(h.A, .limited(65536)) catch |e| switch (e) {
         error.StreamTooLong => return r.respond("Body too large", .{ .status = .payload_too_large, .keep_alive = false }),
@@ -43,17 +36,11 @@ fn handle(stream: net.Stream, cb: Callback) !void {
     };
     defer h.A.free(body);
     if (!std.unicode.utf8ValidateSlice(body)) return r.respond("Invalid UTF-8", .{ .status = .bad_request, .keep_alive = false });
-    h.enter();
     h.abi.increfErasedCallable(cb, 1);
     owned_path.incref(1);
     auth.incref(1);
     const reply = h.abi.roc_http_dispatch(cb, .{ .method = h.str(@tagName(method)), .path = owned_path, .body = h.str(if (method == .GET) "" else body), .authorization = auth });
-    h.leave();
-    defer {
-        h.enter();
-        reply.decref(&h.host);
-        h.leave();
-    }
+    defer reply.decref(&h.host);
     if (reply.status < 200 or reply.status > 999) return r.respond("Invalid response status", .{ .status = .internal_server_error, .keep_alive = false });
     try r.respond(reply.body.asSlice(), .{ .status = @fromBackingInt(@intCast(reply.status)), .keep_alive = false, .extra_headers = &.{.{ .name = "Content-Type", .value = "text/plain; charset=utf-8" }} });
 }
@@ -63,23 +50,15 @@ fn connection(stream: net.Stream, cb: Callback) void {
 fn serve(listener: net.Server, cb: Callback) void {
     var server = listener;
     defer server.deinit(h.io);
-    defer {
-        h.enter();
-        h.abi.decrefErasedCallable(cb, &h.host);
-        h.leave();
-    }
+    defer h.abi.decrefErasedCallable(cb, &h.host);
     while (true) {
         const stream = server.accept(h.io) catch |e| {
             std.debug.print("HTTP accept: {t}\n", .{e});
             return;
         };
-        h.enter();
         h.abi.increfErasedCallable(cb, 1);
-        h.leave();
-        task.pool.submit(.foreground, ownedConnection, .{ stream, cb }) catch {
-            h.enter();
+        task.jobs.submit(.foreground, ownedConnection, .{ stream, cb }) catch {
             h.abi.decrefErasedCallable(cb, &h.host);
-            h.leave();
             // Do not let a non-reading client block the accept loop on rejection.
             const msg = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
             _ = std.os.linux.sendto(stream.socket.handle, msg.ptr, msg.len, std.os.linux.MSG.DONTWAIT | std.os.linux.MSG.NOSIGNAL, null, 0);
@@ -88,18 +67,15 @@ fn serve(listener: net.Server, cb: Callback) void {
     }
 }
 fn ownedConnection(stream: net.Stream, cb: Callback) void {
-    defer {
-        h.enter();
-        h.abi.decrefErasedCallable(cb, &h.host);
-        h.leave();
-    }
+    defer h.abi.decrefErasedCallable(cb, &h.host);
     connection(stream, cb);
 }
 fn listen(addr: []const u8, cb: Callback) !void {
     const ip = try net.IpAddress.parseLiteral(addr);
-    var server = try ip.listen(h.io, .{ .reuse_address = true });
+    // Only bind/listen is synchronous. This std.Io facade cannot start threads.
+    var server = try ip.listen(std.Io.Threaded.global_single_threaded.io(), .{ .reuse_address = true });
     errdefer server.deinit(h.io);
-    try task.pool.submit(.foreground, serve, .{ server, cb });
+    try task.jobs.submit(.foreground, serve, .{ server, cb });
 }
 export fn roc_http_listen(address: h.Str, callback: Callback) T {
     defer address.decref(&h.host);

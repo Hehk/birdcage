@@ -6,6 +6,8 @@ Sqlite := [].{
 
 	version! : () => Try(Str, [DatabaseFailed(Str)])
 	open! : Str => Try(Connection, Error)
+	begin_immediate! : Connection => Try({}, Error)
+	enable_wal! : Connection => Try({}, Error)
 	exec! : Connection, Str => Try({}, Error)
 	close! : Connection => Try({}, Error)
 	prepare! : Connection, Str => Try(Statement, Error)

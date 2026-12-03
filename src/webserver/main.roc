@@ -109,7 +109,7 @@ main! = |_args| {
 		}
 	}
 	token = Env.var!("BIRDCAGE_API_TOKEN") ?? ""
-	address = "127.0.0.1:3000"
+	address = Env.var!("BIRDCAGE_LISTEN") ?? "127.0.0.1:3000"
 	server = HttpServer.create()
 		.get("/", |_path| HttpServer.text("Hello, world!"))
 		.get(

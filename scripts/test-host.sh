@@ -13,3 +13,4 @@ BIRDCAGE_UTF8_TEST=🦜 build/effects "$tmp"
 [[ $(timeout 5 build/concurrency timer) == $'peer\nawake' ]]
 python3 tests/overlap.py
 python3 -B tests/reserve.py
+python3 -B tests/sqlite_wait.py

@@ -17,6 +17,24 @@ fn token(s: []const u8) bool {
     for (s) |ch| if (!std.ascii.isAlphanumeric(ch) and std.mem.indexOfScalar(u8, "!#$%&'*+-.^_`|~", ch) == null) return false;
     return true;
 }
+// curl_multi_perform never waits for socket readiness. While a transfer is
+// pending, park its fiber (including during c-ares DNS) rather than the loop.
+fn transfer(e: *c.CURL) !c.CURLcode {
+    const m = c.curl_multi_init() orelse return error.OutOfMemory;
+    defer _ = c.curl_multi_cleanup(m);
+    if (c.curl_multi_add_handle(m, e) != c.CURLM_OK) return error.CurlMulti;
+    defer _ = c.curl_multi_remove_handle(m, e);
+    while (true) {
+        var running: c_int = undefined;
+        if (c.curl_multi_perform(m, &running) != c.CURLM_OK) return error.CurlMulti;
+        if (running == 0) break;
+        try h.io.sleep(.fromMilliseconds(5), .awake);
+    }
+    var left: c_int = undefined;
+    const msg = c.curl_multi_info_read(m, &left);
+    if (msg == null or msg.*.msg != c.CURLMSG_DONE) return error.CurlMulti;
+    return msg.*.data.result;
+}
 fn send(req: *const Request) !T {
     if (req.timeout_ms == 0 or req.timeout_ms > std.math.maxInt(c_long)) return error.InvalidTimeout;
     const e = c.curl_easy_init() orelse return error.OutOfMemory;
@@ -51,11 +69,7 @@ fn send(req: *const Request) !T {
     try set(e, c.CURLOPT_WRITEFUNCTION, &receive);
     try set(e, c.CURLOPT_WRITEDATA, &bytes);
     try set(e, c.CURLOPT_NOSIGNAL, @as(c_long, 1));
-    // One total deadline on this worker; do not enqueue a fetch and timer
-    // that a saturated pool would have to run before this job could finish.
-    h.leave();
-    const rc = c.curl_easy_perform(e);
-    h.enter();
+    const rc = try transfer(e);
     if (rc == c.CURLE_OPERATION_TIMEDOUT) return error.Timeout;
     if (rc != c.CURLE_OK) return h.fail(T, h.str(std.mem.span(c.curl_easy_strerror(rc))));
     var status: c_long = 0;

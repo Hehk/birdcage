@@ -13,12 +13,13 @@ fn mark(event: *std.Io.Event, io: std.Io) void {
     event.set(io);
 }
 
-test "background saturation reserves both a worker and queue admission for foreground" {
-    var backend: std.Io.Threaded = .init(std.testing.allocator, .{ .concurrent_limit = .limited(3) });
+test "background saturation reserves both a fiber and queue admission for foreground" {
+    var backend: std.Io.Evented = undefined;
+    try backend.init(std.testing.allocator, .{ .thread_limit = 0 });
     defer backend.deinit();
     const io = backend.io();
     var s: Scheduler = undefined;
-    s.init(io, .{ .workers = 3, .general = 2, .waiting = 4, .background_waiting = 3 });
+    s.init(io, .{ .in_flight = 3, .general = 2, .waiting = 4, .background_waiting = 3 });
     defer s.finish();
     var blockers: [3]Gate = .{ .{}, .{}, .{} };
     var queued: [4]std.Io.Event = .{ .unset, .unset, .unset, .unset };
@@ -49,11 +50,12 @@ const Record = struct {
     }
 };
 test "contested dispatch is FIFO per class with bounded foreground preference" {
-    var backend: std.Io.Threaded = .init(std.testing.allocator, .{ .concurrent_limit = .limited(1) });
+    var backend: std.Io.Evented = undefined;
+    try backend.init(std.testing.allocator, .{ .thread_limit = 0 });
     defer backend.deinit();
     const io = backend.io();
     var s: Scheduler = undefined;
-    s.init(io, .{ .workers = 1, .general = 1, .waiting = 16, .background_waiting = 15 });
+    s.init(io, .{ .in_flight = 1, .general = 1, .waiting = 16, .background_waiting = 15 });
     var first: Gate = .{};
     var log: Record = .{};
     {
