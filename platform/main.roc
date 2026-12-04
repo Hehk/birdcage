@@ -19,6 +19,7 @@ platform "birdcage"
 		"roc_file_directory_path": File.directory_path!,
 		"roc_file_list_directories": File.list_directories!,
 		"roc_file_list_files": File.list_files!,
+		"roc_file_lock_until_exit": File.lock_until_exit!,
 		"roc_file_read": File.read!,
 		"roc_file_read_beneath": File.read_beneath!,
 		"roc_file_write": File.write!,
@@ -42,7 +43,7 @@ platform "birdcage"
 		"roc_stdout_line": Stdout.line!,
 		"roc_task_exclusive": Task.exclusive_boxed!,
 		"roc_task_reserve": Task.reserve!,
-		"roc_task_run": Task.try_run!,
+		"roc_task_run": Task.run_boxed!,
 		"roc_task_sleep": Task.sleep!,
 		"roc_task_start": Task.start!,
 	}

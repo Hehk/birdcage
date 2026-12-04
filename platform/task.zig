@@ -2,7 +2,7 @@ const std = @import("std");
 const h = @import("common.zig");
 pub var jobs: @import("scheduler.zig").Scheduler = undefined;
 const Callback = h.abi.RocErasedCallable;
-const Result = h.abi.TaskTry_runResult;
+const Result = h.abi.TaskRun_boxedResult;
 fn invoke(cb: Callback) void {
     h.abi.roc_deferred(cb);
 }

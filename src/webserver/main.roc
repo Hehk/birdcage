@@ -143,11 +143,14 @@ main! = |_args| {
 		Ok({}) => {
 			Stderr.line!("Listening on http://${address}")
 			if !pending.is_empty() {
-				Task.run!(
+				match Task.run!(
 					|| for id in pending {
 						process!(key, id)
 					},
-				)
+				) {
+					Ok({}) => {}
+					Err(detail) => Stderr.line!("Could not schedule startup recovery: ${detail}")
+				}
 			}
 			0
 		}

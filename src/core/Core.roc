@@ -12,6 +12,10 @@ Core := [].{
 		|error| match error {
 			StateDirectoryFailed(reason) => state_directory_message(reason)
 			CreateStorageDirectoryFailed(io) => "Could not create session storage directory: ${io.detail}"
+			LockStorageFailed({ directory, error: lock_error }) => match lock_error.kind {
+				WouldBlock => "Another Birdcage server owns the state directory: ${directory}"
+				_ => "Could not lock state directory ${directory}: ${lock_error.detail}"
+			}
 			OpenStorageFailed(storage) => "Could not open session storage: ${Storage.error_message(storage)}"
 		},
 	)
@@ -62,15 +66,10 @@ Core := [].{
 		}
 		inputs = storage.source_inputs!(id).map_err(Storage.error_message)?
 		for input in inputs {
-			Task.exclusive!(
-				input.session_id,
-				|| {
-					match run_queued_input!(storage, input, key) {
-						Ok(_) => {}
-						Err(detail) => Stderr.line!("Message ${id}: ${detail}")
-					}
-				},
-			)
+			# TODO(RELEASE BLOCKER): Retry rejected durable inputs without a restart.
+			scheduled = Task.run!(|| process_input!(key, id, input))
+			expect scheduled.is_ok()
+			scheduled.map_err(|detail| "Could not schedule worker input ${input.event_id}: ${detail}")?
 		}
 		Ok({})
 	}
@@ -98,6 +97,16 @@ Core := [].{
 	}
 
 }
+
+process_input! : Str, Str, Storage.QueuedInput => {}
+process_input! = |key, source, input| Task.exclusive!(
+	input.session_id,
+	|| match Core.with_storage!(|storage| run_queued_input!(storage, input, key)) {
+		Ok(Ok({})) => {}
+		Ok(Err(detail)) => Stderr.line!("Message ${source}: ${detail}")
+		Err(detail) => Stderr.line!("Message ${source}: ${detail}")
+	},
+)
 
 run_queued_input! : Storage, Storage.QueuedInput, Str => Try({}, Str)
 run_queued_input! = |storage, input, key| {

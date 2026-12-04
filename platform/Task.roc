@@ -1,12 +1,7 @@
-import Stderr
-
 Task := [].{
-	try_run! : Box(() => {}) => Try({}, Str)
-	run! : (() => {}) => {}
-	run! = |callback| match Task.try_run!(Box.box(callback)) {
-		Ok({}) => {}
-		Err(detail) => Stderr.line!("Task rejected: ${detail}")
-	}
+	run_boxed! : Box(() => {}) => Try({}, Str)
+	run! : (() => {}) => Try({}, Str)
+	run! = |callback| Task.run_boxed!(Box.box(callback))
 	reserve! : () => Try(U64, Str)
 	start! : U64, Box(() => {}) => {}
 	after! = |prepare!, work!| {

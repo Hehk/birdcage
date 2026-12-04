@@ -19,6 +19,7 @@ fn failed(err: *c_int, comptime T: type, e: anyerror) T {
         c.ENOENT => .not_found,
         c.EACCES, c.EPERM => .permission_denied,
         c.EEXIST => .already_exists,
+        c.EWOULDBLOCK => .would_block,
         c.EINVAL => .invalid_input,
         c.ENOMEM => .out_of_memory,
         else => switch (e) {
@@ -94,6 +95,18 @@ export fn roc_file_create_dir_all(p: h.Str) Unit {
     const err = &errno_value;
     defer p.decref(&h.host);
     mkdirs(err, p.asSlice()) catch |e| return failed(err, Unit, e);
+    return h.ok(Unit, .{});
+}
+export fn roc_file_lock_until_exit(p: h.Str) Unit {
+    var errno_value: c_int = 0;
+    const err = &errno_value;
+    defer p.decref(&h.host);
+    const f = open(err, p.asSlice(), c.O_CREAT | c.O_RDWR | c.O_NOFOLLOW, 0o600) catch |e| return failed(err, Unit, e);
+    _ = checked(err, c.flock(f.handle, c.LOCK_EX | c.LOCK_NB)) catch |e| {
+        f.close(h.io);
+        return failed(err, Unit, e);
+    };
+    // Keep the descriptor open until exit. Never unlink the lock file.
     return h.ok(Unit, .{});
 }
 export fn roc_file_directory_path(p: h.Str) Text {
