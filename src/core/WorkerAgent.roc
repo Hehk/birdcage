@@ -24,12 +24,60 @@ WorkerAgent := [].{
 		tool: Tools.run!,
 	}
 
-	run! : Storage, Session.Conversation, Effects => Try(Str, Str)
-	run! = |storage, conversation, effects| {
-		input = conversation.messages.map(OpenAI.message_item)
-		run_round!(storage, conversation, effects, input)
+	Completion : { instruction : Str, outcome : Str, failed : Bool }
+
+	run! : Storage, Storage.QueuedInput, Effects, (Completion => Str) => Try({}, Str)
+	run! = |storage, input, effects, format_update!| {
+		id = input.session_id
+		claimed = match storage.claim_input!(input) {
+			Ok(value) => value
+			Err(InputUnavailable) => return Ok({})
+			Err(error) => return Err("Could not claim input for session ${id}: ${Storage.error_message(error)}")
+		}
+		match Session.continue!(storage, id) {
+			Ok(conversation) => {
+				context = conversation.messages.map(OpenAI.message_item)
+				finish_turn!(storage, conversation, claimed, effects, format_update!, context)
+			}
+			Err(error) => fail_turn!(storage, id, claimed, format_update!, continue_session_message(id, error))
+		}
 	}
 }
+
+finish_turn! : Storage, Session.Conversation, Storage.ClaimedInput, WorkerAgent.Effects, (WorkerAgent.Completion => Str), List(OpenAI.InputItem) => Try({}, Str)
+finish_turn! = |storage, conversation, claimed, effects, format_update!, input| {
+	{ answer, context } = match run_round!(storage, conversation, claimed.turn_id, effects, input) {
+		Ok(result) => result
+		Err(detail) => return fail_turn!(storage, conversation.id, claimed, format_update!, detail)
+	}
+	update = format_update!({ instruction: claimed.text, outcome: answer, failed: False })
+	finished = storage.try_finish_turn!(conversation.id, claimed.turn_id, answer, update).map_err(Storage.error_message)?
+	if finished {
+		Ok({})
+	} else {
+		finish_turn!(storage, conversation, claimed, effects, format_update!, context)
+	}
+}
+
+fail_turn! : Storage, Str, Storage.ClaimedInput, (WorkerAgent.Completion => Str), Str => Try({}, Str)
+fail_turn! = |storage, id, claimed, format_update!, detail| {
+	outcome = "Session ${id} failed: ${detail}"
+	update = format_update!({ instruction: claimed.text, outcome, failed: True })
+	storage.record_turn_update!(claimed.turn_id, outcome, update).map_err(Storage.error_message)
+}
+
+continue_session_message = |id, error| match error {
+	InvalidSessionId => "Invalid session ID"
+	StateDirectoryFailed(reason) => match reason {
+		NoStateDirectory => "No state directory: set XDG_STATE_HOME or HOME"
+		InvalidHomePath => "HOME is not an absolute path"
+	}
+	ReadSessionFailed(NotFound) => "Session not found: ${id}"
+	ReadSessionFailed(storage) => "Could not read session ${id}: ${Storage.error_message(storage)}"
+	CreateWorkspaceFailed(io) => "Could not create workspace for session ${id}: ${io.detail}"
+}
+
+Round : { answer : Str, context : List(OpenAI.InputItem) }
 
 FunctionTool : { type : Str, name : Str, description : Str, strict : Bool, parameters : { type : Str, properties : Tools.Properties, required : List(Str), additionalProperties : Bool } }
 
@@ -42,26 +90,53 @@ function_tool = |{ name, description, properties, required }| {
 	parameters: { type: "object", properties, required, additionalProperties: False },
 }
 
-run_round! : Storage, Session.Conversation, WorkerAgent.Effects, List(OpenAI.InputItem) => Try(Str, Str)
-run_round! = |storage, conversation, effects, input| {
+run_round! : Storage, Session.Conversation, Str, WorkerAgent.Effects, List(OpenAI.InputItem) => Try(Round, Str)
+run_round! = |storage, conversation, turn, effects, previous| {
 	{ id, workspace, .. } = conversation
 	model! = effects.model
 	tool! = effects.tool
-	replies = model!(input).map_err(|error| "${OpenAI.error_message(error)}\nsession_id: ${id}")?
+	initial = correction_messages!(storage, id, turn)?
+	input = previous.concat(initial)
+	response = model!(input)
+	after_model = correction_messages!(storage, id, turn)?
+	if !after_model.is_empty() {
+		return run_round!(storage, conversation, turn, effects, input.concat(after_model))
+	}
+	replies = response.map_err(|error| "${OpenAI.error_message(error)}\nsession_id: ${id}")?
+	var $has_tools = False
+	for reply in replies {
+		match reply {
+			ToolCall(_) => {
+				$has_tools = True
+			}
+			_ => {}
+		}
+	}
 	var $outputs = []
+	var $corrections = []
 	var $text = []
 	for reply in replies {
 		match reply {
 			Text(text) => {
-				Session.append_reply!(storage, id, text).map_err(|error| reply_error_message(id, error))?
+				if $has_tools and $corrections.is_empty() {
+					Session.append_reply!(storage, id, text).map_err(|error| reply_error_message(id, error))?
+				}
 				$text = $text.append(text)
 			}
 			ToolCall(call) => {
-				Session.append_tool_record!(storage, id, Call(call)).map_err(|error| tool_record_error_message(id, error))?
-				output = tool!(workspace, call.name, call.arguments).map_err(|error| "${tool_error_message(call.call_id, error)}\nsession_id: ${id}")?
-				result = { call_id: call.call_id, name: call.name, output }
-				Session.append_tool_record!(storage, id, Result(result)).map_err(|error| tool_record_error_message(id, error))?
-				$outputs = $outputs.append(OpenAI.tool_output(result.call_id, result.output))
+				if $corrections.is_empty() {
+					$corrections = correction_messages!(storage, id, turn)?
+				}
+				if $corrections.is_empty() {
+					Session.append_tool_record!(storage, id, Call(call)).map_err(|error| tool_record_error_message(id, error))?
+					output = tool!(workspace, call.name, call.arguments).map_err(|error| "${tool_error_message(call.call_id, error)}\nsession_id: ${id}")?
+					result = { call_id: call.call_id, name: call.name, output }
+					Session.append_tool_record!(storage, id, Result(result)).map_err(|error| tool_record_error_message(id, error))?
+					$outputs = $outputs.append(OpenAI.tool_output(result.call_id, result.output))
+				} else {
+					# Keep the API's call/result pairing without executing the superseded call.
+					$outputs = $outputs.append(OpenAI.tool_output(call.call_id, "Not executed: a user correction arrived."))
+				}
 			}
 			Reasoning(_) => {}
 		}
@@ -71,12 +146,18 @@ run_round! = |storage, conversation, effects, input| {
 		if answer.trim().is_empty() {
 			Err("Model returned no terminal answer\nsession_id: ${id}")
 		} else {
-			Ok(answer)
+			Ok({ answer, context: input })
 		}
 	} else {
-		next = input.concat(replies.map(OpenAI.replay_item)).concat($outputs)
-		run_round!(storage, conversation, effects, next)
+		next = input.concat(replies.map(OpenAI.replay_item)).concat($outputs).concat($corrections)
+		run_round!(storage, conversation, turn, effects, next)
 	}
+}
+
+correction_messages! : Storage, Str, Str => Try(List(OpenAI.InputItem), Str)
+correction_messages! = |storage, id, turn| {
+	texts = storage.take_corrections!(id, turn).map_err(Storage.error_message)?
+	Ok(texts.map(|content| OpenAI.message_item({ role: "user", content })))
 }
 
 reply_error_message = |id, error| {

@@ -3,7 +3,6 @@ import pf.Stderr
 import RouterAgent
 import Session
 import Storage
-import Uuid
 import WorkerAgent
 
 Core := [].{
@@ -57,15 +56,7 @@ Core := [].{
 
 	process_message! : Storage, Str, Str => Try({}, Str)
 	process_message! = |storage, key, id| {
-		pending = storage.unrouted_content!(id).map_err(Storage.error_message)?
-		for content in pending {
-			plan = match RouterAgent.route!(storage, key, content) {
-				Ok(decision) => prepare_route!(decision)?
-				Err(error) => { reply: "Could not route message ${id}: ${Str.inspect(error)}", instructions: [] }
-			}
-			_ = storage.queue_route_for_source!(id, plan.reply, plan.instructions).map_err(Storage.error_message)?
-		}
-		inputs = storage.source_inputs!(id).map_err(Storage.error_message)?
+		inputs = RouterAgent.route_source!(storage, key, id)?
 		for input in inputs {
 			# TODO(RELEASE BLOCKER): Retry rejected durable inputs without a restart.
 			scheduled = Task.run!(|| process_input!(storage, key, id, input))
@@ -75,67 +66,16 @@ Core := [].{
 		Ok({})
 	}
 
-	prepare_route! : RouterAgent.Decision => Try({ reply : Str, instructions : List(Storage.QueuedInstruction) }, Str)
-	prepare_route! = |decision| {
-		plan = match decision {
-			Clarify(question) => { reply: question, instructions: [] }
-			Route({ acknowledgment, instructions: assignments }) => {
-				var $instructions = []
-				for { target, text } in assignments {
-					instruction = match target {
-						Existing(session_id) => { session_id, create_session: False, text }
-						New => {
-							session_id = Uuid.v4!().map_err(|RandomFailure(detail)| "Could not generate session ID: ${detail}")?
-							{ session_id, create_session: True, text }
-						}
-					}
-					$instructions = $instructions.append(instruction)
-				}
-				{ reply: acknowledgment, instructions: $instructions }
-			}
-		}
-		Ok(plan)
-	}
-
 }
 
 process_input! : Storage, Str, Str, Storage.QueuedInput => {}
 process_input! = |storage, key, source, input| Task.exclusive!(
 	input.session_id,
-	|| match run_queued_input!(storage, input, key) {
+	|| match WorkerAgent.run!(storage, input, WorkerAgent.live(key), |completion| RouterAgent.completion_update!(key, completion)) {
 		Ok({}) => {}
 		Err(detail) => Stderr.line!("Message ${source}: ${detail}")
 	},
 )
-
-run_queued_input! : Storage, Storage.QueuedInput, Str => Try({}, Str)
-run_queued_input! = |storage, input, key| {
-	id = input.session_id
-	claimed = storage.claim_input!(input).map_err(|error| "Could not claim input for session ${id}: ${Storage.error_message(error)}")?
-	finish_turn!(storage, id, claimed, key)
-}
-
-finish_turn! : Storage, Str, Storage.ClaimedInput, Str => Try({}, Str)
-finish_turn! = |storage, id, claimed, key| {
-	result = match Session.continue!(storage, id) {
-		Ok(conversation) => WorkerAgent.run!(storage, conversation, WorkerAgent.live(key))
-		Err(error) => Err(continue_session_message(id, error))
-	}
-	{ outcome, failed } = match result {
-		Ok(answer) => { outcome: answer, failed: False }
-		Err(detail) => { outcome: "Session ${id} failed: ${detail}", failed: True }
-	}
-	update = RouterAgent.completion_update!(key, { instruction: claimed.text, outcome, failed })
-	storage.record_turn_update!(claimed.turn_id, outcome, update).map_err(|error| "Could not record outcome for session ${id}: ${Storage.error_message(error)}")
-}
-
-continue_session_message = |id, error| match error {
-	InvalidSessionId => "Invalid session ID"
-	StateDirectoryFailed(reason) => state_directory_message(reason)
-	ReadSessionFailed(NotFound) => "Session not found: ${id}"
-	ReadSessionFailed(storage) => "Could not read session ${id}: ${Storage.error_message(storage)}"
-	CreateWorkspaceFailed(io) => "Could not create workspace for session ${id}: ${io.detail}"
-}
 
 state_directory_message : Session.DirectoryError -> Str
 state_directory_message = |error| match error {
