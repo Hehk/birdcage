@@ -9,6 +9,9 @@ build: setup
 webserver: build
     @build/birdcage-server
 
+dev: build
+    @XDG_STATE_HOME="$PWD/.dev" build/birdcage-server
+
 test: build
     @.tools/roc/roc scripts/test.roc
 
