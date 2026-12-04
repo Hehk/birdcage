@@ -15,7 +15,13 @@ HttpServer := { routes : List({ method : Str, path : Str, handler : (HttpListene
 	post = |server, path, handler| register(server, "POST", path, handler)
 
 	text : Str -> Response
-	text = |body| { status: 200, body }
+	text = |body| plain(200, body)
+
+	plain : U16, Str -> Response
+	plain = |status, body| { status, body, content_type: "text/plain; charset=utf-8" }
+
+	json : Str -> Response
+	json = |body| { status: 200, body, content_type: "application/json" }
 
 	serve! : HttpServer, Str => Try({}, Str)
 	serve! = |server, address| HttpListener.listen!(address, Box.box(|request| dispatch!(server, request)))
@@ -33,9 +39,9 @@ HttpServer := { routes : List({ method : Str, path : Str, handler : (HttpListene
 			}
 		}
 		if $path_exists {
-			{ status: 405, body: "Method not allowed" }
+			plain(405, "Method not allowed")
 		} else {
-			{ status: 404, body: "Not found" }
+			plain(404, "Not found")
 		}
 	}
 

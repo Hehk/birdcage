@@ -42,7 +42,7 @@ fn handle(stream: net.Stream, cb: Callback) !void {
     const reply = h.abi.roc_http_dispatch(cb, .{ .method = h.str(@tagName(method)), .path = owned_path, .body = h.str(if (method == .GET) "" else body), .authorization = auth });
     defer reply.decref(&h.host);
     if (reply.status < 200 or reply.status > 999) return r.respond("Invalid response status", .{ .status = .internal_server_error, .keep_alive = false });
-    try r.respond(reply.body.asSlice(), .{ .status = @fromBackingInt(@intCast(reply.status)), .keep_alive = false, .extra_headers = &.{.{ .name = "Content-Type", .value = "text/plain; charset=utf-8" }} });
+    try r.respond(reply.body.asSlice(), .{ .status = @fromBackingInt(@intCast(reply.status)), .keep_alive = false, .extra_headers = &.{.{ .name = "Content-Type", .value = reply.content_type.asSlice() }} });
 }
 fn connection(stream: net.Stream, cb: Callback) void {
     handle(stream, cb) catch |e| std.debug.print("HTTP request: {t}\n", .{e});

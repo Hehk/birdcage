@@ -40,15 +40,15 @@ expect authorize("", "Bearer ") == Err(TokenNotConfigured)
 message_response! = |storage, token, key, request| {
 	match authorize(token, request.authorization) {
 		Ok({}) => {}
-		Err(TokenNotConfigured) => return { status: 503, body: "BIRDCAGE_API_TOKEN is not configured" }
-		Err(Unauthorized) => return { status: 401, body: "Unauthorized" }
+		Err(TokenNotConfigured) => return HttpServer.plain(503, "BIRDCAGE_API_TOKEN is not configured")
+		Err(Unauthorized) => return HttpServer.plain(401, "Unauthorized")
 	}
 	parsed = match decode_message(request.body) {
 		Ok(value) => value
-		Err(InvalidMessage) => return { status: 400, body: "Expected a JSON object with a message string and optional session_id string" }
+		Err(InvalidMessage) => return HttpServer.plain(400, "Expected a JSON object with a message string and optional session_id string")
 	}
 	if key.is_empty() {
-		return { status: 503, body: "OPENAI_API_KEY is not configured" }
+		return HttpServer.plain(503, "OPENAI_API_KEY is not configured")
 	}
 	result = Task.after!(
 		|| match parsed.session {
@@ -58,13 +58,21 @@ message_response! = |storage, token, key, request| {
 		|id| process!(key, id),
 	)
 	match result {
-		Ok(event_id) => { status: 202, body: Json.to_str({ chat_event_id: event_id }) }
-		Err(Rejected(_)) => { status: 503, body: "Background queue unavailable" }
-		Err(PrepareFailed(UnknownSession)) => { status: 404, body: "Session not found" }
+		Ok(event_id) => HttpServer.plain(202, Json.to_str({ chat_event_id: event_id }))
+		Err(Rejected(_)) => HttpServer.plain(503, "Background queue unavailable")
+		Err(PrepareFailed(UnknownSession)) => HttpServer.plain(404, "Session not found")
 		Err(PrepareFailed(SubmitFailed(detail))) => {
 			Stderr.line!("Message failed: ${detail}")
-			{ status: 500, body: "Message failed" }
+			HttpServer.plain(500, "Message failed")
 		}
+	}
+}
+
+chat_response! = |storage| match Core.list_chat!(storage) {
+	Ok(events) => HttpServer.json(Json.to_str({ events: events }))
+	Err(detail) => {
+		Stderr.line!("Could not list chat: ${detail}")
+		HttpServer.plain(500, "Could not list chat")
 	}
 }
 
@@ -80,7 +88,7 @@ with_db! = |action!| match Core.with_storage!(action!) {
 	Ok(response) => response
 	Err(detail) => {
 		Stderr.line!(detail)
-		{ status: 500, body: "Database unavailable" }
+		HttpServer.plain(500, "Database unavailable")
 	}
 }
 
@@ -124,11 +132,12 @@ main! = |_args| {
 					Ok(ids) => HttpServer.text(Json.to_str({ sessions: ids }))
 					Err(detail) => {
 						Stderr.line!("Could not list sessions: ${detail}")
-						{ status: 500, body: "Could not list sessions" }
+						HttpServer.plain(500, "Could not list sessions")
 					}
 				},
 			),
 		)
+		.get("/chat", |_request| with_db!(chat_response!))
 		.post("/message", |request| with_db!(|db| message_response!(db, token, key, request)))
 	match server.serve!(address) {
 		Ok({}) => {

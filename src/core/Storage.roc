@@ -3,6 +3,7 @@ import pf.Sqlite
 Storage := { db : Sqlite.Connection }.{
 	Error : [DatabaseFailed(Sqlite.Error), NotFound, SourceNotFound, InputUnavailable, UnexpectedRow, InvalidMigration]
 	Message : { role : Str, content : Str }
+	ChatEvent : { id : Str, role : Str, content : Str }
 	ChatMessage : { role : Str, content : Str, session_id ?: Str }
 	Candidate : { id : Str, opening : Str, latest_outcome : Str }
 	Event : [Assistant(Str), ToolCall({ tool : Str, call_id : Str, arguments : Str }), ToolResult({ tool : Str, call_id : Str, content : Str })]
@@ -115,6 +116,19 @@ Storage := { db : Sqlite.Connection }.{
 			},
 		)
 	}
+
+	list_chat! : Storage => Try(List(ChatEvent), Error)
+	list_chat! = |Storage.{ db }| query_rows!(
+		db,
+		"SELECT id, role, content FROM chat_events ORDER BY id",
+		[],
+		|statement| {
+			id = column!(statement, 0)?
+			role = column!(statement, 1)?
+			content = column!(statement, 2)?
+			Ok({ id, role, content })
+		},
+	)
 
 	recent_chat! : Storage => Try(List(ChatMessage), Error)
 	recent_chat! = |Storage.{ db }| query_rows!(db, recent_chat_sql, [], read_chat!)

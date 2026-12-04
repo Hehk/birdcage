@@ -29,6 +29,9 @@ Core := [].{
 	list_sessions! : Storage => Try(List(Str), Str)
 	list_sessions! = |storage| storage.list_sessions!().map_err(Storage.error_message)
 
+	list_chat! : Storage => Try(List(Storage.ChatEvent), Str)
+	list_chat! = |storage| storage.list_chat!().map_err(Storage.error_message)
+
 	submit_message! : Storage, Str => Try(Str, Str)
 	submit_message! = |storage, message| storage.append_user_message!(message).map_err(|error| "Could not save message: ${Storage.error_message(error)}")
 
