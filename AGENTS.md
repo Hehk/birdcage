@@ -20,9 +20,6 @@ Be really careful writing tests. If you add any, there should be a follow up att
 - The core app logic for birdcage
 - All business logic should be here
 
-/src/cli
-- The cli frontend for the birdcage app
-
 /src/webserver
 - The webserver frontend for the birdcage app
 

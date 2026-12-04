@@ -4,7 +4,6 @@ import pf.Cmd
 
 main! = |_args| {
 	Cmd.call!(".tools/roc/roc", ["test", "src/core/main.roc"])?
-	Cmd.call!(".tools/roc/roc", ["test", "src/cli/main.roc"])?
 	Cmd.call!(".tools/roc/roc", ["test", "src/webserver/main.roc"])?
 	Cmd.call!("bash", ["scripts/test-host.sh"])?
 	Ok({})

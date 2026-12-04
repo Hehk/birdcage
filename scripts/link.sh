@@ -10,7 +10,6 @@ if [[ $# == 0 ]]; then
     zig translate-c -lc "${cflags[@]}" platform/native.h >build/native.zig
     zig build-obj -fPIC -fcompiler-rt -lc "${cflags[@]}" --dep abi --dep native \
         -Mroot=platform/host.zig -Mabi=build/roc_platform_abi.zig -Mnative=build/native.zig -femit-bin=build/host.o
-    "${CC:-cc}" build/host.o build/libapp.a "${ldflags[@]}" -lm -o build/birdcage
     "${CC:-cc}" build/host.o build/libserver.a "${ldflags[@]}" -lm -o build/birdcage-server
 else
     "${CC:-cc}" build/host.o "$1" "${ldflags[@]}" -lm -o "$2"

@@ -1,7 +1,6 @@
 import pf.Env
 import pf.File
 import Storage
-import Uuid
 
 Session := [].{
 	DirectoryError : [NoStateDirectory, InvalidHomePath]
@@ -26,15 +25,6 @@ Session := [].{
 		Storage.connect!(database_path(directory)).map_err(Storage.error_message)
 	}
 
-	create! : Storage => Try(Conversation, [RandomFailure(Str), StateDirectoryFailed(DirectoryError), CreateWorkspaceFailed(File.Error), CreateSessionFailed(Storage.Error)])
-	create! = |storage| {
-		id = Uuid.v4!().map_err(|RandomFailure(detail)| RandomFailure(detail))?
-		directory = directory!().map_err(|error| StateDirectoryFailed(error))?
-		workspace = ensure_workspace!(directory, id).map_err(|error| CreateWorkspaceFailed(error))?
-		storage.add_session!(id).map_err(|error| CreateSessionFailed(error))?
-		Ok({ id, workspace, messages: [] })
-	}
-
 	continue! : Storage, Str => Try(Conversation, [InvalidSessionId, StateDirectoryFailed(DirectoryError), ReadSessionFailed(Storage.Error), CreateWorkspaceFailed(File.Error)])
 	continue! = |storage, id| {
 		if !is_session_id(id) {
@@ -45,9 +35,6 @@ Session := [].{
 		workspace = ensure_workspace!(directory, id).map_err(|error| CreateWorkspaceFailed(error))?
 		Ok({ id, workspace, messages: history })
 	}
-
-	start_turn! : Storage, Str, Str => Try(Str, Storage.Error)
-	start_turn! = |storage, id, message| storage.start_turn!(id, message)
 
 	append_reply! : Storage, Str, Str => Try({}, [InvalidSessionId, AppendReplyFailed(Storage.Error)])
 	append_reply! = |storage, id, reply| {

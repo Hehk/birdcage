@@ -1,13 +1,11 @@
 """Offline concurrency checks; build with `just stress-prepare` before traveling."""
 import argparse
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import random
-import sqlite3
 import subprocess
 from tempfile import TemporaryDirectory
 from threading import Event, Lock, Thread
@@ -95,31 +93,6 @@ def burst(rng, size, env, trace):
     assert Counter(seen) == Counter(keys), trace
 
 
-def submissions(rng, env, trace):
-    # Initialize first: exercise concurrent message commits, not database creation.
-    def submit(msg):
-        result = subprocess.run([BUILD/'birdcage', 'message', msg], env=env,
-                                timeout=12, capture_output=True, text=True)
-        assert result.returncode == 0, (msg, result.returncode, result.stderr)
-        prefix, sep, value = result.stdout.strip().partition(': ')
-        assert (prefix, sep) == ('chat_event_id', ': '), result.stdout
-        return int(value), msg
-
-    messages = [f'{i}: ' + rng.choice(['two words', '🦜', "a\'b", 'line\nbreak']) * rng.randint(1, 64)
-                for i in range(rng.randint(8, 24))]
-    trace['db_messages'] = messages
-    rows = [submit(messages[0])]
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        rows.extend(pool.map(submit, messages[1:]))
-    db, = Path(env['XDG_STATE_HOME']).rglob('sessions.sqlite3')
-    with sqlite3.connect(db) as conn:
-        assert conn.execute('PRAGMA integrity_check').fetchall() == [('ok',)]
-        assert not conn.execute('PRAGMA foreign_key_check').fetchall()
-        actual = conn.execute("SELECT id, content FROM chat_events WHERE role='user' AND routed=0").fetchall()
-        assert sorted(actual) == sorted(rows), (actual, rows)
-    return len(rows)
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--seed', type=int, default=1, help='first case seed')
@@ -130,7 +103,7 @@ def main():
         parser.error('assertions must be enabled (no python -O)')
     if not 1 <= args.rounds <= 10000:
         parser.error('--rounds must be 1..10000')
-    binaries = ['burst', 'birdcage'] + (['birdcage-server'] if args.web else [])
+    binaries = ['burst'] + (['birdcage-server'] if args.web else [])
     for name in binaries:
         if not os.access(BUILD/name, os.X_OK):
             parser.error('missing binary; run `nix develop --command just stress-prepare` first')
@@ -146,7 +119,6 @@ def main():
             with TemporaryDirectory() as tmp:
                 env = {**os.environ, 'HOME': tmp, 'XDG_STATE_HOME': tmp, 'OPENAI_API_KEY': '', 'BIRDCAGE_API_TOKEN': ''}
                 burst(rng, n, env, trace)
-                total_rows += submissions(rng, env, trace)
                 if args.web:
                     total_rows += web_load(BUILD, env, seed)
                 total_jobs += n

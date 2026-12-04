@@ -6,10 +6,6 @@ setup:
 build: setup
     @.tools/roc/roc scripts/build.roc
 
-[positional-arguments]
-cli *args: build
-    @build/birdcage "$@"
-
 webserver: build
     @build/birdcage-server
 

@@ -16,21 +16,12 @@ main! = |_args| {
 	}
 
 	inputs = common.concat(platform_sources).concat(sources!("src")?)
-	build_app!("app", "src/cli/main.roc", inputs)?
-	build_app!("server", "src/webserver/main.roc", inputs)?
-
-	Cmd.call!("bash", ["scripts/link.sh"])
-}
-
-build_app! = |name, entry, inputs| {
-	archive = "build/lib${name}.a"
-	next = "build/lib${name}.next.a"
-	if stale!(archive, inputs)? {
-		Stdout.line!("Compiling ${entry}")?
-		Cmd.call!(".tools/roc/roc", ["build", "--opt=dev", "--target=x64glibc", "--output=${next}", Path.to_os_str(Path.utf8(entry))])?
-		Path.rename!(Path.utf8(next), archive)?
+	if stale!("build/libserver.a", inputs)? {
+		Stdout.line!("Compiling webserver")?
+		Cmd.call!(".tools/roc/roc", ["build", "--opt=dev", "--target=x64glibc", "--output=build/libserver.next.a", "src/webserver/main.roc"])?
+		Path.rename!("build/libserver.next.a", "build/libserver.a")?
 	}
-	Ok({})
+	Cmd.call!("bash", ["scripts/link.sh"])
 }
 
 stale! = |output, inputs| {

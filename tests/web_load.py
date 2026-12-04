@@ -3,6 +3,7 @@ from model_stub import model
 from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPConnection
 import json
+import random
 from pathlib import Path
 import socket
 import sqlite3
@@ -17,7 +18,9 @@ def exercise(build, env, seed):
 
 
 def exercise_server(build, env, seed, routes, release):
-    messages = [f'web-{seed}-{i}' for i in range(12)]
+    rng = random.Random(seed)
+    messages = [f'web-{seed}-{i}: ' + rng.choice(['two words', '🦜', "a'b", 'line\nbreak']) * rng.randint(1, 64)
+                for i in range(12)]
     token = 'local-stress-token'
 
     def call(method, path, message=None):
@@ -68,6 +71,8 @@ def exercise_server(build, env, seed, routes, release):
                 proc.wait()
     db, = Path(env['XDG_STATE_HOME']).rglob('sessions.sqlite3')
     with sqlite3.connect(db) as conn:
+        assert conn.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        assert not conn.execute("PRAGMA foreign_key_check").fetchall()
         rows = conn.execute("SELECT id, content FROM chat_events WHERE role='user' AND routed=1 AND content LIKE 'web-%'").fetchall()
         assert sorted(rows) == sorted(ack), (rows, ack)
     return len(ack)

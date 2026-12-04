@@ -4,7 +4,6 @@ import Storage
 import Tools
 
 WorkerAgent := [].{
-	OnReply : OpenAI.Reply => {}
 	Effects : {
 		model : (List(OpenAI.InputItem) => Try(List(OpenAI.Reply), OpenAI.Error)),
 		tool : (Str, Str, Str => Try(Str, Tools.Error)),
@@ -25,10 +24,10 @@ WorkerAgent := [].{
 		tool: Tools.run!,
 	}
 
-	run! : Storage, Session.Conversation, Effects, OnReply => Try(Str, Str)
-	run! = |storage, conversation, effects, on_reply!| {
+	run! : Storage, Session.Conversation, Effects => Try(Str, Str)
+	run! = |storage, conversation, effects| {
 		input = conversation.messages.map(OpenAI.message_item)
-		run_round!(storage, conversation, effects, input, on_reply!)
+		run_round!(storage, conversation, effects, input)
 	}
 }
 
@@ -43,8 +42,8 @@ function_tool = |{ name, description, properties, required }| {
 	parameters: { type: "object", properties, required, additionalProperties: False },
 }
 
-run_round! : Storage, Session.Conversation, WorkerAgent.Effects, List(OpenAI.InputItem), WorkerAgent.OnReply => Try(Str, Str)
-run_round! = |storage, conversation, effects, input, on_reply!| {
+run_round! : Storage, Session.Conversation, WorkerAgent.Effects, List(OpenAI.InputItem) => Try(Str, Str)
+run_round! = |storage, conversation, effects, input| {
 	{ id, workspace, .. } = conversation
 	model! = effects.model
 	tool! = effects.tool
@@ -66,7 +65,6 @@ run_round! = |storage, conversation, effects, input, on_reply!| {
 			}
 			Reasoning(_) => {}
 		}
-		on_reply!(reply)
 	}
 	if $outputs.is_empty() {
 		answer = Str.join_with($text, "")
@@ -77,7 +75,7 @@ run_round! = |storage, conversation, effects, input, on_reply!| {
 		}
 	} else {
 		next = input.concat(replies.map(OpenAI.replay_item)).concat($outputs)
-		run_round!(storage, conversation, effects, next, on_reply!)
+		run_round!(storage, conversation, effects, next)
 	}
 }
 

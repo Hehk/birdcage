@@ -7,12 +7,6 @@ import Uuid
 import WorkerAgent
 
 Core := [].{
-	Outcome : { id : Str, answer : Str }
-	# TODO(step 5): Remove on_chat! once the concurrent runner publishes updates through chat_events. For now it streams replies during the synchronous command.
-	OnChat : Str => {}
-	# TODO(step 5): Remove write_update! once the runner handles queued worker completions and calls the router to write updates.
-	WriteUpdate : RouterAgent.Completion => Str
-
 	open_storage! : () => Try(Storage, Str)
 	open_storage! = || Session.open_storage!().map_err(
 		|error| match error {
@@ -68,7 +62,7 @@ Core := [].{
 			Task.exclusive!(
 				input.session_id,
 				|| {
-					match run_queued_input!(storage, input, WorkerAgent.live(key), |completion| RouterAgent.completion_update!(key, completion)) {
+					match run_queued_input!(storage, input, key) {
 						Ok(_) => {}
 						Err(detail) => Stderr.line!("Message ${id}: ${detail}")
 					}
@@ -76,17 +70,6 @@ Core := [].{
 			)
 		}
 		Ok({})
-	}
-
-	message! : Storage, Str, Str, OnChat => Try(Str, Str)
-	message! = |storage, key, message, on_chat!| {
-		decision = RouterAgent.route!(storage, key, message).map_err(|error| "Could not route message: ${Str.inspect(error)}")?
-		{ reply, instructions } = prepare_route!(decision)?
-		queued = storage.queue_route!(message, reply, instructions).map_err(|error| "Could not save router decision: ${Storage.error_message(error)}")?
-		# TODO(step 5): Remove the inline chat callback when clients can read committed chat events while workers run.
-		on_chat!(reply)
-		run_queued!(storage, queued, WorkerAgent.live(key), |completion| RouterAgent.completion_update!(key, completion), on_chat!)?
-		Ok(reply)
 	}
 
 	prepare_route! : RouterAgent.Decision => Try({ reply : Str, instructions : List(Storage.QueuedInstruction) }, Str)
@@ -111,53 +94,22 @@ Core := [].{
 		Ok(plan)
 	}
 
-	run_queued! : Storage, List(Storage.QueuedInput), WorkerAgent.Effects, WriteUpdate, OnChat => Try({}, Str)
-	run_queued! = |storage, queued, effects, write_update!, on_chat!| {
-		var $errors = []
-		for input in queued {
-			match run_queued_input!(storage, input, effects, write_update!) {
-				# TODO(step 5): Drop this callback when clients read completions from chat_events.
-				Ok(update) => on_chat!(update)
-				Err(detail) => {
-					$errors = $errors.append(detail)
-				}
-			}
-		}
-		if $errors.is_empty() {
-			Ok({})
-		} else {
-			Err(Str.join_with($errors, "\n"))
-		}
-	}
-
-	message_session! : Storage, Str, Str, Str, WorkerAgent.OnReply => Try(Outcome, Str)
-	message_session! = |storage, key, id, message, on_reply!| {
-		{ workspace, messages, id: _ } = Session.continue!(storage, id).map_err(|error| continue_session_message(id, error))?
-		turn = Session.start_turn!(storage, id, message).map_err(|error| "Could not record input for session ${id}: ${Storage.error_message(error)}")?
-		input = { id, workspace, messages: messages.append({ role: "user", content: message }) }
-		answer = WorkerAgent.run!(storage, input, WorkerAgent.live(key), on_reply!)?
-		storage.record_turn_answer!(turn, answer).map_err(|error| "Could not record answer for session ${id}: ${Storage.error_message(error)}")?
-		Ok({ id, answer })
-	}
 }
 
-run_queued_input! : Storage, Storage.QueuedInput, WorkerAgent.Effects, Core.WriteUpdate => Try(Str, Str)
-run_queued_input! = |storage, input, effects, write_update!| {
+run_queued_input! : Storage, Storage.QueuedInput, Str => Try({}, Str)
+run_queued_input! = |storage, input, key| {
 	id = input.session_id
 	claimed = storage.claim_input!(input).map_err(|error| "Could not claim input for session ${id}: ${Storage.error_message(error)}")?
 	result = match Session.continue!(storage, id) {
-		Ok(conversation) => WorkerAgent.run!(storage, conversation, effects, |_reply| {})
+		Ok(conversation) => WorkerAgent.run!(storage, conversation, WorkerAgent.live(key))
 		Err(error) => Err(continue_session_message(id, error))
 	}
 	{ outcome, failed } = match result {
 		Ok(answer) => { outcome: answer, failed: False }
 		Err(detail) => { outcome: "Session ${id} failed: ${detail}", failed: True }
 	}
-	# The synchronous path writes the update before starting the next worker.
-	# TODO(step 5): Drop write_update! when the runner processes queued completions.
-	update = write_update!({ instruction: claimed.text, outcome, failed })
-	storage.record_turn_update!(claimed.turn_id, outcome, update).map_err(|error| "Could not record outcome for session ${id}: ${Storage.error_message(error)}")?
-	Ok(update)
+	update = RouterAgent.completion_update!(key, { instruction: claimed.text, outcome, failed })
+	storage.record_turn_update!(claimed.turn_id, outcome, update).map_err(|error| "Could not record outcome for session ${id}: ${Storage.error_message(error)}")
 }
 
 continue_session_message = |id, error| match error {

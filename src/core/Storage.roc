@@ -35,9 +35,6 @@ Storage := { db : Sqlite.Connection }.{
 	close! : Storage => Try({}, Error)
 	close! = |Storage.{ db }| Sqlite.close!(db).map_err(|error| DatabaseFailed(error))
 
-	add_session! : Storage, Str => Try({}, Error)
-	add_session! = |Storage.{ db }, id| transaction!(db, || execute!(db, "INSERT INTO worker_sessions (id) VALUES (?1)", [id]))
-
 	QueuedInstruction : { session_id : Str, create_session : Bool, text : Str }
 	QueuedInput : { session_id : Str, event_id : Str }
 	ClaimedInput : { turn_id : Str, text : Str }
@@ -72,34 +69,11 @@ Storage := { db : Sqlite.Connection }.{
 		},
 	)
 
-	queue_route! : Storage, Str, Str, List(QueuedInstruction) => Try(List(QueuedInput), Error)
-	queue_route! = |Storage.{ db }, message, reply, instructions| transaction!(
-		db,
-		|| {
-			source = insert_user_message!(db, message)?
-			queue_source!(db, source, reply, instructions)
-		},
-	)
-
 	queue_route_for_source! : Storage, Str, Str, List(QueuedInstruction) => Try(List(QueuedInput), Error)
 	queue_route_for_source! = |Storage.{ db }, source, reply, instructions| transaction!(db, || queue_source!(db, source, reply, instructions))
 
 	claim_input! : Storage, QueuedInput => Try(ClaimedInput, Error)
 	claim_input! = |Storage.{ db }, input| transaction!(db, || claim_in_turn!(db, input))
-
-	start_turn! : Storage, Str, Str => Try(Str, Error)
-	start_turn! = |Storage.{ db }, session, message| transaction!(
-		db,
-		|| {
-			source = insert_id!(db, "INSERT INTO chat_events (role, content, routed) VALUES ('user', ?1, 1) RETURNING CAST(id AS TEXT)", [message])?
-			input = insert_input!(db, session, message, source)?
-			claimed = claim_in_turn!(db, { session_id: session, event_id: input })?
-			Ok(claimed.turn_id)
-		},
-	)
-
-	record_turn_answer! : Storage, Str, Str => Try({}, Error)
-	record_turn_answer! = |storage, turn, answer| storage.record_turn_update!(turn, answer, answer)
 
 	record_turn_update! : Storage, Str, Str, Str => Try({}, Error)
 	record_turn_update! = |Storage.{ db }, turn, answer, update| transaction!(
