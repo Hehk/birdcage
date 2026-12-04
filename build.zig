@@ -2,9 +2,15 @@ const std = @import("std");
 
 pub fn build(b: *std.Build) void {
     const pkg_config = envOr(b, "PKG_CONFIG", "pkg-config");
-    switch (b.runFallible(&.{ pkg_config, "--atleast-version=7.85", "libcurl" }, .{})) {
+    switch (b.runFallible(
+        &.{ pkg_config, "--atleast-version=7.85", "libcurl" },
+        .{},
+    )) {
         .success => {},
-        else => std.process.fatal("pkg-config must find libcurl 7.85 or newer", .{}),
+        else => std.process.fatal(
+            "pkg-config must find libcurl 7.85 or newer",
+            .{},
+        ),
     }
 
     const native = b.addTranslateC(.{
@@ -14,6 +20,9 @@ pub fn build(b: *std.Build) void {
     });
     native.addCFlags(pkgFlags(b, pkg_config, "--cflags"));
 
+    const abi = b.createModule(.{
+        .root_source_file = b.path("build/roc_platform_abi.zig"),
+    });
     const host = b.addObject(.{
         .name = "birdcage-host",
         .root_module = b.createModule(.{
@@ -22,7 +31,7 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
             .pic = true,
             .imports = &.{
-                .{ .name = "abi", .module = b.createModule(.{ .root_source_file = b.path("build/roc_platform_abi.zig") }) },
+                .{ .name = "abi", .module = abi },
                 .{ .name = "native", .module = native.createModule() },
             },
         }),
@@ -44,10 +53,16 @@ fn envOr(b: *std.Build, name: []const u8, fallback: []const u8) []const u8 {
     return if (value.len == 0) fallback else value;
 }
 
-fn pkgFlags(b: *std.Build, pkg_config: []const u8, flag: []const u8) []const []const u8 {
+fn pkgFlags(
+    b: *std.Build,
+    pkg_config: []const u8,
+    flag: []const u8,
+) []const []const u8 {
     const output = b.run(&.{ pkg_config, flag, "sqlite3", "libcurl" });
     var flags: std.ArrayList([]const u8) = .empty;
     var tokens = std.mem.tokenizeAny(u8, output, " \t\r\n");
-    while (tokens.next()) |token| flags.append(b.allocator, token) catch @panic("OOM");
+    while (tokens.next()) |token| {
+        flags.append(b.allocator, token) catch @panic("OOM");
+    }
     return flags.items;
 }

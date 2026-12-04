@@ -16,7 +16,11 @@ export fn roc_task_run(cb: Callback) Result {
 export fn roc_defer(cb: Callback) void {
     const result = roc_task_run(cb);
     defer result.decref(&h.host);
-    if (result.tag == .Err) std.debug.print("Deferred task rejected: {s}\n", .{result.payload.err.asSlice()});
+    if (result.tag == .Err) {
+        std.debug.print("Deferred task rejected: {s}\n", .{
+            result.payload.err.asSlice(),
+        });
+    }
 }
 const Slot = struct {
     ready: std.Io.Event = .unset,
@@ -59,9 +63,11 @@ const Lock = struct { mutex: std.Io.Mutex = .init, users: usize = 0 };
 var locks: std.StringHashMapUnmanaged(*Lock) = .empty;
 export fn roc_task_exclusive(key: h.Str, cb: Callback) void {
     defer key.decref(&h.host);
-    const item = locks.getOrPut(h.A, key.asSlice()) catch @panic("out of memory");
+    const item = locks.getOrPut(h.A, key.asSlice()) catch
+        @panic("out of memory");
     if (!item.found_existing) {
-        item.key_ptr.* = h.A.dupe(u8, key.asSlice()) catch @panic("out of memory");
+        item.key_ptr.* = h.A.dupe(u8, key.asSlice()) catch
+            @panic("out of memory");
         item.value_ptr.* = h.A.create(Lock) catch @panic("out of memory");
         item.value_ptr.*.* = .{};
     }
@@ -78,5 +84,8 @@ export fn roc_task_exclusive(key: h.Str, cb: Callback) void {
 }
 
 export fn roc_task_sleep(ms: u64) void {
-    h.io.sleep(.fromNanoseconds(@as(i96, ms) * std.time.ns_per_ms), .awake) catch unreachable;
+    const duration = std.Io.Duration.fromNanoseconds(
+        @as(i96, ms) * std.time.ns_per_ms,
+    );
+    h.io.sleep(duration, .awake) catch unreachable;
 }

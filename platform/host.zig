@@ -29,7 +29,10 @@ export fn main(argc: c_int, argv: [*][*:0]u8) c_int {
     if (c.curl_global_init(c.CURL_GLOBAL_DEFAULT) != c.CURLE_OK) return 1;
     defer c.curl_global_cleanup();
     if (c.curl_version_info(c.CURLVERSION_NOW).*.ares == null) {
-        std.debug.print("Birdcage needs libcurl with c-ares, not threaded DNS\n", .{});
+        std.debug.print(
+            "Birdcage needs libcurl with c-ares, not threaded DNS\n",
+            .{},
+        );
         return 1;
     }
     task.jobs.init(h.io, .{});
@@ -52,7 +55,11 @@ export fn roc_alloc(len: usize, alignment: usize) *anyopaque {
 export fn roc_dealloc(ptr: *anyopaque, alignment: usize) void {
     h.host.roc_dealloc(&h.host, ptr, alignment);
 }
-export fn roc_realloc(ptr: *anyopaque, len: usize, alignment: usize) *anyopaque {
+export fn roc_realloc(
+    ptr: *anyopaque,
+    len: usize,
+    alignment: usize,
+) *anyopaque {
     return h.host.roc_realloc(&h.host, ptr, len, alignment);
 }
 export fn roc_dbg(p: [*]const u8, len: usize) void {
@@ -84,8 +91,11 @@ export fn roc_stderr_line(s: h.Str) void {
 }
 export fn roc_env_var(name: h.Str) abi.EnvVarResult {
     defer name.decref(&h.host);
-    const s = h.environ.getPosix(name.asSlice()) orelse return h.fail(abi.EnvVarResult, .not_found);
-    if (!std.unicode.utf8ValidateSlice(s)) return h.fail(abi.EnvVarResult, .invalid_unicode);
+    const s = h.environ.getPosix(name.asSlice()) orelse
+        return h.fail(abi.EnvVarResult, .not_found);
+    if (!std.unicode.utf8ValidateSlice(s)) {
+        return h.fail(abi.EnvVarResult, .invalid_unicode);
+    }
     return h.ok(abi.EnvVarResult, h.str(s));
 }
 export fn roc_random_bytes(len: u8) abi.RandomBytesResult {

@@ -12,7 +12,16 @@ fn stderr(_: ?*anyopaque, bytes: []const u8) void {
 fn fatal(_: ?*anyopaque) noreturn {
     std.process.exit(1);
 }
-var env: abi.RocEnv = .{ .allocator = A, .roc_io = .{ .ctx = null, .vtable = &.{ .writeStderr = stderr, .onFatal = fatal } } };
+var env: abi.RocEnv = .{
+    .allocator = A,
+    .roc_io = .{
+        .ctx = null,
+        .vtable = &.{
+            .writeStderr = stderr,
+            .onFatal = fatal,
+        },
+    },
+};
 pub var host = abi.makeRocHost(&env);
 pub fn str(s: []const u8) Str {
     return Str.fromSlice(s, &host);

@@ -11,12 +11,23 @@ fn run(program: []const u8, args: []const h.Str) !h.abi.ProcessRunOk {
         if (std.mem.findScalar(u8, slot.*, 0) != null) return error.EmbeddedNul;
     }
     const fds = try std.Io.Uring.pipe2(.{ .CLOEXEC = true });
-    const reader: std.Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = false } };
+    const reader: std.Io.File = .{
+        .handle = fds[0],
+        .flags = .{ .nonblocking = false },
+    };
     defer reader.close(h.io);
     var child = blk: {
-        const writer: std.Io.File = .{ .handle = fds[1], .flags = .{ .nonblocking = false } };
+        const writer: std.Io.File = .{
+            .handle = fds[1],
+            .flags = .{ .nonblocking = false },
+        };
         defer writer.close(h.io);
-        break :blk try std.process.spawn(h.io, .{ .argv = argv, .stdin = .ignore, .stdout = .{ .file = writer }, .stderr = .{ .file = writer } });
+        break :blk try std.process.spawn(h.io, .{
+            .argv = argv,
+            .stdin = .ignore,
+            .stdout = .{ .file = writer },
+            .stderr = .{ .file = writer },
+        });
     };
     errdefer child.kill(h.io);
     var out: std.ArrayList(u8) = .empty;
@@ -40,7 +51,9 @@ fn run(program: []const u8, args: []const h.Str) !h.abi.ProcessRunOk {
     var tail = out.items;
     while (tail.len != 0) {
         const len = std.unicode.utf8ByteSequenceLength(tail[0]) catch 0;
-        if (len > 0 and len <= tail.len and std.unicode.utf8ValidateSlice(tail[0..len])) {
+        if (len > 0 and len <= tail.len and
+            std.unicode.utf8ValidateSlice(tail[0..len]))
+        {
             try utf8.appendSlice(a, tail[0..len]);
             tail = tail[len..];
         } else {
@@ -48,10 +61,16 @@ fn run(program: []const u8, args: []const h.Str) !h.abi.ProcessRunOk {
             tail = tail[1..];
         }
     }
-    return .{ .status = status, .output = h.str(utf8.items), .truncated = truncated };
+    return .{
+        .status = status,
+        .output = h.str(utf8.items),
+        .truncated = truncated,
+    };
 }
 export fn roc_process_run(p: h.Str, args: h.Strings) T {
     defer p.decref(&h.host);
     defer h.abi.decrefListOfStr(args, &h.host);
-    return h.ok(T, run(p.asSlice(), args.items()) catch |e| return h.fail(T, h.str(@errorName(e))));
+    const result = run(p.asSlice(), args.items()) catch |e|
+        return h.fail(T, h.str(@errorName(e)));
+    return h.ok(T, result);
 }
