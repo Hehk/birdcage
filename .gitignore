@@ -3,6 +3,8 @@
 /target/
 /.tools/
 /.roc_cache/
+/.zig-cache/
+/zig-out/
 
 # Nix and direnv
 /.direnv/

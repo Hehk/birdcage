@@ -21,7 +21,7 @@ main! = |_args| {
 		Cmd.call!(".tools/roc/roc", ["build", "--opt=dev", "--target=x64glibc", "--output=build/libserver.next.a", "src/webserver/main.roc"])?
 		Path.rename!("build/libserver.next.a", "build/libserver.a")?
 	}
-	Cmd.call!("bash", ["scripts/link.sh"])
+	Cmd.call!("zig", ["build", "--prefix", "build", "--cache-dir", "build/zig-cache"])
 }
 
 stale! = |output, inputs| {

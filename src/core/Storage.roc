@@ -56,6 +56,18 @@ Storage := { db : Sqlite.Connection }.{
 
 	recoverable_sources! = |Storage.{ db }| query!(db, "SELECT id FROM chat_events WHERE role = 'user' AND routed = 0 UNION SELECT source_chat_event_id FROM worker_session_events WHERE kind = 'message_received' AND turn_id IS NULL AND source_chat_event_id IS NOT NULL ORDER BY 1", [])
 
+	interrupted_turns! : Storage => Try(List({ session_id : Str, turn_id : Str }), Error)
+	interrupted_turns! = |Storage.{ db }| query_rows!(
+		db,
+		"SELECT started.session_id, started.event_id FROM worker_session_events AS started WHERE started.kind = 'turn_started' AND NOT EXISTS (SELECT 1 FROM worker_session_events AS finished WHERE finished.kind = 'turn_finished' AND finished.turn_id = started.event_id) ORDER BY started.event_id",
+		[],
+		|statement| {
+			session_id = column!(statement, 0)?
+			turn_id = column!(statement, 1)?
+			Ok({ session_id, turn_id })
+		},
+	)
+
 	unrouted_content! = |Storage.{ db }, source| query!(db, "SELECT content FROM chat_events WHERE role = 'user' AND routed = 0 AND id = ?1", [source])
 
 	source_inputs! : Storage, Str => Try(List(QueuedInput), Error)

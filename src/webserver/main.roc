@@ -92,6 +92,15 @@ with_db! = |action!| match Core.with_storage!(action!) {
 	}
 }
 
+startup_recovery! = |storage, key| {
+	Core.report_interrupted_turns!(storage)?
+	if key.is_empty() {
+		Ok([])
+	} else {
+		Core.recoverable_sources!(storage)
+	}
+}
+
 main! : List(Str) => I32
 main! = |_args| {
 	storage = match Core.open_storage!() {
@@ -102,11 +111,7 @@ main! = |_args| {
 		}
 	}
 	key = Env.var!("OPENAI_API_KEY") ?? ""
-	recover = if key.is_empty() {
-		Ok([])
-	} else {
-		Core.recoverable_sources!(storage)
-	}
+	recover = startup_recovery!(storage, key)
 	match Core.close_storage!(storage) {
 		Ok({}) => {}
 		Err(detail) => {

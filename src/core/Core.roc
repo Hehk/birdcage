@@ -52,6 +52,15 @@ Core := [].{
 		)
 	}
 
+	report_interrupted_turns! : Storage => Try({}, Str)
+	report_interrupted_turns! = |storage| {
+		turns = storage.interrupted_turns!().map_err(|error| "Could not inspect interrupted turns: ${Storage.error_message(error)}")?
+		for { session_id, turn_id } in turns {
+			Stderr.line!("Interrupted turn ${turn_id} in session ${session_id}; not replaying")
+		}
+		Ok({})
+	}
+
 	recoverable_sources! = |storage| storage.recoverable_sources!().map_err(Storage.error_message)
 
 	process_message! : Storage, Str, Str => Try({}, Str)
