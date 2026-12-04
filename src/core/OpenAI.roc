@@ -1,5 +1,4 @@
 import pf.Http
-import pf.Env
 
 OpenAI := [].{
 	Error : [TransportError(Str), HttpError(U16, Str), InvalidUnicode, InvalidResponse, ResponseNotCompleted({ status : Str, reason : Str }), MissingContent, MissingText, Refused, InvalidToolCall]
@@ -40,7 +39,6 @@ OpenAI := [].{
 	TextFormat(schema) : { format : { type : Str, name : Str, strict : Bool, schema : schema } }
 
 	RequestOptions(text, tools) : {
-		key : Str,
 		model : Str,
 		input : List(InputItem),
 		store : Bool,
@@ -50,11 +48,9 @@ OpenAI := [].{
 		reasoning ?: { effort : Str },
 	}
 
-	request! : RequestOptions(text, tools) => Try(List(Reply), Error) where [text.Json.Encodable([]), tools.Json.Encodable([])]
-	request! = |options| {
-		request = build_request(options)
-		url = Env.var!("BIRDCAGE_RESPONSES_URL") ?? request.url
-		http_response = Http.send!({ ..request, url }).map_err(|error| TransportError(error))?
+	request! : Str, RequestOptions(text, tools) => Try(List(Reply), Error) where [text.Json.Encodable([]), tools.Json.Encodable([])]
+	request! = |openai_api_key, options| {
+		http_response = Http.send!(build_request(openai_api_key, options)).map_err(|error| TransportError(error))?
 		decode(http_response.status, http_response.body)
 	}
 
@@ -137,9 +133,8 @@ OpenAI := [].{
 	}
 }
 
-build_request : OpenAI.RequestOptions(text, tools) -> Http.Request where [text.Json.Encodable([]), tools.Json.Encodable([])]
-build_request = |options| {
-	key = options.key
+build_request : Str, OpenAI.RequestOptions(text, tools) -> Http.Request where [text.Json.Encodable([]), tools.Json.Encodable([])]
+build_request = |openai_api_key, options| {
 	fields = [json_field("model", options.model), json_field("input", options.input), json_field("store", options.store)]
 		.concat(optional_field("text", options.?text))
 		.concat(optional_field("tools", options.?tools))
@@ -150,7 +145,7 @@ build_request = |options| {
 		method: "POST",
 		url: "https://api.openai.com/v1/responses",
 		headers: [
-			{ name: "Authorization", value: "Bearer ${key}" },
+			{ name: "Authorization", value: "Bearer ${openai_api_key}" },
 			{ name: "Content-Type", value: "application/json" },
 		],
 		body: body.to_utf8(),
@@ -170,8 +165,8 @@ optional_field = |name, field| match field {
 expect {
 	input = [OpenAI.message_item({ role: "user", content: "Hello \"world\"" })]
 	options : OpenAI.RequestOptions({}, {})
-	options = { key: "test-key", model: "test-model", input, store: False }
-	request = build_request(options)
+	options = { model: "test-model", input, store: False }
+	request = build_request("test-key", options)
 	body : Try({ model : Str, input : List(OpenAI.InputItem), store : Bool, key ?: Str }, _)
 	body = Json.parse(Str.from_utf8(request.body) ?? "")
 	body_matches = match body {
@@ -190,7 +185,6 @@ expect {
 expect {
 	options : OpenAI.RequestOptions({ format : { type : Str } }, List({ name : Str }))
 	options = {
-		key: "fixture-key",
 		model: "fixture-model",
 		input: [],
 		store: False,
@@ -198,7 +192,7 @@ expect {
 		tools: [{ name: "fixture" }],
 	}
 	body : Try({ text : { format : { type : Str } }, tools : List({ name : Str }) }, _)
-	body = Json.parse(Str.from_utf8(build_request(options).body) ?? "")
+	body = Json.parse(Str.from_utf8(build_request("fixture-key", options).body) ?? "")
 	body == Ok({ text: { format: { type: "json_schema" } }, tools: [{ name: "fixture" }] })
 }
 

@@ -1,6 +1,6 @@
 app [main!] { core: "../core/main.roc", pf: platform "../../platform/main.roc" }
 
-import pf.Env
+import Config
 import pf.HttpServer
 import pf.Stderr
 import pf.Task
@@ -22,40 +22,30 @@ expect decode_message("{\"message\":\"hello\"}") == Ok({ message: "hello", sessi
 expect decode_message("{\"message\":\"hello\",\"session_id\":\"abc\"}") == Ok({ message: "hello", session: Existing("abc") })
 expect decode_message("{\"message\":\"hello\",\"session_id\":42}") == Err(InvalidMessage)
 
-authorize : Str, Str -> Try({}, [TokenNotConfigured, Unauthorized])
-authorize = |token, header| {
-	if token.is_empty() {
-		Err(TokenNotConfigured)
-	} else if header == "Bearer ${token}" {
-		Ok({})
-	} else {
-		Err(Unauthorized)
+authorized : Str, Str -> Bool
+authorized = |token, header| header == "Bearer ${token}"
+
+expect authorized("local-token", "Bearer local-token")
+expect !authorized("local-token", "")
+
+message_response! = |storage, configured_token, openai_api_key, request| {
+	token = match configured_token {
+		Ok(value) => value
+		Err(detail) => return HttpServer.plain(503, detail)
 	}
-}
-
-expect authorize("local-token", "Bearer local-token") == Ok({})
-expect authorize("local-token", "") == Err(Unauthorized)
-expect authorize("", "Bearer ") == Err(TokenNotConfigured)
-
-message_response! = |storage, token, key, request| {
-	match authorize(token, request.authorization) {
-		Ok({}) => {}
-		Err(TokenNotConfigured) => return HttpServer.plain(503, "BIRDCAGE_API_TOKEN is not configured")
-		Err(Unauthorized) => return HttpServer.plain(401, "Unauthorized")
+	if !authorized(token, request.authorization) {
+		return HttpServer.plain(401, "Unauthorized")
 	}
 	parsed = match decode_message(request.body) {
 		Ok(value) => value
 		Err(InvalidMessage) => return HttpServer.plain(400, "Expected a JSON object with a message string and optional session_id string")
-	}
-	if key.is_empty() {
-		return HttpServer.plain(503, "OPENAI_API_KEY is not configured")
 	}
 	result = Task.after!(
 		|| match parsed.session {
 			Route => Core.submit_message!(storage, parsed.message).map_err(|detail| SubmitFailed(detail))
 			Existing(id) => Core.submit_session_message!(storage, id, parsed.message)
 		},
-		|id| process!(storage, key, id),
+		|id| process!(storage, openai_api_key, id),
 	)
 	match result {
 		Ok(event_id) => HttpServer.plain(202, Json.to_str({ chat_event_id: event_id }))
@@ -76,39 +66,40 @@ chat_response! = |storage| match Core.list_chat!(storage) {
 	}
 }
 
-process! = |storage, key, id| match Core.process_message!(storage, key, id) {
+process! = |storage, openai_api_key, id| match Core.process_message!(storage, openai_api_key, id) {
 	Ok({}) => {}
 	Err(detail) => Stderr.line!("Message ${id}: ${detail}")
 }
 
-startup_recovery! = |storage, key| {
+startup_recovery! = |storage| {
 	Core.fail_interrupted_turns!(storage)?
-	if key.is_empty() {
-		Ok([])
-	} else {
-		Core.recoverable_sources!(storage)
-	}
+	Core.recoverable_sources!(storage)
 }
 
 main! : List(Str) => I32
 main! = |_args| {
-	storage = match Core.open_storage!() {
+	Config.{ listen: address, token, openai_api_key, sessions_directory } = match Config.load!() {
 		Ok(value) => value
 		Err(detail) => {
 			Stderr.line!(detail)
 			return 1
 		}
 	}
-	key = Env.var!("OPENAI_API_KEY") ?? ""
-	pending = match startup_recovery!(storage, key) {
+	storage = match Core.open_storage!(sessions_directory) {
+		Ok(value) => value
+		Err(detail) => {
+			Stderr.line!(detail)
+			return 1
+		}
+	}
+	pending = match startup_recovery!(storage) {
 		Ok(ids) => ids
 		Err(detail) => {
 			Stderr.line!(detail)
 			return 1
 		}
 	}
-	token = Env.var!("BIRDCAGE_API_TOKEN") ?? ""
-	address = Env.var!("BIRDCAGE_LISTEN") ?? "127.0.0.1:3000"
+
 	server = HttpServer.create()
 		.get("/", |_path| HttpServer.text("Hello, world!"))
 		.get(
@@ -122,14 +113,14 @@ main! = |_args| {
 			},
 		)
 		.get("/chat", |_request| chat_response!(storage))
-		.post("/message", |request| message_response!(storage, token, key, request))
+		.post("/message", |request| message_response!(storage, token, openai_api_key, request))
 	match server.serve!(address) {
 		Ok({}) => {
 			Stderr.line!("Listening on http://${address}")
 			if !pending.is_empty() {
 				match Task.run!(
 					|| for id in pending {
-						process!(storage, key, id)
+						process!(storage, openai_api_key, id)
 					},
 				) {
 					Ok({}) => {}

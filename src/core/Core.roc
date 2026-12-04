@@ -6,10 +6,10 @@ import Storage
 import WorkerAgent
 
 Core := [].{
-	open_storage! : () => Try(Storage, Str)
-	open_storage! = || Session.open_storage!().map_err(
+	open_storage! : Str => Try(Storage, Str)
+	open_storage! = |sessions_directory| Session.open_storage!(sessions_directory).map_err(
 		|error| match error {
-			StateDirectoryFailed(reason) => state_directory_message(reason)
+
 			CreateStorageDirectoryFailed(io) => "Could not create session storage directory: ${io.detail}"
 			LockStorageFailed({ directory, error: lock_error }) => match lock_error.kind {
 				WouldBlock => "Another Birdcage server owns the state directory: ${directory}"
@@ -55,8 +55,8 @@ Core := [].{
 	recoverable_sources! = |storage| storage.recoverable_sources!().map_err(Storage.error_message)
 
 	process_message! : Storage, Str, Str => Try({}, Str)
-	process_message! = |storage, key, id| {
-		inputs = RouterAgent.route_source!(storage, key, id)?
+	process_message! = |storage, openai_api_key, id| {
+		inputs = RouterAgent.route_source!(storage, openai_api_key, id)?
 		for input in inputs {
 			# TODO (DEFERRED): Handle worker dispatch rejection after POST /message returns 202.
 			# The receipt reserves a routing slot, not a slot for each worker assignment.
@@ -64,7 +64,7 @@ Core := [].{
 			# but the rejected input and any later siblings stay queued until startup recovery.
 			# Revisit whether to retry dispatch in-process or reserve all worker slots before acceptance.
 			# Do not reroute the source message or replay a claimed turn.
-			scheduled = Task.run!(|| process_input!(storage, key, id, input))
+			scheduled = Task.run!(|| process_input!(storage, openai_api_key, id, input))
 			expect scheduled.is_ok()
 			scheduled.map_err(|detail| "Could not schedule worker input ${input.event_id}: ${detail}")?
 		}
@@ -74,16 +74,10 @@ Core := [].{
 }
 
 process_input! : Storage, Str, Str, Storage.QueuedInput => {}
-process_input! = |storage, key, source, input| Task.exclusive!(
+process_input! = |storage, openai_api_key, source, input| Task.exclusive!(
 	input.session_id,
-	|| match WorkerAgent.run!(storage, input, WorkerAgent.live(key), |completion| RouterAgent.completion_update!(key, completion)) {
+	|| match WorkerAgent.run!(storage, input, WorkerAgent.live(openai_api_key), |completion| RouterAgent.completion_update!(openai_api_key, completion)) {
 		Ok({}) => {}
 		Err(detail) => Stderr.line!("Message ${source}: ${detail}")
 	},
 )
-
-state_directory_message : Session.DirectoryError -> Str
-state_directory_message = |error| match error {
-	NoStateDirectory => "No state directory: set XDG_STATE_HOME or HOME"
-	InvalidHomePath => "HOME is not an absolute path"
-}

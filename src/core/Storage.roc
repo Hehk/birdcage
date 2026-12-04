@@ -1,6 +1,9 @@
 import pf.Sqlite
 
-Storage := { db : Sqlite.Connection }.{
+Storage := { db : Sqlite.Connection, directory : Str }.{
+	sessions_directory : Storage -> Str
+	sessions_directory = |Storage.{ directory, .. }| directory
+
 	Error : [DatabaseFailed(Sqlite.Error), NotFound, SourceNotFound, InputUnavailable, UnexpectedRow, InvalidMigration]
 	Message : { role : Str, content : Str }
 	ChatEvent : { id : Str, role : Str, content : Str }
@@ -9,10 +12,10 @@ Storage := { db : Sqlite.Connection }.{
 	Event : [Assistant(Str), ToolCall({ tool : Str, call_id : Str, arguments : Str }), ToolResult({ tool : Str, call_id : Str, content : Str })]
 
 	open! : Str => Try(Storage, Error)
-	open! = |path| {
-		db = Sqlite.open!(path).map_err(|error| DatabaseFailed(error))?
+	open! = |directory| {
+		db = Sqlite.open!("${directory}/sessions.sqlite3").map_err(|error| DatabaseFailed(error))?
 		match initialize!(db) {
-			Ok({}) => Ok(Storage.{ db })
+			Ok({}) => Ok(Storage.{ db, directory })
 			Err(error) => {
 				_ = Sqlite.close!(db)
 				Err(error)
@@ -25,10 +28,10 @@ Storage := { db : Sqlite.Connection }.{
 	ClaimedInput : { turn_id : Str, text : Str }
 
 	append_user_message! : Storage, Str => Try(Str, Error)
-	append_user_message! = |Storage.{ db }, message| transaction!(db, || insert_user_message!(db, message))
+	append_user_message! = |Storage.{ db, .. }, message| transaction!(db, || insert_user_message!(db, message))
 
 	append_session_message! : Storage, Str, Str => Try(Str, Error)
-	append_session_message! = |Storage.{ db }, session, message| transaction!(
+	append_session_message! = |Storage.{ db, .. }, session, message| transaction!(
 		db,
 		|| {
 			require_session!(db, session)?
@@ -38,10 +41,10 @@ Storage := { db : Sqlite.Connection }.{
 		},
 	)
 
-	recoverable_sources! = |Storage.{ db }| query!(db, "SELECT id FROM chat_events WHERE role = 'user' AND routed = 0 UNION SELECT source_chat_event_id FROM worker_session_events WHERE kind = 'message_received' AND enqueued = 1 AND source_chat_event_id IS NOT NULL ORDER BY 1", [])
+	recoverable_sources! = |Storage.{ db, .. }| query!(db, "SELECT id FROM chat_events WHERE role = 'user' AND routed = 0 UNION SELECT source_chat_event_id FROM worker_session_events WHERE kind = 'message_received' AND enqueued = 1 AND source_chat_event_id IS NOT NULL ORDER BY 1", [])
 
 	interrupted_turns! : Storage => Try(List({ session_id : Str, turn_id : Str }), Error)
-	interrupted_turns! = |Storage.{ db }| query_rows!(
+	interrupted_turns! = |Storage.{ db, .. }| query_rows!(
 		db,
 		"${open_turns_sql} SELECT session_id, event_id FROM open_turns ORDER BY event_id",
 		[],
@@ -52,10 +55,10 @@ Storage := { db : Sqlite.Connection }.{
 		},
 	)
 
-	unrouted_content! = |Storage.{ db }, source| query!(db, "SELECT content FROM chat_events WHERE role = 'user' AND routed = 0 AND id = ?1", [source])
+	unrouted_content! = |Storage.{ db, .. }, source| query!(db, "SELECT content FROM chat_events WHERE role = 'user' AND routed = 0 AND id = ?1", [source])
 
 	source_inputs! : Storage, Str => Try(List(QueuedInput), Error)
-	source_inputs! = |Storage.{ db }, source| query_rows!(
+	source_inputs! = |Storage.{ db, .. }, source| query_rows!(
 		db,
 		"SELECT session_id, event_id FROM worker_session_events WHERE kind = 'message_received' AND enqueued = 1 AND source_chat_event_id = ?1 ORDER BY event_id",
 		[source],
@@ -67,25 +70,25 @@ Storage := { db : Sqlite.Connection }.{
 	)
 
 	queue_route_for_source! : Storage, Str, Str, List(QueuedInstruction) => Try(List(QueuedInput), Error)
-	queue_route_for_source! = |Storage.{ db }, source, reply, instructions| transaction!(db, || queue_source!(db, source, reply, instructions))
+	queue_route_for_source! = |Storage.{ db, .. }, source, reply, instructions| transaction!(db, || queue_source!(db, source, reply, instructions))
 
 	claim_input! : Storage, QueuedInput => Try(ClaimedInput, Error)
-	claim_input! = |Storage.{ db }, input| transaction!(db, || claim_in_turn!(db, input))
+	claim_input! = |Storage.{ db, .. }, input| transaction!(db, || claim_in_turn!(db, input))
 
 	needs_initial_metadata! : Storage, Str, Str => Try(Bool, Error)
-	needs_initial_metadata! = |Storage.{ db }, session, turn| {
+	needs_initial_metadata! = |Storage.{ db, .. }, session, turn| {
 		matches = query!(db, "SELECT id FROM worker_sessions WHERE id = ?1 AND title = '' AND ?2 = CAST((SELECT min(event_id) FROM worker_session_events WHERE session_id = ?1 AND kind = 'turn_started') AS TEXT)", [session, turn])?
 		Ok(!matches.is_empty())
 	}
 
 	save_initial_metadata! : Storage, Str, Str, Str => Try({}, Error)
-	save_initial_metadata! = |Storage.{ db }, session, title, summary| transaction!(
+	save_initial_metadata! = |Storage.{ db, .. }, session, title, summary| transaction!(
 		db,
 		|| execute!(db, "UPDATE worker_sessions SET title = CASE WHEN title = '' THEN ?2 ELSE title END, summary = CASE WHEN summary = '' THEN ?3 ELSE summary END WHERE id = ?1", [session, title, summary]),
 	)
 
 	take_corrections! : Storage, Str, Str => Try(List(Str), Error)
-	take_corrections! = |Storage.{ db }, session, turn| {
+	take_corrections! = |Storage.{ db, .. }, session, turn| {
 		args = [session, turn]
 		# The common case is read-only; re-read under the write transaction before consuming.
 		waiting = query!(db, pending_corrections_sql, args)?
@@ -103,7 +106,7 @@ Storage := { db : Sqlite.Connection }.{
 	}
 
 	try_finish_turn! : Storage, Str, Str, Str, Str => Try(Bool, Error)
-	try_finish_turn! = |Storage.{ db }, session, turn, answer, update| transaction!(
+	try_finish_turn! = |Storage.{ db, .. }, session, turn, answer, update| transaction!(
 		db,
 		|| {
 			pending = query!(db, pending_corrections_sql, [session, turn])?
@@ -118,10 +121,10 @@ Storage := { db : Sqlite.Connection }.{
 	)
 
 	record_turn_update! : Storage, Str, Str, Str => Try({}, Error)
-	record_turn_update! = |Storage.{ db }, turn, answer, update| transaction!(db, || insert_turn_update!(db, turn, answer, update))
+	record_turn_update! = |Storage.{ db, .. }, turn, answer, update| transaction!(db, || insert_turn_update!(db, turn, answer, update))
 
 	append_event! : Storage, Str, Event => Try({}, Error)
-	append_event! = |Storage.{ db }, id, event| transaction!(
+	append_event! = |Storage.{ db, .. }, id, event| transaction!(
 		db,
 		|| match event {
 			Assistant(content) => execute!(db, "INSERT INTO worker_session_events (session_id, kind, content) VALUES (?1, 'assistant', ?2)", [id, content])
@@ -131,7 +134,7 @@ Storage := { db : Sqlite.Connection }.{
 	)
 
 	load_messages! : Storage, Str => Try(List(Message), Error)
-	load_messages! = |Storage.{ db }, id| {
+	load_messages! = |Storage.{ db, .. }, id| {
 		require_session!(db, id)?
 		query_rows!(
 			db,
@@ -153,7 +156,7 @@ Storage := { db : Sqlite.Connection }.{
 	}
 
 	list_chat! : Storage => Try(List(ChatEvent), Error)
-	list_chat! = |Storage.{ db }| query_rows!(
+	list_chat! = |Storage.{ db, .. }| query_rows!(
 		db,
 		"SELECT id, role, content FROM chat_events ORDER BY id",
 		[],
@@ -166,10 +169,10 @@ Storage := { db : Sqlite.Connection }.{
 	)
 
 	recent_chat! : Storage => Try(List(ChatMessage), Error)
-	recent_chat! = |Storage.{ db }| query_rows!(db, recent_chat_sql, [], read_chat!)
+	recent_chat! = |Storage.{ db, .. }| query_rows!(db, recent_chat_sql, [], read_chat!)
 
 	routing_candidates! : Storage => Try(List(Candidate), Error)
-	routing_candidates! = |Storage.{ db }| query_rows!(
+	routing_candidates! = |Storage.{ db, .. }| query_rows!(
 		db,
 		routing_candidates_sql,
 		[],
@@ -186,7 +189,7 @@ Storage := { db : Sqlite.Connection }.{
 	)
 
 	list_sessions! : Storage => Try(List(Str), Error)
-	list_sessions! = |Storage.{ db }| query!(db, "SELECT id FROM worker_sessions", [])
+	list_sessions! = |Storage.{ db, .. }| query!(db, "SELECT id FROM worker_sessions", [])
 	error_message : Error -> Str
 	error_message = |error| match error {
 		NotFound => "Session not found"

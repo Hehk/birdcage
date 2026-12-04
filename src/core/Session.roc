@@ -1,9 +1,9 @@
-import pf.Env
+
 import pf.File
 import Storage
 
 Session := [].{
-	DirectoryError : [NoStateDirectory, InvalidHomePath]
+
 	Message : Storage.Message
 	Conversation : { id : Str, workspace : Str, messages : List(Message) }
 	ToolCall : { call_id : Str, name : Str, arguments : Str }
@@ -13,22 +13,20 @@ Session := [].{
 	is_session_id : Str -> Bool
 	is_session_id = valid_session_id
 
-	open_storage! : () => Try(Storage, [StateDirectoryFailed(DirectoryError), CreateStorageDirectoryFailed(File.Error), LockStorageFailed({ directory : Str, error : File.Error }), OpenStorageFailed(Storage.Error)])
-	open_storage! = || {
-		directory = directory!().map_err(|error| StateDirectoryFailed(error))?
+	open_storage! : Str => Try(Storage, [CreateStorageDirectoryFailed(File.Error), LockStorageFailed({ directory : Str, error : File.Error }), OpenStorageFailed(Storage.Error)])
+	open_storage! = |directory| {
 		File.create_dir_all!(directory).map_err(|error| CreateStorageDirectoryFailed(error))?
 		File.lock_until_exit!("${directory}/server.lock").map_err(|error| LockStorageFailed({ directory, error }))?
-		Storage.open!(database_path(directory)).map_err(|error| OpenStorageFailed(error))
+		Storage.open!(directory).map_err(|error| OpenStorageFailed(error))
 	}
 
-	continue! : Storage, Str => Try(Conversation, [InvalidSessionId, StateDirectoryFailed(DirectoryError), ReadSessionFailed(Storage.Error), CreateWorkspaceFailed(File.Error)])
+	continue! : Storage, Str => Try(Conversation, [InvalidSessionId, ReadSessionFailed(Storage.Error), CreateWorkspaceFailed(File.Error)])
 	continue! = |storage, id| {
 		if !is_session_id(id) {
 			return Err(InvalidSessionId)
 		}
-		directory = directory!().map_err(|error| StateDirectoryFailed(error))?
 		history = storage.load_messages!(id).map_err(|error| ReadSessionFailed(error))?
-		workspace = ensure_workspace!(directory, id).map_err(|error| CreateWorkspaceFailed(error))?
+		workspace = ensure_workspace!(storage.sessions_directory(), id).map_err(|error| CreateWorkspaceFailed(error))?
 		Ok({ id, workspace, messages: history })
 	}
 
@@ -53,24 +51,6 @@ Session := [].{
 		storage.append_event!(id, event).map_err(|error| AppendToolRecordFailed(error))
 	}
 
-}
-
-directory! : () => Try(Str, Session.DirectoryError)
-directory! = || {
-	match Env.var!("XDG_STATE_HOME") {
-		Ok(state) => if state.starts_with("/") {
-			return Ok("${state}/birdcage/sessions")
-		}
-		Err(_) => {}
-	}
-	match Env.var!("HOME") {
-		Ok(home) => if home.starts_with("/") {
-			Ok("${home}/.local/state/birdcage/sessions")
-		} else {
-			Err(InvalidHomePath)
-		}
-		Err(_) => Err(NoStateDirectory)
-	}
 }
 
 valid_session_id : Str -> Bool
@@ -104,6 +84,3 @@ ensure_workspace! = |directory, id| {
 
 session_directory : Str, Str -> Str
 session_directory = |directory, id| "${directory}/${id}"
-
-database_path : Str -> Str
-database_path = |directory| "${directory}/sessions.sqlite3"

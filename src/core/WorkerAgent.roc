@@ -12,19 +12,21 @@ WorkerAgent := [].{
 	}
 
 	live : Str -> Effects
-	live = |key| {
-		model: |input| OpenAI.request!({
-			key,
-			model: "gpt-6.2-sol",
-			input,
-			store: False,
-			text: { format: { type: "text" } },
-			include: ["reasoning.encrypted_content"],
-			reasoning: { effort: "medium" },
-			tools: Tools.definitions.map(function_tool),
-		}),
+	live = |openai_api_key| {
+		model: |input| OpenAI.request!(
+			openai_api_key,
+			{
+				model: "gpt-6.2-sol",
+				input,
+				store: False,
+				text: { format: { type: "text" } },
+				include: ["reasoning.encrypted_content"],
+				reasoning: { effort: "medium" },
+				tools: Tools.definitions.map(function_tool),
+			},
+		),
 		tool: Tools.run!,
-		initial_metadata: |opening| generate_metadata!(key, opening),
+		initial_metadata: |opening| generate_metadata!(openai_api_key, opening),
 	}
 
 	Metadata : { title : Str, summary : Str }
@@ -72,10 +74,9 @@ start_initial_metadata! = |storage, id, claimed, effects| {
 MetadataSchema : { type : Str, additionalProperties : Bool, required : List(Str), properties : { title : { type : Str }, summary : { type : Str } } }
 
 generate_metadata! : Str, Str => Try(WorkerAgent.Metadata, Str)
-generate_metadata! = |key, opening| {
+generate_metadata! = |openai_api_key, opening| {
 	request : OpenAI.RequestOptions(OpenAI.TextFormat(MetadataSchema), {})
 	request = {
-		key,
 		model: "gpt-6.2-sol",
 		store: False,
 		input: [
@@ -96,7 +97,7 @@ generate_metadata! = |key, opening| {
 			},
 		},
 	}
-	replies = OpenAI.request!(request).map_err(OpenAI.error_message)?
+	replies = OpenAI.request!(openai_api_key, request).map_err(OpenAI.error_message)?
 	decode_metadata(replies)
 }
 
@@ -151,10 +152,7 @@ fail_turn! = |storage, id, claimed, format_update!, detail| {
 
 continue_session_message = |id, error| match error {
 	InvalidSessionId => "Invalid session ID"
-	StateDirectoryFailed(reason) => match reason {
-		NoStateDirectory => "No state directory: set XDG_STATE_HOME or HOME"
-		InvalidHomePath => "HOME is not an absolute path"
-	}
+
 	ReadSessionFailed(NotFound) => "Session not found: ${id}"
 	ReadSessionFailed(storage) => "Could not read session ${id}: ${Storage.error_message(storage)}"
 	CreateWorkspaceFailed(io) => "Could not create workspace for session ${id}: ${io.detail}"
