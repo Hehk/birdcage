@@ -5,7 +5,7 @@ Storage := { db : Sqlite.Connection }.{
 	Message : { role : Str, content : Str }
 	ChatEvent : { id : Str, role : Str, content : Str }
 	ChatMessage : { role : Str, content : Str, session_id ?: Str }
-	Candidate : { id : Str, opening : Str, latest_outcome : Str, active_instruction : Str, active_turn_id : Str }
+	Candidate : { id : Str, title : Str, summary : Str, opening : Str, latest_outcome : Str, active_instruction : Str, active_turn_id : Str }
 	Event : [Assistant(Str), ToolCall({ tool : Str, call_id : Str, arguments : Str }), ToolResult({ tool : Str, call_id : Str, content : Str })]
 
 	open! : Str => Try(Storage, Error)
@@ -71,6 +71,18 @@ Storage := { db : Sqlite.Connection }.{
 
 	claim_input! : Storage, QueuedInput => Try(ClaimedInput, Error)
 	claim_input! = |Storage.{ db }, input| transaction!(db, || claim_in_turn!(db, input))
+
+	needs_initial_metadata! : Storage, Str, Str => Try(Bool, Error)
+	needs_initial_metadata! = |Storage.{ db }, session, turn| {
+		matches = query!(db, "SELECT id FROM worker_sessions WHERE id = ?1 AND title = '' AND ?2 = CAST((SELECT min(event_id) FROM worker_session_events WHERE session_id = ?1 AND kind = 'turn_started') AS TEXT)", [session, turn])?
+		Ok(!matches.is_empty())
+	}
+
+	save_initial_metadata! : Storage, Str, Str, Str => Try({}, Error)
+	save_initial_metadata! = |Storage.{ db }, session, title, summary| transaction!(
+		db,
+		|| execute!(db, "UPDATE worker_sessions SET title = CASE WHEN title = '' THEN ?2 ELSE title END, summary = CASE WHEN summary = '' THEN ?3 ELSE summary END WHERE id = ?1", [session, title, summary]),
+	)
 
 	take_corrections! : Storage, Str, Str => Try(List(Str), Error)
 	take_corrections! = |Storage.{ db }, session, turn| {
@@ -167,7 +179,9 @@ Storage := { db : Sqlite.Connection }.{
 			latest_outcome = column!(statement, 2)?
 			active_instruction = column!(statement, 3)?
 			active_turn_id = column!(statement, 4)?
-			Ok({ id, opening, latest_outcome, active_instruction, active_turn_id })
+			title = column!(statement, 5)?
+			summary = column!(statement, 6)?
+			Ok({ id, title, summary, opening, latest_outcome, active_instruction, active_turn_id })
 		},
 	)
 
@@ -277,7 +291,8 @@ routing_candidates_sql = Str.join_with(
 		open_turns_sql,
 		"SELECT session.id, substr(coalesce(first.content, ''), 1, 2000),",
 		"  substr(coalesce(outcome.content, last.content, ''), 1, 2000),",
-		"  substr(coalesce(active_input.content, ''), 1, 2000), coalesce(CAST(active.event_id AS TEXT), '')",
+		"  substr(coalesce(active_input.content, ''), 1, 2000), coalesce(CAST(active.event_id AS TEXT), ''),",
+		"  substr(session.title, 1, 120), substr(session.summary, 1, 2000)",
 		"FROM worker_sessions AS session",
 		"LEFT JOIN open_turns AS active ON active.event_id = (",
 		"  SELECT event_id FROM open_turns WHERE session_id = session.id ORDER BY event_id DESC LIMIT 1)",
@@ -367,6 +382,13 @@ initialize! = |db| {
 				execute!(db, "UPDATE worker_session_events SET turn_id = target_turn_id WHERE kind = 'message_received' AND enqueued = 1 AND target_turn_id IS NOT NULL", [])?
 				execute!(db, "DROP INDEX IF EXISTS worker_pending_corrections", [])?
 				execute!(db, "ALTER TABLE worker_session_events DROP COLUMN target_turn_id", [])?
+			}
+			metadata_columns = query!(db, "SELECT name FROM pragma_table_info('worker_sessions')", [])?
+			if !metadata_columns.contains("title") {
+				execute!(db, "ALTER TABLE worker_sessions ADD COLUMN title TEXT NOT NULL DEFAULT ''", [])?
+			}
+			if !metadata_columns.contains("summary") {
+				execute!(db, "ALTER TABLE worker_sessions ADD COLUMN summary TEXT NOT NULL DEFAULT ''", [])?
 			}
 			Sqlite.exec!(db, event_indexes).map_err(|error| DatabaseFailed(error))
 		},
