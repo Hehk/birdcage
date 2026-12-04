@@ -5,7 +5,7 @@ Storage := { db : Sqlite.Connection }.{
 	Message : { role : Str, content : Str }
 	ChatEvent : { id : Str, role : Str, content : Str }
 	ChatMessage : { role : Str, content : Str, session_id ?: Str }
-	Candidate : { id : Str, opening : Str, latest_outcome : Str }
+	Candidate : { id : Str, opening : Str, latest_outcome : Str, active_instruction : Str }
 	Event : [Assistant(Str), ToolCall({ tool : Str, call_id : Str, arguments : Str }), ToolResult({ tool : Str, call_id : Str, content : Str })]
 
 	open! : Str => Try(Storage, Error)
@@ -19,22 +19,6 @@ Storage := { db : Sqlite.Connection }.{
 			}
 		}
 	}
-
-	# For request-local connections after startup has finished migrating the DB.
-	connect! : Str => Try(Storage, Error)
-	connect! = |path| {
-		db = Sqlite.open!(path).map_err(|error| DatabaseFailed(error))?
-		match Sqlite.exec!(db, "PRAGMA foreign_keys = ON;") {
-			Ok({}) => Ok(Storage.{ db })
-			Err(error) => {
-				_ = Sqlite.close!(db)
-				Err(DatabaseFailed(error))
-			}
-		}
-	}
-
-	close! : Storage => Try({}, Error)
-	close! = |Storage.{ db }| Sqlite.close!(db).map_err(|error| DatabaseFailed(error))
 
 	QueuedInstruction : { session_id : Str, create_session : Bool, text : Str }
 	QueuedInput : { session_id : Str, event_id : Str }
@@ -59,7 +43,7 @@ Storage := { db : Sqlite.Connection }.{
 	interrupted_turns! : Storage => Try(List({ session_id : Str, turn_id : Str }), Error)
 	interrupted_turns! = |Storage.{ db }| query_rows!(
 		db,
-		"SELECT started.session_id, started.event_id FROM worker_session_events AS started WHERE started.kind = 'turn_started' AND NOT EXISTS (SELECT 1 FROM worker_session_events AS finished WHERE finished.kind = 'turn_finished' AND finished.turn_id = started.event_id) ORDER BY started.event_id",
+		"${open_turns_sql} SELECT session_id, event_id FROM open_turns ORDER BY event_id",
 		[],
 		|statement| {
 			session_id = column!(statement, 0)?
@@ -154,7 +138,8 @@ Storage := { db : Sqlite.Connection }.{
 			id = column!(statement, 0)?
 			opening = column!(statement, 1)?
 			latest_outcome = column!(statement, 2)?
-			Ok({ id, opening, latest_outcome })
+			active_instruction = column!(statement, 3)?
+			Ok({ id, opening, latest_outcome, active_instruction })
 		},
 	)
 
@@ -237,12 +222,31 @@ recent_chat_sql = Str.join_with(
 	"\n",
 )
 
+open_turns_sql : Str
+open_turns_sql = Str.join_with(
+	[
+		"WITH open_turns AS (",
+		"  SELECT started.session_id, started.event_id FROM worker_session_events AS started",
+		"  WHERE started.kind = 'turn_started' AND NOT EXISTS (",
+		"    SELECT 1 FROM worker_session_events AS finished",
+		"    WHERE finished.kind = 'turn_finished' AND finished.turn_id = started.event_id))",
+	],
+	"\n",
+)
+
 routing_candidates_sql : Str
 routing_candidates_sql = Str.join_with(
 	[
+		open_turns_sql,
 		"SELECT session.id, substr(coalesce(first.content, ''), 1, 2000),",
-		"  substr(coalesce(outcome.content, last.content, ''), 1, 2000)",
+		"  substr(coalesce(outcome.content, last.content, ''), 1, 2000),",
+		"  substr(coalesce(active_input.content, ''), 1, 2000)",
 		"FROM worker_sessions AS session",
+		"LEFT JOIN open_turns AS active ON active.event_id = (",
+		"  SELECT event_id FROM open_turns WHERE session_id = session.id ORDER BY event_id DESC LIMIT 1)",
+		"LEFT JOIN worker_session_events AS active_input ON active_input.event_id = (",
+		"  SELECT event_id FROM worker_session_events WHERE session_id = session.id",
+		"  AND kind = 'message_received' AND turn_id = active.event_id ORDER BY event_id DESC LIMIT 1)",
 		"LEFT JOIN worker_session_events AS outcome ON outcome.event_id = (",
 		"  SELECT event_id FROM worker_session_events WHERE session_id = session.id AND kind = 'turn_finished'",
 		"  ORDER BY event_id DESC LIMIT 1)",
@@ -254,8 +258,8 @@ routing_candidates_sql = Str.join_with(
 		"  SELECT event_id FROM worker_session_events WHERE session_id = session.id AND kind = 'assistant'",
 		"  ORDER BY event_id DESC LIMIT 1)",
 		"WHERE first.event_id IS NOT NULL",
-		"ORDER BY coalesce((SELECT max(event_id) FROM worker_session_events WHERE session_id = session.id), 0) DESC, session.id",
-		"LIMIT 20",
+		"ORDER BY active.event_id IS NOT NULL DESC, coalesce((SELECT max(event_id) FROM worker_session_events WHERE session_id = session.id), 0) DESC, session.id",
+		"LIMIT max(20, (SELECT count(DISTINCT session_id) FROM open_turns))",
 	],
 	"\n",
 )
@@ -454,6 +458,7 @@ schema = Str.join_with(
 	"\n",
 )
 
+# BEGIN may yield while waiting for a writer lock. Once it succeeds, the body must use only non-yielding SQLite effects.
 transaction! : Sqlite.Connection, (() => Try(a, Storage.Error)) => Try(a, Storage.Error)
 transaction! = |db, action!| {
 	Sqlite.begin_immediate!(db).map_err(|error| DatabaseFailed(error))?

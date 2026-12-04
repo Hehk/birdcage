@@ -21,11 +21,6 @@ Session := [].{
 		Storage.open!(database_path(directory)).map_err(|error| OpenStorageFailed(error))
 	}
 
-	connect_storage! = || {
-		directory = directory!().map_err(|_| "No session storage directory")?
-		Storage.connect!(database_path(directory)).map_err(Storage.error_message)
-	}
-
 	continue! : Storage, Str => Try(Conversation, [InvalidSessionId, StateDirectoryFailed(DirectoryError), ReadSessionFailed(Storage.Error), CreateWorkspaceFailed(File.Error)])
 	continue! = |storage, id| {
 		if !is_session_id(id) {

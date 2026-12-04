@@ -20,16 +20,6 @@ Core := [].{
 		},
 	)
 
-	with_storage! = |action!| {
-		storage = Session.connect_storage!()?
-		result = action!(storage)
-		Core.close_storage!(storage)?
-		Ok(result)
-	}
-
-	close_storage! : Storage => Try({}, Str)
-	close_storage! = |storage| storage.close!().map_err(|error| "Could not close session storage: ${Storage.error_message(error)}")
-
 	list_sessions! : Storage => Try(List(Str), Str)
 	list_sessions! = |storage| storage.list_sessions!().map_err(Storage.error_message)
 
@@ -52,11 +42,13 @@ Core := [].{
 		)
 	}
 
-	report_interrupted_turns! : Storage => Try({}, Str)
-	report_interrupted_turns! = |storage| {
+	fail_interrupted_turns! : Storage => Try({}, Str)
+	fail_interrupted_turns! = |storage| {
+		# TODO: Support explicit resumption from a safe checkpoint without replaying tools.
 		turns = storage.interrupted_turns!().map_err(|error| "Could not inspect interrupted turns: ${Storage.error_message(error)}")?
 		for { session_id, turn_id } in turns {
-			Stderr.line!("Interrupted turn ${turn_id} in session ${session_id}; not replaying")
+			failure = "Turn ${turn_id} in session ${session_id} failed because the server was interrupted. It was not retried."
+			storage.record_turn_update!(turn_id, failure, failure).map_err(|error| "Could not mark interrupted turn ${turn_id} as failed: ${Storage.error_message(error)}")?
 		}
 		Ok({})
 	}
@@ -76,7 +68,7 @@ Core := [].{
 		inputs = storage.source_inputs!(id).map_err(Storage.error_message)?
 		for input in inputs {
 			# TODO(RELEASE BLOCKER): Retry rejected durable inputs without a restart.
-			scheduled = Task.run!(|| process_input!(key, id, input))
+			scheduled = Task.run!(|| process_input!(storage, key, id, input))
 			expect scheduled.is_ok()
 			scheduled.map_err(|detail| "Could not schedule worker input ${input.event_id}: ${detail}")?
 		}
@@ -107,12 +99,11 @@ Core := [].{
 
 }
 
-process_input! : Str, Str, Storage.QueuedInput => {}
-process_input! = |key, source, input| Task.exclusive!(
+process_input! : Storage, Str, Str, Storage.QueuedInput => {}
+process_input! = |storage, key, source, input| Task.exclusive!(
 	input.session_id,
-	|| match Core.with_storage!(|storage| run_queued_input!(storage, input, key)) {
-		Ok(Ok({})) => {}
-		Ok(Err(detail)) => Stderr.line!("Message ${source}: ${detail}")
+	|| match run_queued_input!(storage, input, key) {
+		Ok({}) => {}
 		Err(detail) => Stderr.line!("Message ${source}: ${detail}")
 	},
 )
@@ -121,6 +112,11 @@ run_queued_input! : Storage, Storage.QueuedInput, Str => Try({}, Str)
 run_queued_input! = |storage, input, key| {
 	id = input.session_id
 	claimed = storage.claim_input!(input).map_err(|error| "Could not claim input for session ${id}: ${Storage.error_message(error)}")?
+	finish_turn!(storage, id, claimed, key)
+}
+
+finish_turn! : Storage, Str, Storage.ClaimedInput, Str => Try({}, Str)
+finish_turn! = |storage, id, claimed, key| {
 	result = match Session.continue!(storage, id) {
 		Ok(conversation) => WorkerAgent.run!(storage, conversation, WorkerAgent.live(key))
 		Err(error) => Err(continue_session_message(id, error))

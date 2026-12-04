@@ -55,7 +55,7 @@ message_response! = |storage, token, key, request| {
 			Route => Core.submit_message!(storage, parsed.message).map_err(|detail| SubmitFailed(detail))
 			Existing(id) => Core.submit_session_message!(storage, id, parsed.message)
 		},
-		|id| process!(key, id),
+		|id| process!(storage, key, id),
 	)
 	match result {
 		Ok(event_id) => HttpServer.plain(202, Json.to_str({ chat_event_id: event_id }))
@@ -76,24 +76,13 @@ chat_response! = |storage| match Core.list_chat!(storage) {
 	}
 }
 
-process! = |key, id| {
-	match Core.with_storage!(|storage| Core.process_message!(storage, key, id)) {
-		Ok(Ok({})) => {}
-		Ok(Err(detail)) => Stderr.line!("Message ${id}: ${detail}")
-		Err(detail) => Stderr.line!("Message ${id}: ${detail}")
-	}
-}
-
-with_db! = |action!| match Core.with_storage!(action!) {
-	Ok(response) => response
-	Err(detail) => {
-		Stderr.line!(detail)
-		HttpServer.plain(500, "Database unavailable")
-	}
+process! = |storage, key, id| match Core.process_message!(storage, key, id) {
+	Ok({}) => {}
+	Err(detail) => Stderr.line!("Message ${id}: ${detail}")
 }
 
 startup_recovery! = |storage, key| {
-	Core.report_interrupted_turns!(storage)?
+	Core.fail_interrupted_turns!(storage)?
 	if key.is_empty() {
 		Ok([])
 	} else {
@@ -111,15 +100,7 @@ main! = |_args| {
 		}
 	}
 	key = Env.var!("OPENAI_API_KEY") ?? ""
-	recover = startup_recovery!(storage, key)
-	match Core.close_storage!(storage) {
-		Ok({}) => {}
-		Err(detail) => {
-			Stderr.line!(detail)
-			return 1
-		}
-	}
-	pending = match recover {
+	pending = match startup_recovery!(storage, key) {
 		Ok(ids) => ids
 		Err(detail) => {
 			Stderr.line!(detail)
@@ -132,25 +113,23 @@ main! = |_args| {
 		.get("/", |_path| HttpServer.text("Hello, world!"))
 		.get(
 			"/sessions",
-			|_path| with_db!(
-				|db| match Core.list_sessions!(db) {
-					Ok(ids) => HttpServer.text(Json.to_str({ sessions: ids }))
-					Err(detail) => {
-						Stderr.line!("Could not list sessions: ${detail}")
-						HttpServer.plain(500, "Could not list sessions")
-					}
-				},
-			),
+			|_path| match Core.list_sessions!(storage) {
+				Ok(ids) => HttpServer.text(Json.to_str({ sessions: ids }))
+				Err(detail) => {
+					Stderr.line!("Could not list sessions: ${detail}")
+					HttpServer.plain(500, "Could not list sessions")
+				}
+			},
 		)
-		.get("/chat", |_request| with_db!(chat_response!))
-		.post("/message", |request| with_db!(|db| message_response!(db, token, key, request)))
+		.get("/chat", |_request| chat_response!(storage))
+		.post("/message", |request| message_response!(storage, token, key, request))
 	match server.serve!(address) {
 		Ok({}) => {
 			Stderr.line!("Listening on http://${address}")
 			if !pending.is_empty() {
 				match Task.run!(
 					|| for id in pending {
-						process!(key, id)
+						process!(storage, key, id)
 					},
 				) {
 					Ok({}) => {}
