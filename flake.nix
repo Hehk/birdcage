@@ -47,7 +47,6 @@
           zig
           pkg-config
           sqlite
-          python3
           just
           (curl.override { c-aresSupport = true; })
           gnutar
