@@ -41,7 +41,7 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 		},
 	)
 
-	recoverable_sources! = |Storage.{ db, .. }| query!(db, "SELECT id FROM chat_events WHERE role = 'user' AND routed = 0 UNION SELECT source_chat_event_id FROM worker_session_events WHERE kind = 'message_received' AND enqueued = 1 AND source_chat_event_id IS NOT NULL ORDER BY 1", [])
+	recoverable_sources! = |Storage.{ db, .. }| query!(db, "SELECT id FROM chat_events WHERE role = 'user' AND routed = 0 UNION SELECT source_chat_event_id FROM worker_session_events WHERE kind = 'message_received' AND parent_id IS NULL AND source_chat_event_id IS NOT NULL ORDER BY 1", [])
 
 	interrupted_turns! : Storage => Try(List({ session_id : Str, turn_id : Str }), Error)
 	interrupted_turns! = |Storage.{ db, .. }| query_rows!(
@@ -60,7 +60,7 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 	source_inputs! : Storage, Str => Try(List(QueuedInput), Error)
 	source_inputs! = |Storage.{ db, .. }, source| query_rows!(
 		db,
-		"SELECT session_id, event_id FROM worker_session_events WHERE kind = 'message_received' AND enqueued = 1 AND source_chat_event_id = ?1 ORDER BY event_id",
+		"SELECT session_id, event_id FROM worker_session_events WHERE kind = 'message_received' AND parent_id IS NULL AND source_chat_event_id = ?1 ORDER BY event_id",
 		[source],
 		|statement| {
 			session_id = column!(statement, 0)?
@@ -98,9 +98,7 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 		transaction!(
 			db,
 			|| {
-				corrections = query!(db, pending_corrections_sql, args)?
-				execute!(db, "UPDATE worker_session_events SET enqueued = 0 WHERE session_id = ?1 AND turn_id = ?2 AND kind = 'message_received' AND enqueued = 1", args)?
-				Ok(corrections)
+				take_pending_corrections!(db, session, turn)
 			},
 		)
 	}
@@ -111,7 +109,7 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 		|| {
 			pending = query!(db, pending_corrections_sql, [session, turn])?
 			if pending.is_empty() {
-				execute!(db, "INSERT INTO worker_session_events (session_id, kind, content) VALUES (?1, 'assistant', ?2)", [session, answer])?
+				append_in_turn!(db, session, turn, Assistant(answer))?
 				insert_turn_update!(db, turn, answer, update)?
 				Ok(True)
 			} else {
@@ -123,14 +121,10 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 	record_turn_update! : Storage, Str, Str, Str => Try({}, Error)
 	record_turn_update! = |Storage.{ db, .. }, turn, answer, update| transaction!(db, || insert_turn_update!(db, turn, answer, update))
 
-	append_event! : Storage, Str, Event => Try({}, Error)
-	append_event! = |Storage.{ db, .. }, id, event| transaction!(
+	append_event! : Storage, Str, Str, Event => Try({}, Error)
+	append_event! = |Storage.{ db, .. }, id, turn, event| transaction!(
 		db,
-		|| match event {
-			Assistant(content) => execute!(db, "INSERT INTO worker_session_events (session_id, kind, content) VALUES (?1, 'assistant', ?2)", [id, content])
-			ToolCall({ tool, call_id, arguments }) => execute!(db, "INSERT INTO worker_session_events (session_id, kind, tool, call_id, arguments) VALUES (?1, 'tool_call', ?2, ?3, ?4)", [id, tool, call_id, arguments])
-			ToolResult({ tool, call_id, content }) => execute!(db, "INSERT INTO worker_session_events (session_id, kind, tool, call_id, content) VALUES (?1, 'tool_result', ?2, ?3, ?4)", [id, tool, call_id, content])
-		},
+		|| append_in_turn!(db, id, turn, event),
 	)
 
 	load_messages! : Storage, Str => Try(List(Message), Error)
@@ -138,7 +132,7 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 		require_session!(db, id)?
 		query_rows!(
 			db,
-			"SELECT kind, content FROM worker_session_events WHERE session_id = ?1 AND (kind IN ('user', 'assistant') OR (kind = 'message_received' AND enqueued = 0 AND turn_id IS NOT NULL)) ORDER BY CASE WHEN kind = 'message_received' THEN max(event_id, turn_id) ELSE event_id END, event_id",
+			"SELECT kind, content FROM worker_session_events WHERE session_id = ?1 AND (kind IN ('user', 'assistant') OR (kind = 'message_received' AND parent_id IS NOT NULL AND turn_id IS NOT NULL)) ORDER BY CASE WHEN kind = 'message_received' THEN max(event_id, turn_id) ELSE event_id END, event_id",
 			[id],
 			|statement| {
 				kind = column!(statement, 0)?
@@ -222,32 +216,63 @@ queue_source! = |db, source, reply, instructions| {
 		event_id = insert_input!(db, session_id, text, source, turn_id)?
 		$queued = $queued.append({ session_id, event_id })
 	}
-	execute!(db, "INSERT INTO chat_events (role, content) VALUES ('assistant', ?1)", [reply])?
+	execute!(db, "INSERT INTO chat_events (role, content, source_chat_event_id) VALUES ('assistant', ?1, ?2)", [reply, source])?
 	execute!(db, "UPDATE chat_events SET routed = 1 WHERE id = ?1", [source])?
 	Ok($queued)
 }
 
 insert_input! : Sqlite.Connection, Str, Str, Str, Str => Try(Str, Storage.Error)
-insert_input! = |db, session, text, source, target_turn| insert_id!(db, "INSERT INTO worker_session_events (session_id, kind, content, source_chat_event_id, turn_id, enqueued) VALUES (?1, 'message_received', ?2, ?3, nullif(?4, ''), 1) RETURNING CAST(event_id AS TEXT)", [session, text, source, target_turn])
+insert_input! = |db, session, text, source, target_turn| insert_id!(db, "INSERT INTO worker_session_events (session_id, kind, content, source_chat_event_id, turn_id) VALUES (?1, 'message_received', ?2, ?3, nullif(?4, '')) RETURNING CAST(event_id AS TEXT)", [session, text, source, target_turn])
 
 pending_corrections_sql : Str
-pending_corrections_sql = "SELECT content FROM worker_session_events WHERE session_id = ?1 AND turn_id = ?2 AND kind = 'message_received' AND enqueued = 1 ORDER BY event_id"
+pending_corrections_sql = "SELECT content FROM worker_session_events WHERE session_id = ?1 AND turn_id = ?2 AND kind = 'message_received' AND parent_id IS NULL ORDER BY event_id"
+
+take_pending_corrections! : Sqlite.Connection, Str, Str => Try(List(Str), Storage.Error)
+take_pending_corrections! = |db, session, turn| {
+	ids = query!(db, "SELECT event_id FROM worker_session_events WHERE session_id = ?1 AND turn_id = ?2 AND kind = 'message_received' AND parent_id IS NULL ORDER BY event_id", [session, turn])?
+	var $parent = turn_tail!(db, turn)?
+	var $texts = []
+	for id in ids {
+		text = insert_id!(db, "UPDATE worker_session_events SET parent_id = ?2 WHERE event_id = ?1 RETURNING content", [id, $parent])?
+		$parent = id
+		$texts = $texts.append(text)
+	}
+	Ok($texts)
+}
+
+turn_tail! : Sqlite.Connection, Str => Try(Str, Storage.Error)
+turn_tail! = |db, turn| insert_id!(
+	db,
+	"SELECT coalesce((SELECT e.event_id FROM worker_session_events e WHERE e.turn_id = ?1 AND e.parent_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM worker_session_events child WHERE child.parent_id = e.event_id) ORDER BY e.event_id DESC LIMIT 1), ?1)",
+	[turn],
+)
+
+append_in_turn! : Sqlite.Connection, Str, Str, Storage.Event => Try({}, Storage.Error)
+append_in_turn! = |db, id, turn, event| {
+	parent = turn_tail!(db, turn)?
+	match event {
+		Assistant(content) => execute!(db, "INSERT INTO worker_session_events (session_id, kind, content, turn_id, parent_id) VALUES (?1, 'assistant', ?2, ?3, ?4)", [id, content, turn, parent])
+		ToolCall({ tool, call_id, arguments }) => execute!(db, "INSERT INTO worker_session_events (session_id, kind, tool, call_id, arguments, turn_id, parent_id) VALUES (?1, 'tool_call', ?2, ?3, ?4, ?5, ?6)", [id, tool, call_id, arguments, turn, parent])
+		ToolResult({ tool, call_id, content }) => execute!(db, "INSERT INTO worker_session_events (session_id, kind, tool, call_id, content, turn_id, parent_id) VALUES (?1, 'tool_result', ?2, ?3, ?4, ?5, ?6)", [id, tool, call_id, content, turn, parent])
+	}
+}
 
 insert_turn_update! : Sqlite.Connection, Str, Str, Str => Try({}, Storage.Error)
 insert_turn_update! = |db, turn, answer, update| {
-	outcome = insert_id!(db, "INSERT INTO worker_session_events (session_id, kind, turn_id, content) SELECT session_id, 'turn_finished', event_id, ?2 FROM worker_session_events WHERE event_id = ?1 AND kind = 'turn_started' RETURNING CAST(event_id AS TEXT)", [turn, answer])?
+	parent = turn_tail!(db, turn)?
+	outcome = insert_id!(db, "INSERT INTO worker_session_events (session_id, kind, turn_id, content, parent_id) SELECT session_id, 'turn_finished', event_id, ?2, ?3 FROM worker_session_events WHERE event_id = ?1 AND kind = 'turn_started' RETURNING CAST(event_id AS TEXT)", [turn, answer, parent])?
 	execute!(db, "INSERT INTO chat_events (role, content, worker_outcome_event_id) VALUES ('assistant', ?1, ?2)", [update, outcome])
 }
 
 claim_in_turn! : Sqlite.Connection, Storage.QueuedInput => Try(Storage.ClaimedInput, Storage.Error)
 claim_in_turn! = |db, { session_id, event_id }| {
-	turn_id = insert_id!(db, "INSERT INTO worker_session_events (session_id, kind) SELECT session_id, 'turn_started' FROM worker_session_events WHERE event_id = ?1 AND session_id = ?2 AND kind = 'message_received' AND enqueued = 1 RETURNING CAST(event_id AS TEXT)", [event_id, session_id]).map_err(
+	turn_id = insert_id!(db, "INSERT INTO worker_session_events (session_id, kind) SELECT session_id, 'turn_started' FROM worker_session_events WHERE event_id = ?1 AND session_id = ?2 AND kind = 'message_received' AND parent_id IS NULL RETURNING CAST(event_id AS TEXT)", [event_id, session_id]).map_err(
 		|error| match error {
 			UnexpectedRow => InputUnavailable
 			_ => error
 		},
 	)?
-	text = insert_id!(db, "UPDATE worker_session_events SET turn_id = ?2, enqueued = 0 WHERE event_id = ?1 RETURNING content", [event_id, turn_id])?
+	text = insert_id!(db, "UPDATE worker_session_events SET turn_id = ?2, parent_id = ?2 WHERE event_id = ?1 RETURNING content", [event_id, turn_id])?
 	Ok({ turn_id, text })
 }
 
@@ -301,13 +326,13 @@ routing_candidates_sql = Str.join_with(
 		"  SELECT event_id FROM open_turns WHERE session_id = session.id ORDER BY event_id DESC LIMIT 1)",
 		"LEFT JOIN worker_session_events AS active_input ON active_input.event_id = (",
 		"  SELECT event_id FROM worker_session_events WHERE session_id = session.id",
-		"  AND kind = 'message_received' AND enqueued = 0 AND turn_id = active.event_id ORDER BY event_id DESC LIMIT 1)",
+		"  AND kind = 'message_received' AND parent_id IS NOT NULL AND turn_id = active.event_id ORDER BY event_id DESC LIMIT 1)",
 		"LEFT JOIN worker_session_events AS outcome ON outcome.event_id = (",
 		"  SELECT event_id FROM worker_session_events WHERE session_id = session.id AND kind = 'turn_finished'",
 		"  ORDER BY event_id DESC LIMIT 1)",
 		"LEFT JOIN worker_session_events AS first ON first.event_id = (",
 		"  SELECT event.event_id FROM worker_session_events AS event WHERE event.session_id = session.id",
-		"  AND (event.kind = 'user' OR (event.kind = 'message_received' AND event.enqueued = 0 AND event.turn_id IS NOT NULL))",
+		"  AND (event.kind = 'user' OR (event.kind = 'message_received' AND event.parent_id IS NOT NULL AND event.turn_id IS NOT NULL))",
 		"  ORDER BY event.event_id LIMIT 1)",
 		"LEFT JOIN worker_session_events AS last ON outcome.event_id IS NULL AND last.event_id = (",
 		"  SELECT event_id FROM worker_session_events WHERE session_id = session.id AND kind = 'assistant'",
@@ -375,17 +400,6 @@ initialize! = |db| {
 				Sqlite.exec!(db, migrate_turns).map_err(|error| DatabaseFailed(error))?
 				check_references!(db)?
 			}
-			enqueued_column = query!(db, "SELECT name FROM pragma_table_info('worker_session_events') WHERE name = 'enqueued'", [])?
-			if enqueued_column.is_empty() {
-				execute!(db, "ALTER TABLE worker_session_events ADD COLUMN enqueued INTEGER NOT NULL DEFAULT 0 CHECK (enqueued IN (0, 1))", [])?
-				execute!(db, "UPDATE worker_session_events SET enqueued = 1 WHERE kind = 'message_received' AND turn_id IS NULL", [])?
-			}
-			target_column = query!(db, "SELECT name FROM pragma_table_info('worker_session_events') WHERE name = 'target_turn_id'", [])?
-			if !target_column.is_empty() {
-				execute!(db, "UPDATE worker_session_events SET turn_id = target_turn_id WHERE kind = 'message_received' AND enqueued = 1 AND target_turn_id IS NOT NULL", [])?
-				execute!(db, "DROP INDEX IF EXISTS worker_pending_corrections", [])?
-				execute!(db, "ALTER TABLE worker_session_events DROP COLUMN target_turn_id", [])?
-			}
 			metadata_columns = query!(db, "SELECT name FROM pragma_table_info('worker_sessions')", [])?
 			if !metadata_columns.contains("title") {
 				execute!(db, "ALTER TABLE worker_sessions ADD COLUMN title TEXT NOT NULL DEFAULT ''", [])?
@@ -393,11 +407,72 @@ initialize! = |db| {
 			if !metadata_columns.contains("summary") {
 				execute!(db, "ALTER TABLE worker_sessions ADD COLUMN summary TEXT NOT NULL DEFAULT ''", [])?
 			}
+			chat_columns = query!(db, "SELECT name FROM pragma_table_info('chat_events')", [])?
+			if !chat_columns.contains("source_chat_event_id") {
+				execute!(db, "ALTER TABLE chat_events ADD COLUMN source_chat_event_id INTEGER REFERENCES chat_events(id)", [])?
+			}
+			if !chat_columns.contains("parent_id") {
+				execute!(db, "ALTER TABLE chat_events ADD COLUMN parent_id INTEGER REFERENCES chat_events(id)", [])?
+			}
+			worker_columns = query!(db, "SELECT name FROM pragma_table_info('worker_session_events')", [])?
+			if !worker_columns.contains("parent_id") {
+				execute!(db, "ALTER TABLE worker_session_events ADD COLUMN parent_id INTEGER REFERENCES worker_session_events(event_id)", [])?
+			}
+			if !worker_columns.contains("source_router_event_id") {
+				execute!(db, "ALTER TABLE worker_session_events ADD COLUMN source_router_event_id INTEGER REFERENCES chat_events(id)", [])?
+			}
+			migrate_input_parents!(db, worker_columns)?
+			Sqlite.exec!(db, backfill_audit_links).map_err(|error| DatabaseFailed(error))?
 			Sqlite.exec!(db, event_indexes).map_err(|error| DatabaseFailed(error))
 		},
 	)?
 	Sqlite.exec!(db, "PRAGMA foreign_keys = ON").map_err(|error| DatabaseFailed(error))
 }
+
+migrate_input_parents! : Sqlite.Connection, List(Str) => Try({}, Storage.Error)
+migrate_input_parents! = |db, columns| {
+	has_queue_flag = columns.contains("enqueued")
+	has_target = columns.contains("target_turn_id")
+	if has_queue_flag or has_target or !columns.contains("parent_id") {
+		pending = if has_queue_flag {
+			"enqueued = 1"
+		} else {
+			"turn_id IS NULL"
+		}
+		# Anchor consumed legacy inputs to their known turn, not a guessed predecessor.
+		execute!(db, "UPDATE worker_session_events SET parent_id = turn_id WHERE kind = 'message_received' AND parent_id IS NULL AND turn_id IS NOT NULL AND NOT (${pending})", [])?
+		if has_target {
+			execute!(db, "UPDATE worker_session_events SET turn_id = target_turn_id WHERE kind = 'message_received' AND (${pending}) AND target_turn_id IS NOT NULL", [])?
+		}
+		execute!(db, "DROP INDEX IF EXISTS worker_pending_corrections", [])?
+		if has_queue_flag {
+			execute!(db, "ALTER TABLE worker_session_events DROP COLUMN enqueued", [])?
+		}
+		if has_target {
+			execute!(db, "ALTER TABLE worker_session_events DROP COLUMN target_turn_id", [])?
+		}
+	}
+	Ok({})
+}
+
+backfill_audit_links : Str
+backfill_audit_links = Str.join_with(
+	[
+		"UPDATE chat_events AS event",
+		"SET parent_id = (SELECT max(previous.id) FROM chat_events AS previous WHERE previous.id < event.id)",
+		"WHERE event.parent_id IS NULL AND event.id > (SELECT min(id) FROM chat_events);",
+		# Routing could finish out of order. Without an explicit source on the reply, chat order can't identify it.
+		"WITH router_replies AS (",
+		"  SELECT source_chat_event_id, min(id) AS id FROM chat_events",
+		"  WHERE role = 'assistant' AND worker_outcome_event_id IS NULL AND source_chat_event_id IS NOT NULL",
+		"  GROUP BY source_chat_event_id HAVING count(*) = 1)",
+		"UPDATE worker_session_events AS input SET source_router_event_id = reply.id",
+		"FROM router_replies AS reply",
+		"WHERE input.kind = 'message_received' AND input.source_router_event_id IS NULL",
+		"  AND input.source_chat_event_id = reply.source_chat_event_id;",
+	],
+	"\n",
+)
 
 check_references! : Sqlite.Connection => Try({}, Storage.Error)
 check_references! = |db| {
@@ -516,7 +591,9 @@ event_indexes : Str
 event_indexes = Str.join_with(
 	[
 		"CREATE INDEX IF NOT EXISTS session_event_order ON worker_session_events(session_id, event_id);",
-		"CREATE INDEX IF NOT EXISTS worker_pending_corrections ON worker_session_events(session_id, turn_id, event_id) WHERE kind = 'message_received' AND enqueued = 1 AND turn_id IS NOT NULL;",
+		"CREATE INDEX IF NOT EXISTS worker_pending_corrections ON worker_session_events(session_id, turn_id, event_id) WHERE kind = 'message_received' AND parent_id IS NULL AND turn_id IS NOT NULL;",
+		"CREATE INDEX IF NOT EXISTS worker_event_parent ON worker_session_events(parent_id) WHERE parent_id IS NOT NULL;",
+		"CREATE INDEX IF NOT EXISTS worker_turn_events ON worker_session_events(turn_id) WHERE turn_id IS NOT NULL;",
 		"CREATE UNIQUE INDEX IF NOT EXISTS worker_terminal_event ON worker_session_events(turn_id) WHERE kind = 'turn_finished';",
 	],
 	"\n",

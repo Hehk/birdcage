@@ -30,16 +30,16 @@ Session := [].{
 		Ok({ id, workspace, messages: history })
 	}
 
-	append_reply! : Storage, Str, Str => Try({}, [InvalidSessionId, AppendReplyFailed(Storage.Error)])
-	append_reply! = |storage, id, reply| {
+	append_reply! : Storage, Str, Str, Str => Try({}, [InvalidSessionId, AppendReplyFailed(Storage.Error)])
+	append_reply! = |storage, id, turn, reply| {
 		if !is_session_id(id) {
 			return Err(InvalidSessionId)
 		}
-		storage.append_event!(id, Assistant(reply)).map_err(|error| AppendReplyFailed(error))
+		storage.append_event!(id, turn, Assistant(reply)).map_err(|error| AppendReplyFailed(error))
 	}
 
-	append_tool_record! : Storage, Str, ToolRecord => Try({}, [InvalidSessionId, AppendToolRecordFailed(Storage.Error)])
-	append_tool_record! = |storage, id, record| {
+	append_tool_record! : Storage, Str, Str, ToolRecord => Try({}, [InvalidSessionId, AppendToolRecordFailed(Storage.Error)])
+	append_tool_record! = |storage, id, turn, record| {
 		if !is_session_id(id) {
 			return Err(InvalidSessionId)
 		}
@@ -48,7 +48,7 @@ Session := [].{
 			Call({ name, call_id, arguments }) => ToolCall({ tool: name, call_id, arguments })
 			Result({ name, call_id, output }) => ToolResult({ tool: name, call_id, content: output })
 		}
-		storage.append_event!(id, event).map_err(|error| AppendToolRecordFailed(error))
+		storage.append_event!(id, turn, event).map_err(|error| AppendToolRecordFailed(error))
 	}
 
 }

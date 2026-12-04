@@ -200,7 +200,7 @@ run_round! = |storage, conversation, turn, effects, previous| {
 		match reply {
 			Text(text) => {
 				if $has_tools and $corrections.is_empty() {
-					Session.append_reply!(storage, id, text).map_err(|error| reply_error_message(id, error))?
+					Session.append_reply!(storage, id, turn, text).map_err(|error| reply_error_message(id, error))?
 				}
 				$text = $text.append(text)
 			}
@@ -209,10 +209,10 @@ run_round! = |storage, conversation, turn, effects, previous| {
 					$corrections = correction_messages!(storage, id, turn)?
 				}
 				if $corrections.is_empty() {
-					Session.append_tool_record!(storage, id, Call(call)).map_err(|error| tool_record_error_message(id, error))?
+					Session.append_tool_record!(storage, id, turn, Call(call)).map_err(|error| tool_record_error_message(id, error))?
 					output = tool!(workspace, call.name, call.arguments).map_err(|error| "${tool_error_message(call.call_id, error)}\nsession_id: ${id}")?
 					result = { call_id: call.call_id, name: call.name, output }
-					Session.append_tool_record!(storage, id, Result(result)).map_err(|error| tool_record_error_message(id, error))?
+					Session.append_tool_record!(storage, id, turn, Result(result)).map_err(|error| tool_record_error_message(id, error))?
 					$outputs = $outputs.append(OpenAI.tool_output(result.call_id, result.output))
 				} else {
 					# Keep the API's call/result pairing without executing the superseded call.
