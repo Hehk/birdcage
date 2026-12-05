@@ -4,7 +4,8 @@ const task = @import("task.zig");
 const net = std.Io.net;
 
 const Callback = h.abi.RocErasedCallable;
-const T = h.abi.HttpListenerListenResult;
+const Header = h.abi.Http_dispatchArg1Headers;
+const T = h.abi.HttpListenerListen_rawResult;
 
 fn handle(stream: net.Stream, cb: Callback) !void {
     defer stream.close(h.io);
@@ -19,33 +20,38 @@ fn handle(stream: net.Stream, cb: Callback) !void {
     var http = std.http.Server.init(&reader.interface, &writer.interface);
     var r = try http.receiveHead();
     const method = r.head.method;
-    if (method != .GET and method != .POST) {
-        return r.respond("Method not allowed", .{
-            .status = .method_not_allowed,
-            .keep_alive = false,
-        });
-    }
-    const path = std.mem.sliceTo(r.head.target, '?');
-    if (!std.unicode.utf8ValidateSlice(path)) {
-        return r.respond("Invalid path", .{
+    const target = r.head.target;
+    if (!std.unicode.utf8ValidateSlice(target)) {
+        return r.respond("Invalid request target", .{
             .status = .bad_request,
             .keep_alive = false,
         });
     }
+    var target_parts = std.mem.splitScalar(u8, target, '?');
     // Reading the request body invalidates the server reader's header slices.
-    const owned_path = h.str(path);
+    const owned_path = h.str(target_parts.first());
     defer owned_path.decref(&h.host);
-    var auth = h.Str.empty();
+    const owned_query = h.str(target_parts.rest());
+    defer owned_query.decref(&h.host);
+    var fields: std.ArrayList(Header) = .empty;
+    defer fields.deinit(h.A);
+    defer for (fields.items) |field| field.decref(&h.host);
     var headers = r.iterateHeaders();
     while (headers.next()) |field| {
-        if (std.ascii.eqlIgnoreCase(field.name, "authorization")) {
-            if (std.unicode.utf8ValidateSlice(field.value)) {
-                auth = h.str(field.value);
-            }
-            break;
+        if (!std.unicode.utf8ValidateSlice(field.name) or
+            !std.unicode.utf8ValidateSlice(field.value))
+        {
+            return r.respond("Invalid UTF-8 in request header", .{
+                .status = .bad_request,
+                .keep_alive = false,
+            });
         }
+        try fields.ensureUnusedCapacity(h.A, 1);
+        fields.appendAssumeCapacity(.{
+            .name = h.str(field.name),
+            .value = h.str(field.value),
+        });
     }
-    defer auth.decref(&h.host);
     const body_reader = try r.readerExpectContinue(&.{});
     const body = body_reader.allocRemaining(h.A, .limited(65536)) catch |e| {
         return switch (e) {
@@ -65,12 +71,30 @@ fn handle(stream: net.Stream, cb: Callback) !void {
     }
     h.abi.increfErasedCallable(cb, 1);
     owned_path.incref(1);
-    auth.incref(1);
+    owned_query.incref(1);
+    const owned_headers = h.abi.RocList(Header).fromSlice(
+        fields.items,
+        &h.host,
+    );
+    // The Roc list now owns the header strings.
+    fields.clearRetainingCapacity();
     const reply = h.abi.roc_http_dispatch(cb, .{
-        .method = h.str(@tagName(method)),
+        .method = switch (method) {
+            .GET => .get,
+            .HEAD => .head,
+            .POST => .post,
+            .PUT => .put,
+            .DELETE => .delete,
+            .CONNECT => .connect,
+            .OPTIONS => .options,
+            .TRACE => .trace,
+            .PATCH => .patch,
+            .QUERY => .query,
+        },
         .path = owned_path,
-        .body = h.str(if (method == .GET) "" else body),
-        .authorization = auth,
+        .query = owned_query,
+        .body = h.str(body),
+        .headers = owned_headers,
     });
     defer reply.decref(&h.host);
     if (reply.status < 200 or reply.status > 999) {

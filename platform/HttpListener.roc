@@ -1,5 +1,29 @@
+import Headers
+import Http
+import QueryParams
+
 HttpListener := [].{
-	Request : { method : Str, path : Str, body : Str, authorization : Str }
+	Method : [Get, Head, Post, Put, Delete, Connect, Options, Trace, Patch, Query]
+	RawRequest : { method : Method, path : Str, query : Str, body : Str, headers : List(Http.Header) }
+	Request : { method : Method, path : Str, query : Dict(Str, Str), body : Str, headers : Headers }
 	Response : { status : U16, body : Str, content_type : Str }
+	listen_raw! : Str, Box(RawRequest => Response) => Try({}, Str)
+
 	listen! : Str, Box(Request => Response) => Try({}, Str)
+	listen! = |address, callback| HttpListener.listen_raw!(
+		address,
+		Box.box(
+			|{ method, path, query, body, headers }| {
+				params = match QueryParams.parse(query) {
+					Ok(value) => value
+					Err(InvalidEncoding) => return bad_request("Invalid query encoding")
+					Err(DuplicateParameter) => return bad_request("Duplicate query parameter")
+				}
+				callback.unbox()({ method, path, query: params, body, headers: Headers.from_list(headers) })
+			},
+		),
+	)
 }
+
+bad_request : Str -> HttpListener.Response
+bad_request = |body| { status: 400, body, content_type: "text/plain; charset=utf-8" }

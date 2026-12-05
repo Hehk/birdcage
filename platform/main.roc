@@ -2,7 +2,7 @@ platform "birdcage"
 	requires {
 		main! : List(Str) => I32
 	}
-	exposes [Env, File, Host, Http, HttpListener, HttpServer, Process, Random, Sqlite, Stderr, Stdout, Task]
+	exposes [Env, File, Headers, Host, Http, HttpListener, HttpServer, Process, Random, Sqlite, Stderr, Stdout, Task]
 	packages {}
 	provides {
 		"roc_deferred": deferred!,
@@ -24,7 +24,7 @@ platform "birdcage"
 		"roc_file_read_beneath": File.read_beneath!,
 		"roc_file_write": File.write!,
 		"roc_file_write_beneath": File.write_beneath!,
-		"roc_http_listen": HttpListener.listen!,
+		"roc_http_listen": HttpListener.listen_raw!,
 		"roc_http_send": Http.send!,
 		"roc_process_run": Process.run!,
 		"roc_random_bytes": Random.bytes!,
@@ -58,6 +58,7 @@ import Process
 import Stdout
 import Stderr
 import File
+import Headers
 import Env
 import Host
 import Http
@@ -73,7 +74,7 @@ main_for_host! = main!
 deferred! : Box(() => {}) => {}
 deferred! = |callback| callback.unbox()()
 
-http_dispatch! : Box(HttpServer.Handler), HttpServer.Request => HttpServer.Response
+http_dispatch! : Box(HttpListener.RawRequest => HttpListener.Response), HttpListener.RawRequest => HttpListener.Response
 http_dispatch! = |callback, request| {
 	handler! = callback.unbox()
 	handler!(request)

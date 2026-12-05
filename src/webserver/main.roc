@@ -1,6 +1,8 @@
 app [main!] { core: "../core/main.roc", pf: platform "../../platform/main.roc" }
 
 import Config
+import Sessions
+import pf.Headers
 import pf.HttpServer
 import pf.Stderr
 import pf.Task
@@ -22,20 +24,48 @@ expect decode_message("{\"message\":\"hello\"}") == Ok({ message: "hello", sessi
 expect decode_message("{\"message\":\"hello\",\"session_id\":\"abc\"}") == Ok({ message: "hello", session: Existing("abc") })
 expect decode_message("{\"message\":\"hello\",\"session_id\":42}") == Err(InvalidMessage)
 
-authorized : Str, Str -> Bool
-authorized = |token, header| header == "Bearer ${token}"
+authenticate : Str, Headers -> Try({}, HttpServer.Response)
+authenticate = |token, headers| match headers.get_all("authorization") {
+	[header] if header == "Bearer ${token}" => Ok({})
+	[] | [_] => Err(HttpServer.plain(401, "Unauthorized"))
+	_ => Err(HttpServer.plain(400, "Duplicate Authorization header"))
+}
 
-expect authorized("local-token", "Bearer local-token")
-expect !authorized("local-token", "")
+valid_bearer = { name: "Authorization", value: "Bearer local-token" }
 
-message_response! = |storage, configured_token, openai_api_key, request| {
-	token = match configured_token {
-		Ok(value) => value
-		Err(detail) => return HttpServer.plain(503, detail)
+expect authenticate("local-token", Headers.from_list([valid_bearer])) == Ok({})
+expect authenticate("local-token", Headers.from_list([])) == Err(HttpServer.plain(401, "Unauthorized"))
+expect authenticate("local-token", Headers.from_list([valid_bearer, { name: "authorization", value: "Bearer other" }])) == Err(HttpServer.plain(400, "Duplicate Authorization header"))
+
+respond! = |storage, token, openai_api_key, request| {
+	if request.method == Get and request.path == "/" {
+		return HttpServer.text("Hello, world!")
 	}
-	if !authorized(token, request.authorization) {
-		return HttpServer.plain(401, "Unauthorized")
+	match authenticate(token, request.headers) {
+		Ok({}) => {}
+		Err(response) => return response
 	}
+	method_not_allowed = HttpServer.plain(405, "Method not allowed")
+	match request.path.drop_prefix("/").split_on("/") {
+		[""] if request.path == "/" => method_not_allowed
+		["sessions"] => match request.method {
+			Get => Sessions.list!(storage, request)
+			_ => method_not_allowed
+		}
+		["sessions", id] if !id.is_empty() => match request.method {
+			Get => Sessions.detail!(storage, request, id)
+			Patch => Sessions.rename!(storage, request, id)
+			_ => method_not_allowed
+		}
+		["message"] => match request.method {
+			Post => message_response!(storage, openai_api_key, request)
+			_ => method_not_allowed
+		}
+		_ => HttpServer.plain(404, "Not found")
+	}
+}
+
+message_response! = |storage, openai_api_key, request| {
 	parsed = match decode_message(request.body) {
 		Ok(value) => value
 		Err(InvalidMessage) => return HttpServer.plain(400, "Expected a JSON object with a message string and optional session_id string")
@@ -55,14 +85,6 @@ message_response! = |storage, configured_token, openai_api_key, request| {
 			Stderr.line!("Message failed: ${detail}")
 			HttpServer.plain(500, "Message failed")
 		}
-	}
-}
-
-chat_response! = |storage| match Core.list_chat!(storage) {
-	Ok(events) => HttpServer.json(Json.to_str({ events: events }))
-	Err(detail) => {
-		Stderr.line!("Could not list chat: ${detail}")
-		HttpServer.plain(500, "Could not list chat")
 	}
 }
 
@@ -100,21 +122,7 @@ main! = |_args| {
 		}
 	}
 
-	server = HttpServer.create()
-		.get("/", |_path| HttpServer.text("Hello, world!"))
-		.get(
-			"/sessions",
-			|_path| match Core.list_sessions!(storage) {
-				Ok(ids) => HttpServer.text(Json.to_str({ sessions: ids }))
-				Err(detail) => {
-					Stderr.line!("Could not list sessions: ${detail}")
-					HttpServer.plain(500, "Could not list sessions")
-				}
-			},
-		)
-		.get("/chat", |_request| chat_response!(storage))
-		.post("/message", |request| message_response!(storage, token, openai_api_key, request))
-	match server.serve!(address) {
+	match HttpServer.listen!(address, |request| respond!(storage, token, openai_api_key, request)) {
 		Ok({}) => {
 			Stderr.line!("Listening on http://${address}")
 			if !pending.is_empty() {

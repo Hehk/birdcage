@@ -6,7 +6,21 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 
 	Error : [DatabaseFailed(Sqlite.Error), NotFound, SourceNotFound, InputUnavailable, UnexpectedRow, InvalidMigration]
 	Message : { role : Str, content : Str }
-	ChatEvent : { id : Str, role : Str, content : Str }
+	SessionInfo : { id : Str, kind : Str, title : Str, auto_title : Str }
+	SessionCursor : { activity : Str, id : Str }
+	AuditEvent : {
+		id : Str,
+		kind : Str,
+		content : Str,
+		parent_id : Str,
+		turn_id : Str,
+		source_chat_event_id : Str,
+		source_router_event_id : Str,
+		worker_outcome_event_id : Str,
+		tool : Str,
+		call_id : Str,
+		arguments : Str,
+	}
 	ChatMessage : { role : Str, content : Str, session_id ?: Str }
 	Candidate : { id : Str, title : Str, summary : Str, opening : Str, latest_outcome : Str, active_instruction : Str, active_turn_id : Str }
 	Event : [Assistant(Str), ToolCall({ tool : Str, call_id : Str, arguments : Str }), ToolResult({ tool : Str, call_id : Str, content : Str })]
@@ -77,14 +91,14 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 
 	needs_initial_metadata! : Storage, Str, Str => Try(Bool, Error)
 	needs_initial_metadata! = |Storage.{ db, .. }, session, turn| {
-		matches = query!(db, "SELECT id FROM worker_sessions WHERE id = ?1 AND title = '' AND ?2 = CAST((SELECT min(event_id) FROM worker_session_events WHERE session_id = ?1 AND kind = 'turn_started') AS TEXT)", [session, turn])?
+		matches = query!(db, "SELECT id FROM worker_sessions WHERE id = ?1 AND auto_title = '' AND ?2 = CAST((SELECT min(event_id) FROM worker_session_events WHERE session_id = ?1 AND kind = 'turn_started') AS TEXT)", [session, turn])?
 		Ok(!matches.is_empty())
 	}
 
 	save_initial_metadata! : Storage, Str, Str, Str => Try({}, Error)
-	save_initial_metadata! = |Storage.{ db, .. }, session, title, summary| transaction!(
+	save_initial_metadata! = |Storage.{ db, .. }, session, auto_title, summary| transaction!(
 		db,
-		|| execute!(db, "UPDATE worker_sessions SET title = CASE WHEN title = '' THEN ?2 ELSE title END, summary = CASE WHEN summary = '' THEN ?3 ELSE summary END WHERE id = ?1", [session, title, summary]),
+		|| execute!(db, "UPDATE worker_sessions SET auto_title = CASE WHEN auto_title = '' THEN ?2 ELSE auto_title END, summary = CASE WHEN summary = '' THEN ?3 ELSE summary END WHERE id = ?1", [session, auto_title, summary]),
 	)
 
 	take_corrections! : Storage, Str, Str => Try(List(Str), Error)
@@ -149,18 +163,40 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 		)
 	}
 
-	list_chat! : Storage => Try(List(ChatEvent), Error)
-	list_chat! = |Storage.{ db, .. }| query_rows!(
+	router_session : SessionInfo
+	router_session = { id: "router", kind: "router", title: "Router", auto_title: "" }
+
+	list_sessions! : Storage, SessionCursor, Str => Try(List({ session : SessionInfo, activity : Str }), Error)
+	list_sessions! = |Storage.{ db, .. }, after, limit| query_rows!(
 		db,
-		"SELECT id, role, content FROM chat_events ORDER BY id",
-		[],
+		list_sessions_sql,
+		[after.activity, after.id, limit],
 		|statement| {
-			id = column!(statement, 0)?
-			role = column!(statement, 1)?
-			content = column!(statement, 2)?
-			Ok({ id, role, content })
+			session = read_worker_session!(statement)?
+			activity = column!(statement, 3)?
+			Ok({ session, activity })
 		},
 	)
+
+	session_info! : Storage, Str => Try(SessionInfo, Error)
+	session_info! = |Storage.{ db, .. }, id| if id == router_session.id {
+		Ok(router_session)
+	} else {
+		one_session!(db, "SELECT ${worker_session_columns} FROM worker_sessions WHERE id = ?1", [id])
+	}
+
+	rename_session! : Storage, Str, Str => Try(SessionInfo, Error)
+	rename_session! = |Storage.{ db, .. }, id, title| transaction!(
+		db,
+		|| one_session!(db, "UPDATE worker_sessions SET title = nullif(?2, '') WHERE id = ?1 RETURNING ${worker_session_columns}", [id, title]),
+	)
+
+	session_events! : Storage, Str, Str, Str => Try(List(AuditEvent), Error)
+	session_events! = |Storage.{ db, .. }, id, after, limit| if id == router_session.id {
+		query_rows!(db, router_events_sql, [after, limit], read_audit_event!)
+	} else {
+		query_rows!(db, worker_events_sql, [id, after, limit], read_audit_event!)
+	}
 
 	recent_chat! : Storage => Try(List(ChatMessage), Error)
 	recent_chat! = |Storage.{ db, .. }| query_rows!(db, recent_chat_sql, [], read_chat!)
@@ -182,8 +218,6 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 		},
 	)
 
-	list_sessions! : Storage => Try(List(Str), Error)
-	list_sessions! = |Storage.{ db, .. }| query!(db, "SELECT id FROM worker_sessions", [])
 	error_message : Error -> Str
 	error_message = |error| match error {
 		NotFound => "Session not found"
@@ -195,6 +229,73 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 		DatabaseFailed(InvalidStatement) => "Invalid SQLite statement"
 		DatabaseFailed(SqliteError({ code, detail })) => "SQLite ${Str.inspect(code)}: ${detail}"
 	}
+}
+
+worker_session_columns : Str
+worker_session_columns = "id, coalesce(title, ''), auto_title"
+
+list_sessions_sql : Str
+list_sessions_sql = Str.join_with(
+	[
+		"WITH sessions AS (SELECT *, coalesce((SELECT max(event_id) FROM worker_session_events WHERE session_id = worker_sessions.id), 0) AS activity FROM worker_sessions)",
+		"SELECT ${worker_session_columns}, activity FROM sessions",
+		"WHERE ?2 = '' OR activity < CAST(?1 AS INTEGER) OR (activity = CAST(?1 AS INTEGER) AND id > ?2)",
+		"ORDER BY activity DESC, id LIMIT ?3",
+	],
+	"\n",
+)
+
+read_worker_session! : Sqlite.Statement => Try(Storage.SessionInfo, Storage.Error)
+read_worker_session! = |statement| {
+	id = column!(statement, 0)?
+	title = column!(statement, 1)?
+	auto_title = column!(statement, 2)?
+	Ok({ id, kind: "worker", title, auto_title })
+}
+
+one_session! : Sqlite.Connection, Str, List(Str) => Try(Storage.SessionInfo, Storage.Error)
+one_session! = |db, sql, params| match query_rows!(db, sql, params, read_worker_session!)? {
+	[session] => Ok(session)
+	[] => Err(NotFound)
+	_ => Err(UnexpectedRow)
+}
+
+router_events_sql : Str
+router_events_sql = Str.join_with(
+	[
+		"SELECT id, CASE WHEN worker_outcome_event_id IS NOT NULL THEN 'worker_update'",
+		"  WHEN source_chat_event_id IS NOT NULL THEN 'router_reply' ELSE role END, content,",
+		"  coalesce(parent_id, ''), '', coalesce(source_chat_event_id, ''), '', coalesce(worker_outcome_event_id, ''), '', '', ''",
+		"FROM chat_events WHERE id > ?1 ORDER BY id LIMIT ?2",
+	],
+	"\n",
+)
+
+worker_events_sql : Str
+worker_events_sql = Str.join_with(
+	[
+		"SELECT event_id, kind, coalesce(content, ''), coalesce(parent_id, ''), coalesce(turn_id, ''),",
+		"  coalesce(source_chat_event_id, ''), coalesce(source_router_event_id, ''), '',",
+		"  coalesce(tool, ''), coalesce(call_id, ''), coalesce(arguments, '')",
+		"FROM worker_session_events WHERE session_id = ?1 AND event_id > ?2 ORDER BY event_id LIMIT ?3",
+	],
+	"\n",
+)
+
+read_audit_event! : Sqlite.Statement => Try(Storage.AuditEvent, Storage.Error)
+read_audit_event! = |statement| {
+	id = column!(statement, 0)?
+	kind = column!(statement, 1)?
+	content = column!(statement, 2)?
+	parent_id = column!(statement, 3)?
+	turn_id = column!(statement, 4)?
+	source_chat_event_id = column!(statement, 5)?
+	source_router_event_id = column!(statement, 6)?
+	worker_outcome_event_id = column!(statement, 7)?
+	tool = column!(statement, 8)?
+	call_id = column!(statement, 9)?
+	arguments = column!(statement, 10)?
+	Ok({ id, kind, content, parent_id, turn_id, source_chat_event_id, source_router_event_id, worker_outcome_event_id, tool, call_id, arguments })
 }
 
 insert_user_message! : Sqlite.Connection, Str => Try(Str, Storage.Error)
@@ -320,7 +421,7 @@ routing_candidates_sql = Str.join_with(
 		"SELECT session.id, substr(coalesce(first.content, ''), 1, 2000),",
 		"  substr(coalesce(outcome.content, last.content, ''), 1, 2000),",
 		"  substr(coalesce(active_input.content, ''), 1, 2000), coalesce(CAST(active.event_id AS TEXT), ''),",
-		"  substr(session.title, 1, 120), substr(session.summary, 1, 2000)",
+		"  substr(coalesce(session.title, session.auto_title), 1, 120), substr(session.summary, 1, 2000)",
 		"FROM worker_sessions AS session",
 		"LEFT JOIN open_turns AS active ON active.event_id = (",
 		"  SELECT event_id FROM open_turns WHERE session_id = session.id ORDER BY event_id DESC LIMIT 1)",
@@ -401,8 +502,13 @@ initialize! = |db| {
 				check_references!(db)?
 			}
 			metadata_columns = query!(db, "SELECT name FROM pragma_table_info('worker_sessions')", [])?
-			if !metadata_columns.contains("title") {
-				execute!(db, "ALTER TABLE worker_sessions ADD COLUMN title TEXT NOT NULL DEFAULT ''", [])?
+			if !metadata_columns.contains("auto_title") {
+				if metadata_columns.contains("title") {
+					execute!(db, "ALTER TABLE worker_sessions RENAME COLUMN title TO auto_title", [])?
+				} else {
+					execute!(db, "ALTER TABLE worker_sessions ADD COLUMN auto_title TEXT NOT NULL DEFAULT ''", [])?
+				}
+				execute!(db, "ALTER TABLE worker_sessions ADD COLUMN title TEXT", [])?
 			}
 			if !metadata_columns.contains("summary") {
 				execute!(db, "ALTER TABLE worker_sessions ADD COLUMN summary TEXT NOT NULL DEFAULT ''", [])?

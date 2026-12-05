@@ -19,11 +19,30 @@ Core := [].{
 		},
 	)
 
-	list_sessions! : Storage => Try(List(Str), Str)
-	list_sessions! = |storage| storage.list_sessions!().map_err(Storage.error_message)
+	SessionInfo : Storage.SessionInfo
+	SessionCursor : Storage.SessionCursor
+	AuditEvent : Storage.AuditEvent
+	SessionError : [UnknownSession, ReadOnlySession, SessionStorageFailed(Str)]
 
-	list_chat! : Storage => Try(List(Storage.ChatEvent), Str)
-	list_chat! = |storage| storage.list_chat!().map_err(Storage.error_message)
+	router_session : SessionInfo
+	router_session = Storage.router_session
+
+	list_sessions! : Storage, SessionCursor, U64 => Try(List({ session : SessionInfo, activity : Str }), SessionError)
+	list_sessions! = |storage, after, limit| storage.list_sessions!(after, limit.to_str()).map_err(session_error)
+
+	session_detail! : Storage, Str, Str, U64 => Try({ session : SessionInfo, events : List(AuditEvent) }, SessionError)
+	session_detail! = |storage, id, after, limit| {
+		session = storage.session_info!(id).map_err(session_error)?
+		events = storage.session_events!(id, after, limit.to_str()).map_err(session_error)?
+		Ok({ session, events })
+	}
+
+	rename_session! : Storage, Str, Str => Try(SessionInfo, SessionError)
+	rename_session! = |storage, id, title| if id == router_session.id {
+		Err(ReadOnlySession)
+	} else {
+		storage.rename_session!(id, title).map_err(session_error)
+	}
 
 	submit_message! : Storage, Str => Try(Str, Str)
 	submit_message! = |storage, message| storage.append_user_message!(message).map_err(|error| "Could not save message: ${Storage.error_message(error)}")
@@ -71,6 +90,12 @@ Core := [].{
 		Ok({})
 	}
 
+}
+
+session_error : Storage.Error -> Core.SessionError
+session_error = |error| match error {
+	NotFound => UnknownSession
+	_ => SessionStorageFailed(Storage.error_message(error))
 }
 
 process_input! : Storage, Str, Str, Storage.QueuedInput => {}
