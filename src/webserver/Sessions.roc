@@ -86,6 +86,11 @@ Sessions := [].{
 			Err(error) => session_failure!(error)
 		}
 	}
+
+	delete! = |storage, id| match Core.delete_session!(storage, id) {
+		Ok({}) => HttpServer.plain(204, "")
+		Err(error) => session_failure!(error)
+	}
 }
 
 session_failure! : Core.SessionError => HttpServer.Response
@@ -103,6 +108,10 @@ session_json = |session| {
 	kind: session.kind,
 	title: NullableText.from_empty(session.title),
 	auto_title: NullableText.from_empty(session.auto_title),
+	summary: NullableText.from_empty(session.summary),
+	created_at: NullableText.from_empty(session.created_at),
+	updated_at: NullableText.from_empty(session.updated_at),
+	deleted_at: NullableText.from_empty(session.deleted_at),
 }
 
 event_json = |event| {
@@ -117,6 +126,7 @@ event_json = |event| {
 	tool: NullableText.from_empty(event.tool),
 	call_id: NullableText.from_empty(event.call_id),
 	arguments: NullableText.from_empty(event.arguments),
+	created_at: event.created_at,
 }
 
 decode_title : Str -> Try(Str, [InvalidTitle])

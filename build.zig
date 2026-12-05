@@ -2,16 +2,8 @@ const std = @import("std");
 
 pub fn build(b: *std.Build) void {
     const pkg_config = envOr(b, "PKG_CONFIG", "pkg-config");
-    switch (b.runFallible(
-        &.{ pkg_config, "--atleast-version=7.85", "libcurl" },
-        .{},
-    )) {
-        .success => {},
-        else => std.process.fatal(
-            "pkg-config must find libcurl 7.85 or newer",
-            .{},
-        ),
-    }
+    requirePkg(b, pkg_config, "libcurl", "7.85");
+    requirePkg(b, pkg_config, "sqlite3", "3.53.0");
 
     const native = b.addTranslateC(.{
         .root_source_file = b.path("platform/native.h"),
@@ -51,6 +43,22 @@ pub fn build(b: *std.Build) void {
 fn envOr(b: *std.Build, name: []const u8, fallback: []const u8) []const u8 {
     const value = b.graph.environ_map.get(name) orelse return fallback;
     return if (value.len == 0) fallback else value;
+}
+
+fn requirePkg(
+    b: *std.Build,
+    pkg_config: []const u8,
+    name: []const u8,
+    version: []const u8,
+) void {
+    const flag = b.fmt("--atleast-version={s}", .{version});
+    switch (b.runFallible(&.{ pkg_config, flag, name }, .{})) {
+        .success => {},
+        else => std.process.fatal(
+            "pkg-config must find {s} {s} or newer",
+            .{ name, version },
+        ),
+    }
 }
 
 fn pkgFlags(

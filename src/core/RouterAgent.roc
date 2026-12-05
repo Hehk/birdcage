@@ -16,7 +16,14 @@ RouterAgent := [].{
 				Ok(decision) => prepare_route!(decision)?
 				Err(error) => { reply: "Could not route message ${id}: ${Str.inspect(error)}", instructions: [] }
 			}
-			_ = storage.queue_route_for_source!(id, plan.reply, plan.instructions).map_err(Storage.error_message)?
+			match storage.queue_route_for_source!(id, plan.reply, plan.instructions) {
+				Ok(_) => {}
+				Err(NotFound) => {
+					# A session can be deleted while the model is preparing the route.
+					_ = storage.queue_route_for_source!(id, "Could not route this message because a target session is no longer available. Please resend the message.", []).map_err(Storage.error_message)?
+				}
+				Err(error) => return Err(Storage.error_message(error))
+			}
 		}
 		storage.source_inputs!(id).map_err(Storage.error_message)
 	}

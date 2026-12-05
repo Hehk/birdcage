@@ -44,6 +44,13 @@ Core := [].{
 		storage.rename_session!(id, title).map_err(session_error)
 	}
 
+	delete_session! : Storage, Str => Try({}, SessionError)
+	delete_session! = |storage, id| if id == router_session.id {
+		Err(ReadOnlySession)
+	} else {
+		storage.delete_session!(id).map_err(session_error)
+	}
+
 	submit_message! : Storage, Str => Try(Str, Str)
 	submit_message! = |storage, message| storage.append_user_message!(message).map_err(|error| "Could not save message: ${Storage.error_message(error)}")
 

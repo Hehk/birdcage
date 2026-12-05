@@ -6,7 +6,7 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 
 	Error : [DatabaseFailed(Sqlite.Error), NotFound, SourceNotFound, InputUnavailable, UnexpectedRow, InvalidMigration]
 	Message : { role : Str, content : Str }
-	SessionInfo : { id : Str, kind : Str, title : Str, auto_title : Str }
+	SessionInfo : { id : Str, kind : Str, title : Str, auto_title : Str, created_at : Str, updated_at : Str, deleted_at : Str, summary : Str }
 	SessionCursor : { activity : Str, id : Str }
 	AuditEvent : {
 		id : Str,
@@ -20,6 +20,7 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 		tool : Str,
 		call_id : Str,
 		arguments : Str,
+		created_at : Str,
 	}
 	ChatMessage : { role : Str, content : Str, session_id ?: Str }
 	Candidate : { id : Str, title : Str, summary : Str, opening : Str, latest_outcome : Str, active_instruction : Str, active_turn_id : Str }
@@ -48,8 +49,7 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 	append_session_message! = |Storage.{ db, .. }, session, message| transaction!(
 		db,
 		|| {
-			require_session!(db, session)?
-			source = insert_id!(db, "INSERT INTO chat_events (role, content, routed) VALUES ('user', ?1, 1) RETURNING CAST(id AS TEXT)", [message])?
+			source = insert_id!(db, "INSERT INTO chat_events (role, content, routed, created_at) VALUES ('user', ?1, 1, ${utc_now_sql}) RETURNING CAST(id AS TEXT)", [message])?
 			_ = insert_input!(db, session, message, source, "")?
 			Ok(source)
 		},
@@ -98,7 +98,11 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 	save_initial_metadata! : Storage, Str, Str, Str => Try({}, Error)
 	save_initial_metadata! = |Storage.{ db, .. }, session, auto_title, summary| transaction!(
 		db,
-		|| execute!(db, "UPDATE worker_sessions SET auto_title = CASE WHEN auto_title = '' THEN ?2 ELSE auto_title END, summary = CASE WHEN summary = '' THEN ?3 ELSE summary END WHERE id = ?1", [session, auto_title, summary]),
+		|| execute!(
+			db,
+			"UPDATE worker_sessions SET auto_title = CASE WHEN auto_title = '' THEN ?2 ELSE auto_title END, summary = CASE WHEN summary = '' THEN ?3 ELSE summary END, updated_at = ${utc_now_sql} WHERE id = ?1 AND ((auto_title = '' AND ?2 != '') OR (summary = '' AND ?3 != ''))",
+			[session, auto_title, summary],
+		),
 	)
 
 	take_corrections! : Storage, Str, Str => Try(List(Str), Error)
@@ -164,7 +168,7 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 	}
 
 	router_session : SessionInfo
-	router_session = { id: "router", kind: "router", title: "Router", auto_title: "" }
+	router_session = { id: "router", kind: "router", title: "Router", auto_title: "", created_at: "", updated_at: "", deleted_at: "", summary: "" }
 
 	list_sessions! : Storage, SessionCursor, Str => Try(List({ session : SessionInfo, activity : Str }), Error)
 	list_sessions! = |Storage.{ db, .. }, after, limit| query_rows!(
@@ -173,7 +177,7 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 		[after.activity, after.id, limit],
 		|statement| {
 			session = read_worker_session!(statement)?
-			activity = column!(statement, 3)?
+			activity = column!(statement, 7)?
 			Ok({ session, activity })
 		},
 	)
@@ -188,7 +192,20 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 	rename_session! : Storage, Str, Str => Try(SessionInfo, Error)
 	rename_session! = |Storage.{ db, .. }, id, title| transaction!(
 		db,
-		|| one_session!(db, "UPDATE worker_sessions SET title = nullif(?2, '') WHERE id = ?1 RETURNING ${worker_session_columns}", [id, title]),
+		|| one_session!(
+			db,
+			"UPDATE worker_sessions SET title = nullif(?2, ''), updated_at = CASE WHEN title IS NOT nullif(?2, '') THEN ${utc_now_sql} ELSE updated_at END WHERE id = ?1 AND deleted_at IS NULL RETURNING ${worker_session_columns}",
+			[id, title],
+		),
+	)
+
+	delete_session! : Storage, Str => Try({}, Error)
+	delete_session! = |Storage.{ db, .. }, id| transaction!(
+		db,
+		|| {
+			require_session!(db, id)?
+			execute!(db, "UPDATE worker_sessions SET deleted_at = ${utc_now_sql}, updated_at = ${utc_now_sql} WHERE id = ?1 AND deleted_at IS NULL", [id])
+		},
 	)
 
 	session_events! : Storage, Str, Str, Str => Try(List(AuditEvent), Error)
@@ -232,12 +249,15 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 }
 
 worker_session_columns : Str
-worker_session_columns = "id, coalesce(title, ''), auto_title"
+worker_session_columns = "id, coalesce(title, ''), auto_title, created_at, updated_at, coalesce(deleted_at, ''), summary"
+
+utc_now_sql : Str
+utc_now_sql = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')"
 
 list_sessions_sql : Str
 list_sessions_sql = Str.join_with(
 	[
-		"WITH sessions AS (SELECT *, coalesce((SELECT max(event_id) FROM worker_session_events WHERE session_id = worker_sessions.id), 0) AS activity FROM worker_sessions)",
+		"WITH sessions AS (SELECT *, coalesce((SELECT max(event_id) FROM worker_session_events WHERE session_id = worker_sessions.id), 0) AS activity FROM worker_sessions WHERE deleted_at IS NULL)",
 		"SELECT ${worker_session_columns}, activity FROM sessions",
 		"WHERE ?2 = '' OR activity < CAST(?1 AS INTEGER) OR (activity = CAST(?1 AS INTEGER) AND id > ?2)",
 		"ORDER BY activity DESC, id LIMIT ?3",
@@ -250,7 +270,11 @@ read_worker_session! = |statement| {
 	id = column!(statement, 0)?
 	title = column!(statement, 1)?
 	auto_title = column!(statement, 2)?
-	Ok({ id, kind: "worker", title, auto_title })
+	created_at = column!(statement, 3)?
+	updated_at = column!(statement, 4)?
+	deleted_at = column!(statement, 5)?
+	summary = column!(statement, 6)?
+	Ok({ id, kind: "worker", title, auto_title, created_at, updated_at, deleted_at, summary })
 }
 
 one_session! : Sqlite.Connection, Str, List(Str) => Try(Storage.SessionInfo, Storage.Error)
@@ -265,7 +289,7 @@ router_events_sql = Str.join_with(
 	[
 		"SELECT id, CASE WHEN worker_outcome_event_id IS NOT NULL THEN 'worker_update'",
 		"  WHEN source_chat_event_id IS NOT NULL THEN 'router_reply' ELSE role END, content,",
-		"  coalesce(parent_id, ''), '', coalesce(source_chat_event_id, ''), '', coalesce(worker_outcome_event_id, ''), '', '', ''",
+		"  coalesce(parent_id, ''), '', coalesce(source_chat_event_id, ''), '', coalesce(worker_outcome_event_id, ''), '', '', '', created_at",
 		"FROM chat_events WHERE id > ?1 ORDER BY id LIMIT ?2",
 	],
 	"\n",
@@ -276,7 +300,7 @@ worker_events_sql = Str.join_with(
 	[
 		"SELECT event_id, kind, coalesce(content, ''), coalesce(parent_id, ''), coalesce(turn_id, ''),",
 		"  coalesce(source_chat_event_id, ''), coalesce(source_router_event_id, ''), '',",
-		"  coalesce(tool, ''), coalesce(call_id, ''), coalesce(arguments, '')",
+		"  coalesce(tool, ''), coalesce(call_id, ''), coalesce(arguments, ''), created_at",
 		"FROM worker_session_events WHERE session_id = ?1 AND event_id > ?2 ORDER BY event_id LIMIT ?3",
 	],
 	"\n",
@@ -295,11 +319,12 @@ read_audit_event! = |statement| {
 	tool = column!(statement, 8)?
 	call_id = column!(statement, 9)?
 	arguments = column!(statement, 10)?
-	Ok({ id, kind, content, parent_id, turn_id, source_chat_event_id, source_router_event_id, worker_outcome_event_id, tool, call_id, arguments })
+	created_at = column!(statement, 11)?
+	Ok({ id, kind, content, parent_id, turn_id, source_chat_event_id, source_router_event_id, worker_outcome_event_id, tool, call_id, arguments, created_at })
 }
 
 insert_user_message! : Sqlite.Connection, Str => Try(Str, Storage.Error)
-insert_user_message! = |db, message| insert_id!(db, "INSERT INTO chat_events (role, content) VALUES ('user', ?1) RETURNING CAST(id AS TEXT)", [message])
+insert_user_message! = |db, message| insert_id!(db, "INSERT INTO chat_events (role, content, created_at) VALUES ('user', ?1, ${utc_now_sql}) RETURNING CAST(id AS TEXT)", [message])
 
 queue_source! : Sqlite.Connection, Str, Str, List(Storage.QueuedInstruction) => Try(List(Storage.QueuedInput), Storage.Error)
 queue_source! = |db, source, reply, instructions| {
@@ -312,18 +337,24 @@ queue_source! = |db, source, reply, instructions| {
 	var $queued = []
 	for { session_id, create_session, text, turn_id } in instructions {
 		if create_session {
-			execute!(db, "INSERT INTO worker_sessions (id) VALUES (?1)", [session_id])?
+			execute!(db, "INSERT INTO worker_sessions (id, created_at, updated_at) VALUES (?1, ${utc_now_sql}, ${utc_now_sql})", [session_id])?
 		}
 		event_id = insert_input!(db, session_id, text, source, turn_id)?
 		$queued = $queued.append({ session_id, event_id })
 	}
-	execute!(db, "INSERT INTO chat_events (role, content, source_chat_event_id) VALUES ('assistant', ?1, ?2)", [reply, source])?
+	execute!(db, "INSERT INTO chat_events (role, content, source_chat_event_id, created_at) VALUES ('assistant', ?1, ?2, ${utc_now_sql})", [reply, source])?
 	execute!(db, "UPDATE chat_events SET routed = 1 WHERE id = ?1", [source])?
 	Ok($queued)
 }
 
 insert_input! : Sqlite.Connection, Str, Str, Str, Str => Try(Str, Storage.Error)
-insert_input! = |db, session, text, source, target_turn| insert_id!(db, "INSERT INTO worker_session_events (session_id, kind, content, source_chat_event_id, turn_id) VALUES (?1, 'message_received', ?2, ?3, nullif(?4, '')) RETURNING CAST(event_id AS TEXT)", [session, text, source, target_turn])
+insert_input! = |db, session, text, source, target_turn| {
+	active = query!(db, "SELECT id FROM worker_sessions WHERE id = ?1 AND deleted_at IS NULL", [session])?
+	if active.is_empty() {
+		return Err(NotFound)
+	}
+	insert_id!(db, "INSERT INTO worker_session_events (session_id, kind, content, source_chat_event_id, turn_id, created_at) VALUES (?1, 'message_received', ?2, ?3, nullif(?4, ''), ${utc_now_sql}) RETURNING CAST(event_id AS TEXT)", [session, text, source, target_turn])
+}
 
 pending_corrections_sql : Str
 pending_corrections_sql = "SELECT content FROM worker_session_events WHERE session_id = ?1 AND turn_id = ?2 AND kind = 'message_received' AND parent_id IS NULL ORDER BY event_id"
@@ -352,22 +383,22 @@ append_in_turn! : Sqlite.Connection, Str, Str, Storage.Event => Try({}, Storage.
 append_in_turn! = |db, id, turn, event| {
 	parent = turn_tail!(db, turn)?
 	match event {
-		Assistant(content) => execute!(db, "INSERT INTO worker_session_events (session_id, kind, content, turn_id, parent_id) VALUES (?1, 'assistant', ?2, ?3, ?4)", [id, content, turn, parent])
-		ToolCall({ tool, call_id, arguments }) => execute!(db, "INSERT INTO worker_session_events (session_id, kind, tool, call_id, arguments, turn_id, parent_id) VALUES (?1, 'tool_call', ?2, ?3, ?4, ?5, ?6)", [id, tool, call_id, arguments, turn, parent])
-		ToolResult({ tool, call_id, content }) => execute!(db, "INSERT INTO worker_session_events (session_id, kind, tool, call_id, content, turn_id, parent_id) VALUES (?1, 'tool_result', ?2, ?3, ?4, ?5, ?6)", [id, tool, call_id, content, turn, parent])
+		Assistant(content) => execute!(db, "INSERT INTO worker_session_events (session_id, kind, content, turn_id, parent_id, created_at) VALUES (?1, 'assistant', ?2, ?3, ?4, ${utc_now_sql})", [id, content, turn, parent])
+		ToolCall({ tool, call_id, arguments }) => execute!(db, "INSERT INTO worker_session_events (session_id, kind, tool, call_id, arguments, turn_id, parent_id, created_at) VALUES (?1, 'tool_call', ?2, ?3, ?4, ?5, ?6, ${utc_now_sql})", [id, tool, call_id, arguments, turn, parent])
+		ToolResult({ tool, call_id, content }) => execute!(db, "INSERT INTO worker_session_events (session_id, kind, tool, call_id, content, turn_id, parent_id, created_at) VALUES (?1, 'tool_result', ?2, ?3, ?4, ?5, ?6, ${utc_now_sql})", [id, tool, call_id, content, turn, parent])
 	}
 }
 
 insert_turn_update! : Sqlite.Connection, Str, Str, Str => Try({}, Storage.Error)
 insert_turn_update! = |db, turn, answer, update| {
 	parent = turn_tail!(db, turn)?
-	outcome = insert_id!(db, "INSERT INTO worker_session_events (session_id, kind, turn_id, content, parent_id) SELECT session_id, 'turn_finished', event_id, ?2, ?3 FROM worker_session_events WHERE event_id = ?1 AND kind = 'turn_started' RETURNING CAST(event_id AS TEXT)", [turn, answer, parent])?
-	execute!(db, "INSERT INTO chat_events (role, content, worker_outcome_event_id) VALUES ('assistant', ?1, ?2)", [update, outcome])
+	outcome = insert_id!(db, "INSERT INTO worker_session_events (session_id, kind, turn_id, content, parent_id, created_at) SELECT session_id, 'turn_finished', event_id, ?2, ?3, ${utc_now_sql} FROM worker_session_events WHERE event_id = ?1 AND kind = 'turn_started' RETURNING CAST(event_id AS TEXT)", [turn, answer, parent])?
+	execute!(db, "INSERT INTO chat_events (role, content, worker_outcome_event_id, created_at) VALUES ('assistant', ?1, ?2, ${utc_now_sql})", [update, outcome])
 }
 
 claim_in_turn! : Sqlite.Connection, Storage.QueuedInput => Try(Storage.ClaimedInput, Storage.Error)
 claim_in_turn! = |db, { session_id, event_id }| {
-	turn_id = insert_id!(db, "INSERT INTO worker_session_events (session_id, kind) SELECT session_id, 'turn_started' FROM worker_session_events WHERE event_id = ?1 AND session_id = ?2 AND kind = 'message_received' AND parent_id IS NULL RETURNING CAST(event_id AS TEXT)", [event_id, session_id]).map_err(
+	turn_id = insert_id!(db, "INSERT INTO worker_session_events (session_id, kind, created_at) SELECT session_id, 'turn_started', ${utc_now_sql} FROM worker_session_events WHERE event_id = ?1 AND session_id = ?2 AND kind = 'message_received' AND parent_id IS NULL RETURNING CAST(event_id AS TEXT)", [event_id, session_id]).map_err(
 		|error| match error {
 			UnexpectedRow => InputUnavailable
 			_ => error
@@ -438,7 +469,7 @@ routing_candidates_sql = Str.join_with(
 		"LEFT JOIN worker_session_events AS last ON outcome.event_id IS NULL AND last.event_id = (",
 		"  SELECT event_id FROM worker_session_events WHERE session_id = session.id AND kind = 'assistant'",
 		"  ORDER BY event_id DESC LIMIT 1)",
-		"WHERE first.event_id IS NOT NULL",
+		"WHERE session.deleted_at IS NULL AND first.event_id IS NOT NULL",
 		"ORDER BY active.event_id IS NOT NULL DESC, coalesce((SELECT max(event_id) FROM worker_session_events WHERE session_id = session.id), 0) DESC, session.id",
 		"LIMIT max(20, (SELECT count(DISTINCT session_id) FROM open_turns))",
 	],
@@ -513,6 +544,9 @@ initialize! = |db| {
 			if !metadata_columns.contains("summary") {
 				execute!(db, "ALTER TABLE worker_sessions ADD COLUMN summary TEXT NOT NULL DEFAULT ''", [])?
 			}
+			if !metadata_columns.contains("deleted_at") {
+				execute!(db, "ALTER TABLE worker_sessions ADD COLUMN deleted_at TEXT", [])?
+			}
 			chat_columns = query!(db, "SELECT name FROM pragma_table_info('chat_events')", [])?
 			if !chat_columns.contains("source_chat_event_id") {
 				execute!(db, "ALTER TABLE chat_events ADD COLUMN source_chat_event_id INTEGER REFERENCES chat_events(id)", [])?
@@ -528,11 +562,34 @@ initialize! = |db| {
 				execute!(db, "ALTER TABLE worker_session_events ADD COLUMN source_router_event_id INTEGER REFERENCES chat_events(id)", [])?
 			}
 			migrate_input_parents!(db, worker_columns)?
+			migrate_timestamps!(db)?
 			Sqlite.exec!(db, backfill_audit_links).map_err(|error| DatabaseFailed(error))?
 			Sqlite.exec!(db, event_indexes).map_err(|error| DatabaseFailed(error))
 		},
 	)?
 	Sqlite.exec!(db, "PRAGMA foreign_keys = ON").map_err(|error| DatabaseFailed(error))
+}
+
+migrate_timestamps! : Sqlite.Connection => Try({}, Storage.Error)
+migrate_timestamps! = |db| {
+	# Use one migration time for all unknown dates, without overwriting recorded ones.
+	migrated_at = insert_id!(db, "SELECT ${utc_now_sql}", [])?
+	require_timestamp!(db, "worker_sessions", "created_at", migrated_at)?
+	require_timestamp!(db, "worker_sessions", "updated_at", migrated_at)?
+	require_timestamp!(db, "worker_session_events", "created_at", migrated_at)?
+	require_timestamp!(db, "chat_events", "created_at", migrated_at)
+}
+
+require_timestamp! : Sqlite.Connection, Str, Str, Str => Try({}, Storage.Error)
+require_timestamp! = |db, table, column, migrated_at| {
+	match query!(db, "SELECT \"notnull\" FROM pragma_table_info(?1) WHERE name = ?2", [table, column])? {
+		["1"] => return Ok({})
+		["0"] => {}
+		[] => execute!(db, "ALTER TABLE ${table} ADD COLUMN ${column} TEXT", [])?
+		_ => return Err(InvalidMigration)
+	}
+	execute!(db, "UPDATE ${table} SET ${column} = ?1 WHERE ${column} IS NULL", [migrated_at])?
+	execute!(db, "ALTER TABLE ${table} ALTER COLUMN ${column} SET NOT NULL", [])
 }
 
 migrate_input_parents! : Sqlite.Connection, List(Str) => Try({}, Storage.Error)

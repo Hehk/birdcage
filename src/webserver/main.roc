@@ -55,6 +55,7 @@ respond! = |storage, token, openai_api_key, request| {
 		["sessions", id] if !id.is_empty() => match request.method {
 			Get => Sessions.detail!(storage, request, id)
 			Patch => Sessions.rename!(storage, request, id)
+			Delete => Sessions.delete!(storage, id)
 			_ => method_not_allowed
 		}
 		["message"] => match request.method {
