@@ -61,6 +61,38 @@ crash_before_reply() {
     expect_failure 1 "$body"
 }
 
+pinned_artifact() {
+    local body='Tools.read!("x")' log guest
+    printf original > "$ws/x"
+    invoke pinned "$body"
+    log=$(journal); guest="$(dirname "$log")/guest"
+    # Appending a byte changes the hash without making the ELF unexecutable.
+    chmod u+w "$guest"
+    printf X >> "$guest"
+    invoke pinned "$body" # Synced finish doesn't need the binary.
+    grep -Fxq original "$out"
+    lose_last_records 1
+    expect_failure pinned "$body" 2>"$dir/error"
+    grep -Fxq ArtifactChanged "$dir/error"
+    cmp <(printf 'x\n') "$ws/trace"
+}
+
+unfinished_mutation() {
+    # Stop after the append is visible but while the Bash call is still running.
+    local body='Tools.bash!("printf x >> count; if test ! -e resume; then touch ready; sleep 60; fi; cat count")'
+    build/worker-test live "$ws" retry "$body" & pid=$!
+    await_file "$ws/ready"
+    stop_worker
+    cmp <(printf x) "$ws/count"
+    touch "$ws/resume"
+    invoke retry "$body" live
+    grep -Fxq xx "$out"
+    lose_last_records 1
+    invoke retry "$body" live
+    grep -Fxq xx "$out"
+    cmp <(printf xx) "$ws/count"
+}
+
 recorded_error() {
     local body=$'_ = Tools.read!("x")?\nTools.read!("x")'
     invoke twice "$body" sequence
@@ -166,7 +198,7 @@ description() {
     { printf '%s\n\n%s\n' 'Write only the body of Roc main! in source. Birdcage supplies the app, platform, imports and braces. No Markdown fences. Your platform' '```roc'; cat codemode-platform/Tools.roc; printf '%s\n' '```'; } | cmp - "$out"
 }
 
-for test in description crash_before_reply recorded_error read_confinement replay_mutations mutation_confinement bash_confinement bash_parent_death runaway_guest parent_restart; do
+for test in description crash_before_reply pinned_artifact unfinished_mutation recorded_error read_confinement replay_mutations mutation_confinement bash_confinement bash_parent_death runaway_guest parent_restart; do
     echo "codemode: $test"
     dir="$root/$test"; ws="$dir/workspace"; out="$dir/output"
     mkdir -p "$ws"
