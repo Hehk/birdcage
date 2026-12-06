@@ -16,6 +16,20 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("build/roc_platform_abi.zig"),
     });
     addCodemodeArtifacts(b);
+    const runner = b.addExecutable(.{
+        .name = "runner",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("platform/codemode/runner.zig"),
+            .target = b.graph.host,
+            .optimize = .small,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "guest_pipe", .module = b.createModule(.{ .root_source_file = b.path("codemode-platform/guest_pipe.zig") }) },
+                .{ .name = "native", .module = native.createModule() },
+            },
+        }),
+    });
+    b.getInstallStep().dependOn(&b.addInstallFileWithDir(runner.getEmittedBin(), .prefix, "codemode/runner").step);
     const host = b.addObject(.{
         .name = "birdcage-host",
         .root_module = b.createModule(.{
@@ -25,7 +39,6 @@ pub fn build(b: *std.Build) void {
             .pic = true,
             .imports = &.{
                 .{ .name = "abi", .module = abi },
-                .{ .name = "guest_pipe", .module = b.createModule(.{ .root_source_file = b.path("codemode-platform/guest_pipe.zig") }) },
                 .{ .name = "native", .module = native.createModule() },
             },
         }),
