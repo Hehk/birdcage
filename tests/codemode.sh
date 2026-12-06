@@ -1,0 +1,170 @@
+#!/usr/bin/env bash
+# Offline tests against the compiled Roc worker, real compiler and sandbox.
+set -euo pipefail
+root=$(mktemp -d)
+pid=
+stop_worker() {
+    if [[ -n $pid ]]; then
+        kill -KILL "$pid" 2>/dev/null || :
+        wait "$pid" 2>/dev/null || :
+        pid=
+    fi
+}
+trap 'stop_worker; rm -rf -- "$root"' EXIT
+
+invoke() { timeout 25 build/worker-test "${3:-run}" "$ws" "$1" "$2" > "$out"; }
+expect_failure() {
+    local status=0
+    invoke "$@" || status=$?
+    [[ $status == 1 ]] # Fixture error, not timeout, signal or missing executable.
+}
+await_file() {
+    local end=$((SECONDS + 20))
+    until [[ -f $1 ]]; do
+        kill -0 "$pid" && (( SECONDS < end )) || return 1
+        sleep .01
+    done
+}
+journal() {
+    local logs=("$dir"/runs/*/*.jsonl)
+    [[ ${#logs[@]} == 1 && -f ${logs[0]} ]] || return 1
+    printf '%s\n' "${logs[0]}"
+}
+lose_last_records() {
+    local log
+    log=$(journal)
+    head -n "-$1" "$log" > "$dir/prefix"
+    mv "$dir/prefix" "$log"
+}
+
+crash_before_reply() {
+    local body=$'path = Workspace.read!("index.txt")?\nWorkspace.read!(path.trim())' log
+    printf ' second.txt ' > "$ws/index.txt"
+    printf old > "$ws/second.txt"
+    build/worker-test stop-before-reply "$ws" 1 "$body" & pid=$!
+    await_file "$ws/ready"
+    expect_failure 1 "$body" # Still owned by the first process.
+    stop_worker
+    log=$(journal)
+    printf '{"tool_re' >> "$log"
+    printf missing > "$ws/index.txt"
+    printf 'changed after crash 🐦\n\0hello' > "$ws/second.txt"
+    { cat "$ws/second.txt"; printf '\n'; } > "$dir/expected"
+    for _ in 1 2; do
+        invoke 1 "$body"
+        cmp "$dir/expected" "$out"
+    done
+    cmp <(printf 'second.txt\n') "$ws/trace"
+    invoke 2 "$body"
+    grep -q '^Error: ' "$out"
+    printf 'bad complete line\n' >> "$log"
+    expect_failure 1 "$body"
+}
+
+recorded_error() {
+    local body=$'_ = Workspace.read!("x")?\nWorkspace.read!("x")'
+    invoke twice "$body" sequence
+    grep -Fxq 'Error: gone' "$out"
+    lose_last_records 1
+    invoke twice "$body"
+    grep -Fxq 'Error: gone' "$out"
+    cmp <(printf 'x\nx\n') "$ws/trace"
+}
+
+read_confinement() {
+    printf outside > "$dir/secret"
+    ln -s "$dir/secret" "$ws/link"
+    for path in link ../secret . /etc/passwd; do
+        invoke "$path" "Workspace.read!(\"$path\")" live
+        grep -q '^Error: ' "$out"
+    done
+    invoke bad 'not_a_defined_function(1)'
+    grep -q 'compilation failed' "$out"
+}
+
+replay_mutations() {
+    local body=$'_ = Workspace.write!("x", "old")?\n_ = Workspace.edit!("x", "old", "new")?\nWorkspace.read!("x")'
+    invoke mutations "$body" live
+    grep -Fxq new "$out"
+    lose_last_records 2
+    printf changed > "$ws/x"
+    invoke mutations "$body" live
+    grep -Fxq changed "$out"
+}
+
+mutation_confinement() {
+    printf original > "$dir/secret"
+    ln -s "$dir/secret" "$ws/link"
+    for path in link ../secret "$dir/secret"; do
+        invoke "write:$path" "Workspace.write!(\"$path\", \"replaced\")" live
+        grep -q '^Error: ' "$out"
+        invoke "edit:$path" "Workspace.edit!(\"$path\", \"original\", \"changed\")" live
+        grep -q '^Error: ' "$out"
+    done
+    cmp <(printf original) "$dir/secret"
+    printf 'repeat repeat' > "$ws/x"
+    invoke edit 'Workspace.edit!("x", "repeat", "x")' live
+    grep -q 'more than once' "$out"
+    cmp <(printf 'repeat repeat') "$ws/x"
+}
+
+bash_confinement() {
+    printf outside > "$dir/secret"
+    ln -s "$dir/secret" "$ws/link"
+    local body='Workspace.bash!("set -eu; test \"$PWD\" = /workspace; test ! -e link; test ! -e ../runs; test ! -v BIRDCAGE_TEST_SECRET; printf x >> count; cat count; echo stderr >&2; readlink /proc/self/ns/net; exit 7")'
+    BIRDCAGE_TEST_SECRET=private invoke shell "$body" live
+    grep -Fxq 'exit status: 7' "$out"
+    grep -Fxq xstderr "$out"
+    grep -Eq '^net:\[[0-9]+\]$' "$out"
+    if grep -Fxq "$(readlink /proc/self/ns/net)" "$out"; then return 1; fi
+    cp "$out" "$dir/first"
+    lose_last_records 1
+    invoke shell "$body" live
+    cmp "$dir/first" "$out"
+    cmp <(printf x) "$ws/count"
+}
+
+bash_parent_death() {
+    build/worker-test live "$ws" shell 'Workspace.bash!("(sleep 1; touch survived) & touch ready; wait")' & pid=$!
+    await_file "$ws/ready"
+    stop_worker
+    sleep 1.2
+    [[ ! -e $ws/survived ]]
+}
+
+runaway_guest() {
+    printf go > "$ws/count"
+    expect_failure loop $'n = Workspace.read!("count")?\nvar $i : U64\nvar $i = 0\nwhile n == "go" {\n    $i = $i + 1\n}\nOk($i.to_str())'
+    invoke other 'Ok("alive")'
+    grep -Fxq alive "$out"
+}
+
+parent_restart() {
+    local session_ws="$dir/aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa/workspace"
+    mkdir -p "$session_ws"
+    printf before > "$session_ws/index.txt"
+    build/worker-test start "$dir" & pid=$!
+    await_file "$dir/ready"
+    stop_worker
+    printf after > "$session_ws/index.txt"
+    timeout 20 build/worker-test resume "$dir"
+    sqlite3 -batch -bail "$dir/sessions.sqlite3" > "$out" <<'SQL'
+SELECT kind, quote(content) FROM worker_session_events
+WHERE kind IN ('tool_call', 'tool_result', 'turn_finished') ORDER BY kind;
+SELECT count(*) FROM worker_codemode_v1;
+SQL
+    diff -u - "$out" <<'EXPECTED'
+tool_call|NULL
+tool_result|'before'
+turn_finished|'recovered answer'
+0
+EXPECTED
+}
+
+for test in crash_before_reply recorded_error read_confinement replay_mutations mutation_confinement bash_confinement bash_parent_death runaway_guest parent_restart; do
+    echo "codemode: $test"
+    dir="$root/$test"; ws="$dir/workspace"; out="$dir/output"
+    mkdir -p "$ws"
+    touch "$ws/trace"
+    "$test"
+done

@@ -28,7 +28,6 @@
         packages = with pkgs; [
           workspaceBash
           bubblewrap
-          python3 # Black-box test harness only.
           zig
           pkg-config
           sqlite
