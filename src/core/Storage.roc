@@ -24,7 +24,7 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 	}
 	ChatMessage : { role : Str, content : Str, session_id ?: Str }
 	Candidate : { id : Str, title : Str, summary : Str, opening : Str, latest_outcome : Str, active_instruction : Str, active_turn_id : Str }
-	Event : [Assistant(Str), ToolCall({ tool : Str, call_id : Str, arguments : Str }), ToolResult({ tool : Str, call_id : Str, content : Str })]
+	Event : [Assistant(Str), ToolResult({ event_id : Str, identity : Str, tool : Str, call_id : Str, content : Str })]
 
 	open! : Str => Try(Storage, Error)
 	open! = |directory| {
@@ -92,6 +92,29 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 	opening_for_turn! = |Storage.{ db, .. }, session, turn| insert_id!(db, "SELECT content FROM worker_session_events WHERE session_id=?1 AND turn_id=?2 AND parent_id=?2 AND kind='message_received' ORDER BY event_id LIMIT 1", [session, turn])
 
 	worker_checkpoint! = |Storage.{ db, .. }, turn| query!(db, "SELECT state FROM worker_codemode_v1 WHERE turn_id = ?1", [turn])
+
+	begin_call! = |Storage.{ db, .. }, session, turn, call, checkpoint| transaction!(
+		db,
+		|| {
+			parent = turn_tail!(db, turn)?
+			event = insert_id!(db, "INSERT INTO worker_session_events(session_id,kind,tool,call_id,arguments,turn_id,parent_id,created_at) VALUES (?1,'tool_call',?2,?3,?4,?5,?6,${utc_now_sql}) RETURNING CAST(event_id AS TEXT)", [session, call.name, call.call_id, call.arguments, turn, parent])?
+			save_checkpoint!(db, turn, checkpoint(event))?
+			Ok(event)
+		},
+	)
+
+	legacy_active_event! = |Storage.{ db, .. }, session, turn, call| insert_id!(db, "SELECT CAST(event_id AS TEXT) FROM worker_session_events WHERE session_id=?1 AND turn_id=?2 AND kind='tool_call' AND tool=?3 AND call_id=?4 AND arguments=?5 ORDER BY event_id DESC LIMIT 1", [session, turn, call.name, call.call_id, call.arguments])
+
+	Cleanup : { session : Str, event : Str, identity : Str, arguments : Str }
+	pending_cleanups! : Storage => Try(List(Cleanup), Error)
+	pending_cleanups! = |Storage.{ db, .. }| query_rows!(
+		db,
+		"SELECT session_id, CAST(event_id AS TEXT), run_identity, arguments FROM worker_session_events WHERE run_identity IS NOT NULL AND run_cleaned_at IS NULL",
+		[],
+		|row| Ok({ session: column!(row, 0)?, event: column!(row, 1)?, identity: column!(row, 2)?, arguments: column!(row, 3)? }),
+	)
+
+	mark_cleaned! = |Storage.{ db, .. }, event, identity| execute!(db, "UPDATE worker_session_events SET run_cleaned_at=${utc_now_sql} WHERE event_id=?1 AND run_identity=?2 AND run_cleaned_at IS NULL", [event, identity])
 
 	save_worker! : Storage, Str, Str, Str, List(Event) => Try({}, Error)
 	save_worker! = |Storage.{ db, .. }, session, turn, state, events| transaction!(
@@ -392,8 +415,11 @@ append_in_turn! = |db, id, turn, event| {
 	parent = turn_tail!(db, turn)?
 	match event {
 		Assistant(content) => execute!(db, "INSERT INTO worker_session_events (session_id, kind, content, turn_id, parent_id, created_at) VALUES (?1, 'assistant', ?2, ?3, ?4, ${utc_now_sql})", [id, content, turn, parent])
-		ToolCall({ tool, call_id, arguments }) => execute!(db, "INSERT INTO worker_session_events (session_id, kind, tool, call_id, arguments, turn_id, parent_id, created_at) VALUES (?1, 'tool_call', ?2, ?3, ?4, ?5, ?6, ${utc_now_sql})", [id, tool, call_id, arguments, turn, parent])
-		ToolResult({ tool, call_id, content }) => execute!(db, "INSERT INTO worker_session_events (session_id, kind, tool, call_id, content, turn_id, parent_id, created_at) VALUES (?1, 'tool_result', ?2, ?3, ?4, ?5, ?6, ${utc_now_sql})", [id, tool, call_id, content, turn, parent])
+		ToolResult({ event_id, identity, tool, call_id, content }) => {
+			# Authorize cleanup only in the transaction that commits the result and next checkpoint.
+			_ = insert_id!(db, "UPDATE worker_session_events SET run_identity=?1 WHERE event_id=?2 AND session_id=?3 AND turn_id=?4 AND kind='tool_call' AND tool=?5 AND call_id=?6 AND run_identity IS NULL RETURNING CAST(event_id AS TEXT)", [identity, event_id, id, turn, tool, call_id])?
+			execute!(db, "INSERT INTO worker_session_events (session_id, kind, tool, call_id, content, turn_id, parent_id, created_at) VALUES (?1, 'tool_result', ?2, ?3, ?4, ?5, ?6, ${utc_now_sql})", [id, tool, call_id, content, turn, parent])
+		}
 	}
 }
 
@@ -571,6 +597,12 @@ initialize! = |db| {
 				execute!(db, "ALTER TABLE chat_events ADD COLUMN parent_id INTEGER REFERENCES chat_events(id)", [])?
 			}
 			worker_columns = query!(db, "SELECT name FROM pragma_table_info('worker_session_events')", [])?
+			if !worker_columns.contains("run_identity") {
+				execute!(db, "ALTER TABLE worker_session_events ADD COLUMN run_identity TEXT", [])?
+			}
+			if !worker_columns.contains("run_cleaned_at") {
+				execute!(db, "ALTER TABLE worker_session_events ADD COLUMN run_cleaned_at TEXT", [])?
+			}
 			if !worker_columns.contains("parent_id") {
 				execute!(db, "ALTER TABLE worker_session_events ADD COLUMN parent_id INTEGER REFERENCES worker_session_events(event_id)", [])?
 			}
@@ -769,6 +801,7 @@ event_table_sql = |table| Str.join_with(
 event_indexes : Str
 event_indexes = Str.join_with(
 	[
+		"CREATE INDEX IF NOT EXISTS pending_run_cleanup ON worker_session_events(event_id) WHERE run_identity IS NOT NULL AND run_cleaned_at IS NULL;",
 		"CREATE INDEX IF NOT EXISTS session_event_order ON worker_session_events(session_id, event_id);",
 		"CREATE INDEX IF NOT EXISTS worker_pending_corrections ON worker_session_events(session_id, turn_id, event_id) WHERE kind = 'message_received' AND parent_id IS NULL AND turn_id IS NOT NULL;",
 		"CREATE INDEX IF NOT EXISTS worker_event_parent ON worker_session_events(parent_id) WHERE parent_id IS NOT NULL;",

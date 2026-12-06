@@ -4,6 +4,7 @@ import RouterAgent
 import Session
 import Storage
 import WorkerAgent
+import Codemode
 
 Core := [].{
 	open_storage! : Str => Try(Storage, Str)
@@ -69,6 +70,7 @@ Core := [].{
 
 	recover_interrupted_turns! : Storage, Str => Try({}, Str)
 	recover_interrupted_turns! = |storage, openai_api_key| {
+		Codemode.retry_cleanups!(storage)
 		turns = storage.interrupted_turns!().map_err(|error| "Could not inspect interrupted turns: ${Storage.error_message(error)}")?
 		for { session_id, turn_id } in turns {
 			saved = storage.worker_checkpoint!(turn_id).map_err(Storage.error_message)?

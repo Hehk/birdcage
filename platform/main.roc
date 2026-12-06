@@ -18,6 +18,7 @@ platform "birdcage"
 		"roc_http_listen": HttpListener.listen_raw!,
 		"roc_http_send": Http.send!,
 		"roc_random_bytes": Random.bytes!,
+		"roc_runner_cleanup": Runner.cleanup!,
 		"roc_runner_run": Runner.run!,
 		"roc_sqlite_begin_immediate": Sqlite.begin_immediate!,
 		"roc_sqlite_bind_text": Sqlite.bind_text!,

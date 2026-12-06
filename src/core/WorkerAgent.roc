@@ -160,7 +160,7 @@ continue_session_message = |id, error| match error {
 	CreateWorkspaceFailed(io) => "Could not create workspace for session ${id}: ${io.detail}"
 }
 
-State : { input : List(OpenAI.InputItem), calls : List(OpenAI.ToolCall), corrections : List(OpenAI.InputItem), active : Bool, round : U64, answer : Str }
+State : { input : List(OpenAI.InputItem), calls : List(OpenAI.ToolCall), corrections : List(OpenAI.InputItem), active : Bool, event_id ?: Str, round : U64, answer : Str }
 
 correct : State, List(Str) -> State
 correct = |state, texts| {
@@ -200,13 +200,21 @@ drive! = |storage, id, workspace, claimed, effects, format_update!, initial| {
 				var $events : List(Storage.Event)
 				var $events = []
 				output = if state.corrections.is_empty() {
-					if !state.active {
-						save!(storage, id, turn, { ..state, active: True }, [ToolCall({ tool: call.name, call_id: call.call_id, arguments: call.arguments })]).map_err(|detail| CheckpointFailed(detail))?
+					key = if !state.active {
+						event = storage.begin_call!(id, turn, call, |event_id| Json.to_str({ ..state, active: True, event_id })).map_err(|e| CheckpointFailed(Storage.error_message(e)))?
+						{ event, identity: event }
+					} else {
+						match state.?event_id {
+							Ok(event) => { event, identity: event }
+							Err(_) => {
+								event = storage.legacy_active_event!(id, turn, call).map_err(|e| CheckpointFailed(Storage.error_message(e)))?
+								{ event, identity: Json.to_str({ session: id, turn, round: state.round, call_id: call.call_id }) }
+							}
+						}
 					}
 					tool! = effects.tool
-					identity = Json.to_str({ session: id, turn, round: state.round, call_id: call.call_id })
-					value = tool!(workspace, identity, call).map_err(|detail| WorkerFailed(detail))?
-					$events = [ToolResult({ tool: call.name, call_id: call.call_id, content: value })]
+					value = tool!(workspace, key.identity, call).map_err(|detail| WorkerFailed(detail))?
+					$events = [ToolResult({ event_id: key.event, identity: key.identity, tool: call.name, call_id: call.call_id, content: value })]
 					value
 				} else {
 					"Not executed: a user correction arrived."
@@ -218,6 +226,10 @@ drive! = |storage, id, workspace, claimed, effects, format_update!, initial| {
 					{ ..state, calls: rest, input, active: False }
 				}
 				save!(storage, id, turn, $next, $events).map_err(|detail| CheckpointFailed(detail))?
+				match $events {
+					[ToolResult(result)] => Codemode.cleanup!(storage, { session: id, event: result.event_id, identity: result.identity, arguments: call.arguments })
+					_ => {}
+				}
 			}
 			[] => {
 				if !state.answer.is_empty() {

@@ -78,6 +78,49 @@ fn header(a: std.mem.Allocator, run: *Run, dir: std.Io.Dir, root: []const u8, bo
     return .{ .ready = .{ .fingerprint = fingerprint[0..64].*, .records = if (rest.len == 0) "" else rest[0 .. rest.len - 1] } };
 }
 
+fn runName(a: std.mem.Allocator, identity: []const u8, digest: []const u8) ![]const u8 {
+    // An already-active v1 checkpoint still addresses its original journal.
+    if (std.mem.startsWith(u8, identity, "{")) return a.dupe(u8, &hash(identity));
+    const event = std.fmt.parseInt(u64, identity, 10) catch return error.InvalidEventId;
+    const name = try std.fmt.allocPrint(a, "{d}__{s}", .{ event, digest });
+    if (event == 0 or !std.mem.eql(u8, name[0 .. name.len - digest.len - 2], identity)) return error.InvalidEventId;
+    return name;
+}
+
+fn asFile(dir: std.Io.Dir) std.Io.File {
+    return .{ .handle = dir.handle, .flags = .{ .nonblocking = false } };
+}
+
+fn checkName(all: std.Io.Dir, identity: []const u8, name: []const u8) !void {
+    if (identity[0] == '{') return;
+    const prefix = name[0 .. identity.len + 2];
+    var it = all.iterate();
+    while (try it.next(io)) |e| {
+        if (std.mem.startsWith(u8, e.name, prefix) and !std.mem.eql(u8, e.name, name)) return error.SourceChanged;
+    }
+}
+
+fn openRun(all: std.Io.Dir, identity: []const u8, name: []const u8) !std.Io.Dir {
+    try asFile(all).lock(io, .exclusive);
+    defer asFile(all).unlock(io);
+    try checkName(all, identity, name);
+    return directory(all, name);
+}
+
+fn cleanup(a: std.mem.Allocator, workspace: []const u8, identity: []const u8, source: []const u8) !void {
+    const name = try runName(a, identity, &hash(source));
+    const parent = std.fs.path.dirname(workspace) orelse return error.InvalidWorkspace;
+    const base = cwd.openDir(io, parent, .{ .follow_symlinks = false }) catch |e| if (e == error.FileNotFound) return else return e;
+    defer base.close(io);
+    const all = base.openDir(io, "runs", .{ .iterate = true, .follow_symlinks = false }) catch |e| if (e == error.FileNotFound) return else return e;
+    defer all.close(io);
+    try asFile(all).lock(io, .exclusive);
+    defer asFile(all).unlock(io);
+    try checkName(all, identity, name);
+    try all.deleteTree(io, name);
+    try sandbox.syncDir(all);
+}
+
 fn execute(a: std.mem.Allocator, workspace: []const u8, identity: []const u8, body: []const u8) ![]const u8 {
     if (body.len > 16384) return error.SourceTooLarge;
     const parent = std.fs.path.dirname(workspace) orelse return error.InvalidWorkspace;
@@ -85,13 +128,13 @@ fn execute(a: std.mem.Allocator, workspace: []const u8, identity: []const u8, bo
     defer base.close(io);
     const all = try directory(base, "runs");
     defer all.close(io);
-    const key = hash(identity);
-    const dir = try directory(all, &key);
+    const digest = hash(body);
+    const key = try runName(a, identity, &digest);
+    const dir = try openRun(all, identity, key);
     defer dir.close(io);
-    const root = try std.fs.path.join(a, &.{ parent, "runs", &key });
+    const root = try std.fs.path.join(a, &.{ parent, "runs", key });
     const lock = try dir.createFile(io, "lock", .{ .truncate = false, .lock = .exclusive, .lock_nonblocking = true, .permissions = .fromMode(0o600) });
     defer lock.close(io);
-    const digest = hash(body);
     const filename = try std.fmt.allocPrint(a, "{s}.jsonl", .{digest});
     var it = dir.iterate();
     while (try it.next(io)) |e| {
@@ -196,14 +239,19 @@ pub fn main(init: std.process.Init) !void {
     const a = init.arena.allocator();
     io = init.io;
     const args = try init.minimal.args.toSlice(a);
-    if (args.len != 4) return error.InvalidArguments;
+    const cleaning = args.len == 5 and std.mem.eql(u8, args[4], "cleanup");
+    if (args.len != 4 and !cleaning) return error.InvalidArguments;
     const parent = try std.fmt.parseInt(i32, args[1], 10);
     const linux = std.os.linux;
     if (linux.prctl(@backingInt(linux.PR.SET_PDEATHSIG), @backingInt(linux.SIG.KILL), 0, 0, 0) != 0 or linux.getppid() != parent) return error.ParentGone;
     var buf: [4096]u8 = undefined;
     var reader = std.Io.File.stdin().readerStreaming(io, &buf);
     const source = try reader.interface.allocRemaining(a, .limited(16384));
-    const output = execute(a, args[2], args[3], source) catch |e| {
+    const operation: anyerror![]const u8 = if (cleaning) blk: {
+        cleanup(a, args[2], args[3], source) catch |e| break :blk e;
+        break :blk "";
+    } else execute(a, args[2], args[3], source);
+    const output = operation catch |e| {
         try std.Io.File.stdout().writeStreamingAll(io, @errorName(e));
         std.process.exit(1);
     };
