@@ -28,6 +28,10 @@ main! = |_args| {
 		Cmd.call!("zig", ["build-exe", "-static", "-target", "x86_64-linux-musl", "-O", "ReleaseSmall", "codemode-platform/compile.zig", "-femit-bin=build/codemode/compile"])?
 	}
 
+	if stale!("build/codemode/launch", common.append("platform/codemode/launch.zig"))? {
+		Cmd.call!("zig", ["build-exe", "-static", "-target", "x86_64-linux-musl", "-lc", "-O", "ReleaseSmall", "platform/codemode/launch.zig", "-femit-bin=build/codemode/launch"])?
+	}
+
 	inputs = common.concat(platform_sources).concat(sources!("src")?)
 	if stale!("build/libserver.a", inputs)? {
 		Stdout.line!("Compiling webserver")?

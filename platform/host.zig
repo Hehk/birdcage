@@ -7,6 +7,7 @@ comptime {
     _ = @import("sqlite.zig");
     _ = @import("files.zig");
     _ = @import("process.zig");
+    _ = @import("codemode/runner.zig");
     _ = @import("http.zig");
     _ = @import("listener.zig");
 }

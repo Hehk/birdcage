@@ -45,7 +45,7 @@
         packages = with pkgs; [
           smolvm
           bubblewrap
-          python3
+          python3 # Black-box test harness only.
           zig
           pkg-config
           sqlite

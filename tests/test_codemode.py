@@ -1,19 +1,14 @@
 """Offline, real compiler/sandbox. Run via `nix develop -c just test`."""
 import json
-import os
 from pathlib import Path
-import signal
 import sqlite3
 import subprocess
-import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / 'src/core'))
-import codemode_runner as runner
+FIXTURE = str(ROOT / 'build/worker-test')
 
 
 class CodemodeTests(unittest.TestCase):
@@ -23,62 +18,66 @@ class CodemodeTests(unittest.TestCase):
         self.dir = Path(self.tmp.name)
         self.ws = self.dir / 'workspace'
         self.ws.mkdir()
+        (self.ws / 'trace').touch()
+
+    def invoke(self, identity, body, mode='run'):
+        p = subprocess.run([FIXTURE, mode, str(self.ws), identity, body],
+                           capture_output=True, text=True, check=True, timeout=25)
+        return p.stdout.removesuffix('\n')
 
     def test_crash_after_sync_before_reply(self):
         body = 'path = Workspace.read!("index.txt")?\nWorkspace.read!(path.trim())'
         (self.ws / 'index.txt').write_text(' second.txt ')
         (self.ws / 'second.txt').write_text('old')
-        # Kill the supervisor at the first result boundary, not just the guest.
-        pid = os.fork()
-        if pid == 0:
+        with subprocess.Popen([FIXTURE, 'stop-before-reply', str(self.ws), '1', body]) as p:
             try:
-                with patch.object(runner, 'reply', lambda *_: os.kill(os.getpid(), signal.SIGKILL)):
-                    runner.invoke(self.ws, '1', body)
+                deadline = time.monotonic() + 20
+                while not (self.ws / 'ready').exists():
+                    self.assertIsNone(p.poll())
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(.01)
+                with self.assertRaises(subprocess.CalledProcessError):
+                    self.invoke('1', body)  # original writer still owns the journal
             finally:
-                os._exit(2)
-        self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), -signal.SIGKILL)
+                p.kill(); p.wait()
         journal, = self.dir.glob('runs/*/*.jsonl')
         with journal.open('ab') as f:
-            f.write(b'{"tool_re')  # partial final append, never delivered
+            f.write(b'{"tool_re')
         (self.ws / 'index.txt').write_text('missing')
         value = 'changed after the crash 🐦\n\0hello'
         (self.ws / 'second.txt').write_text(value)
-        with patch.object(runner, 'workspace_read', wraps=runner.workspace_read) as live:
-            self.assertEqual(runner.invoke(self.ws, '1', body), {'ok': value})
-            self.assertEqual([c.args[1] for c in live.call_args_list], ['second.txt'])
-            self.assertEqual(runner.invoke(self.ws, '1', body), {'ok': value})
-            self.assertEqual(live.call_count, 1)
-        self.assertIn('err', runner.invoke(self.ws, '2', body))  # same source, new invocation
+        self.assertEqual(self.invoke('1', body), value)
+        self.assertEqual(self.invoke('1', body), value)
+        self.assertEqual((self.ws / 'trace').read_text(), 'second.txt\n')
+        self.assertTrue(self.invoke('2', body).startswith('Error: '))
         with journal.open('ab') as f:
             f.write(b'bad complete line\n')
-        with self.assertRaises(ValueError):
-            runner.invoke(self.ws, '1', body)
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.invoke('1', body)
 
     def test_same_request_twice_and_recorded_error(self):
         body = '_ = Workspace.read!("x")?\nWorkspace.read!("x")'
-        with patch.object(runner, 'workspace_read', side_effect=[{'ok': 'first'}, {'err': 'gone'}]) as live:
-            self.assertEqual(runner.invoke(self.ws, 'twice', body), {'err': 'gone'})
-            self.assertEqual(live.call_count, 2)
-        # A lost terminal append replays both values, including the second Err.
+        self.assertEqual(self.invoke('twice', body, 'sequence'), 'Error: gone')
         journal, = self.dir.glob('runs/*/*.jsonl')
         journal.write_bytes(b''.join(journal.read_bytes().splitlines(keepends=True)[:-1]))
-        with patch.object(runner, 'workspace_read', side_effect=AssertionError('redispatch')):
-            self.assertEqual(runner.invoke(self.ws, 'twice', body), {'err': 'gone'})
+        self.assertEqual(self.invoke('twice', body), 'Error: gone')
+        self.assertEqual((self.ws / 'trace').read_text(), 'x\nx\n')
 
     def test_error_and_confinement(self):
         (self.dir / 'secret').write_text('not workspace data')
         (self.ws / 'link').symlink_to(self.dir / 'secret')
         for index, path in enumerate(['link', '../secret', '.', '/etc/passwd']):
-            self.assertIn('err', runner.invoke(self.ws, str(index), 'Workspace.read!(' + json.dumps(path) + ')'))
-        self.assertIn('compilation failed', runner.invoke(self.ws, 'bad', 'not_a_defined_function(1)')['err'])
+            body = 'Workspace.read!(' + json.dumps(path) + ')'
+            self.assertTrue(self.invoke(str(index), body).startswith('Error: '))
+        self.assertIn('compilation failed', self.invoke('bad', 'not_a_defined_function(1)'))
 
     def test_runaway_pure_code_is_stopped(self):
         (self.ws / 'count').write_text('go')
         body = ('n = Workspace.read!("count")?\nvar $i : U64\nvar $i = 0\n'
                 'while n == "go" {\n    $i = $i + 1\n}\nOk($i.to_str())')
-        with self.assertRaises((RuntimeError, TimeoutError)):
-            runner.invoke(self.ws, 'loop', body)
-        self.assertEqual(runner.invoke(self.ws, 'other', 'Ok("alive")'), {'ok': 'alive'})
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.invoke('loop', body)
+        self.assertEqual(self.invoke('other', 'Ok("alive")'), 'alive')
 
     def test_parent_restart_after_child_finish(self):
         session = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'

@@ -1,5 +1,8 @@
 app [main!] { core: "../src/core/main.roc", pf: platform "../platform/main.roc" }
 
+import core.Codemode
+import pf.Runner
+import pf.Stdout
 import core.Storage
 import core.WorkerAgent
 import pf.File
@@ -10,6 +13,16 @@ session = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
 
 main! = |args| {
 	match args {
+		[mode, workspace, identity, body] => match fixture!(mode, workspace, identity, body) {
+			Ok(value) => {
+				Stdout.line!(value)
+				0
+			}
+			Err(detail) => {
+				Stderr.line!(detail)
+				1
+			}
+		}
 		[mode, dir] => match work!(mode, dir) {
 			Ok({}) => 0
 			Err(message) => {
@@ -19,6 +32,36 @@ main! = |args| {
 		}
 		_ => 1
 	}
+}
+
+fixture! : Str, Str, Str, Str => Try(Str, Str)
+fixture! = |mode, workspace, identity, body| {
+	if mode == "stop-before-reply" {
+		{ handle, .. } = Runner.open!(workspace, identity, body)?
+		frame = Runner.next!(handle)?
+		value = File.read_beneath!(workspace, frame.value).map_err(|error| error.detail)?
+		Runner.append!(handle, Json.to_str({ tool_result: { ok: value } }))?
+		File.write!("${workspace}/ready", "").map_err(|error| error.detail)?
+		Task.sleep!(60000)
+		Runner.close!(handle)
+		return Err("not killed")
+	}
+	Codemode.execute!(
+		workspace,
+		identity,
+		body,
+		|path| {
+			File.append!("${workspace}/trace", "${path}\n").map_err(|error| error.detail)?
+			if mode == "sequence" {
+				match File.read!("${workspace}/trace") {
+					Ok("x\n") => Ok("first")
+					_ => Err("gone")
+				}
+			} else {
+				File.read_beneath!(workspace, path).map_err(|error| error.detail)
+			}
+		},
+	)
 }
 
 work! : Str, Str => Try({}, Str)
