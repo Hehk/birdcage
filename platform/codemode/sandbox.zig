@@ -1,6 +1,6 @@
 const std = @import("std");
 const h = @import("../common.zig");
-const protocol = @import("protocol");
+const guest_pipe = @import("guest_pipe");
 const File = std.Io.File;
 
 fn launch(mode: []const u8, path: []const u8, in: std.process.SpawnOptions.StdIo, out: std.process.SpawnOptions.StdIo, err: std.process.SpawnOptions.StdIo) !std.process.Child {
@@ -71,9 +71,9 @@ fn exact(file: File, bytes: []u8) !void {
 
 pub fn next(child: *std.process.Child) !h.abi.RunnerNextOk {
     const pipe = child.stdout orelse return error.GuestFinished;
-    var header: protocol.Header = undefined;
+    var header: guest_pipe.Header = undefined;
     try exact(pipe, &header);
-    const frame = try protocol.decode(&header);
+    const frame = try guest_pipe.decode(&header);
     const data = try h.A.alloc(u8, frame.size);
     defer h.A.free(data);
     try exact(pipe, data);
@@ -97,7 +97,7 @@ pub fn next(child: *std.process.Child) !h.abi.RunnerNextOk {
 
 pub fn reply(child: *std.process.Child, ok: bool, value: []const u8) !void {
     const pipe = child.stdin orelse return error.GuestFinished;
-    const header = try protocol.encode(if (ok) .ok else .err, value.len);
+    const header = try guest_pipe.encode(if (ok) .ok else .err, value.len);
     try pipe.writeStreamingAll(h.io, &header);
     try pipe.writeStreamingAll(h.io, value);
 }

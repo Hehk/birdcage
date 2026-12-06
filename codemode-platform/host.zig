@@ -1,6 +1,6 @@
 const std = @import("std");
 const abi = @import("abi");
-const protocol = @import("protocol.zig");
+const guest_pipe = @import("guest_pipe.zig");
 const linux = std.os.linux;
 
 // Guest faults terminate the process; startup needn't install an alternate signal stack.
@@ -18,8 +18,8 @@ pub fn main() void {
     const value = if (result.tag == .Ok) result.payload_ok() else result.payload_err();
     send(if (result.tag == .Ok) .ok else .err, value.asSlice());
 }
-fn send(kind: protocol.Kind, data: []const u8) void {
-    const header = protocol.encode(kind, data.len) catch linux.exit_group(2);
+fn send(kind: guest_pipe.Kind, data: []const u8) void {
+    const header = guest_pipe.encode(kind, data.len) catch linux.exit_group(2);
     writeAll(&header);
     writeAll(data);
 }
@@ -45,15 +45,15 @@ export fn bc_read(path: abi.RocStr) abi.ToolsReadResult {
 export fn bc_call(args: abi.RocStr) abi.RequestCallResult {
     return request(abi.RequestCallResult, .call, args);
 }
-fn request(comptime T: type, kind: protocol.Kind, args: abi.RocStr) T {
+fn request(comptime T: type, kind: guest_pipe.Kind, args: abi.RocStr) T {
     defer args.decref(&host);
     if (args.asSlice().len > kind.limit()) return .{ .tag = .Err, .payload = .{ .err = abi.RocStr.fromSlice("Workspace request too large", &host) } };
     send(kind, args.asSlice());
-    var header: protocol.Header = undefined;
+    var header: guest_pipe.Header = undefined;
     readAll(&header);
-    const frame = protocol.decode(&header) catch linux.exit_group(2);
+    const frame = guest_pipe.decode(&header) catch linux.exit_group(2);
     if (frame.kind != .ok and frame.kind != .err) linux.exit_group(2);
-    var buf: [protocol.value_limit]u8 = undefined;
+    var buf: [guest_pipe.value_limit]u8 = undefined;
     const payload = buf[0..frame.size];
     readAll(payload);
     const value = abi.RocStr.fromSlice(payload, &host);

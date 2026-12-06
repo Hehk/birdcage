@@ -69,7 +69,7 @@ fn header(a: std.mem.Allocator, run: *Run, dir: std.Io.Dir, root: []const u8, bo
     };
     if (entry.v != 1 or !std.mem.eql(u8, entry.source, digest)) return error.InvalidHeader;
     if (entry.compile_error) |detail| {
-        if (entry.artifact != null or rest.len != 0 or detail.len > @import("protocol").value_limit) return error.InvalidHeader;
+        if (entry.artifact != null or rest.len != 0 or detail.len > @import("guest_pipe").value_limit) return error.InvalidHeader;
         return std.json.Stringify.valueAlloc(a, .{ .finish = .{ .err = detail } }, .{});
     }
     const fingerprint = entry.artifact orelse return error.InvalidHeader;
