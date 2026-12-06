@@ -38,9 +38,6 @@ expect authenticate("local-token", Headers.from_list([])) == Err(HttpServer.plai
 expect authenticate("local-token", Headers.from_list([valid_bearer, { name: "authorization", value: "Bearer other" }])) == Err(HttpServer.plain(400, "Duplicate Authorization header"))
 
 respond! = |storage, token, openai_api_key, request| {
-	if request.method == Get and request.path == "/" {
-		return HttpServer.text("Hello, world!")
-	}
 	match authenticate(token, request.headers) {
 		Ok({}) => {}
 		Err(response) => return response
