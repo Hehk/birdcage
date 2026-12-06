@@ -2,7 +2,7 @@
 # repeat I/O. An effect with no synced result may run again after a crash, even
 # if it already acted. At-least-once attempts do not guarantee success.
 import pf.Runner
-import pf.File
+import WorkspaceEffects
 import OpenAI
 
 Codemode := [].{
@@ -10,7 +10,7 @@ Codemode := [].{
 		type: "function",
 		name: "codemode",
 		strict: True,
-		description: "Write only the body of Roc main! in source. Birdcage supplies the app, platform, imports and surrounding braces. No Markdown fences. Workspace.read! : Str => Try(Str, Str) reads a UTF-8 relative workspace file (64 KiB maximum). Your final expression must be Try(Str, Str). Example: path = Workspace.read!(\"index.txt\")?\nWorkspace.read!(path.trim())",
+		description: "Write only the body of Roc main! in source. Birdcage supplies the app, platform, imports and braces. No Markdown fences. Workspace.read!(path) reads a UTF-8 file (64 KiB max); Workspace.write!(path, content) creates or replaces a file; Workspace.edit!(path, oldText, newText) replaces exactly one match. Paths are workspace-relative; parent directories must exist. Workspace.bash!(command) runs Bash in the workspace in an unprivileged VM without network; returns exit status and bounded combined output (30s command timeout). All arguments are Str. Each call and the final expression return Try(Str, Str). Unfinished effects can repeat after a crash. Example: _ = Workspace.write!(\"note.txt\", \"hello\")?\nWorkspace.read!(\"note.txt\")",
 		parameters: { type: "object", properties: { source: { type: "string" } }, required: ["source"], additionalProperties: False },
 	}
 
@@ -25,16 +25,16 @@ Codemode := [].{
 			Ok(record) => record
 			Err(_) => return Ok("Error: expected {source: string}")
 		}
-		Codemode.execute!(workspace, identity, args.source, |path| File.read_beneath!(workspace, path).map_err(|error| error.detail))
+		Codemode.execute!(workspace, identity, args.source, |kind, payload| WorkspaceEffects.run!(workspace, kind, payload))
 	}
 
-	execute! : Str, Str, Str, (Str => Try(Str, Str)) => Try(Str, Str)
-	execute! = |workspace, identity, source, read!| {
+	execute! : Str, Str, Str, (Str, Str => Try(Str, Str)) => Try(Str, Str)
+	execute! = |workspace, identity, source, dispatch!| {
 		if source.trim().is_empty() or source.to_utf8().len() > 16384 {
 			return Ok("Error: expected a nonempty main! body of at most 16 KiB")
 		}
 		{ handle, history } = Runner.open!(workspace, identity, source)?
-		result = run_guest!(handle, history, read!)
+		result = run_guest!(handle, history, dispatch!)
 		Runner.close!(handle)
 		result
 	}
@@ -88,24 +88,30 @@ display = |value| {
 		Success(s) => { prefix: "", text: s }
 		Failure(s) => { prefix: "Error: ", text: s }
 	}
+	prefix.concat(bounded(text, 48000))
+}
+
+bounded : Str, U64 -> Str
+bounded = |text, limit| {
 	bytes = text.to_utf8()
-	if bytes.len() <= 48000 {
-		return prefix.concat(text)
+	if bytes.len() <= limit {
+		return text
 	}
-	var $n = 48000
-	while $n > 47996 {
+	marker = "\n[truncated]"
+	var $n = limit - marker.to_utf8().len()
+	while $n > 0 {
 		match Str.from_utf8(bytes.take_first($n)) {
-			Ok(part) => return prefix.concat(part).concat("\n[truncated]")
+			Ok(part) => return part.concat(marker)
 			Err(_) => {
 				$n = $n - 1
 			}
 		}
 	}
-	prefix.concat("[truncated]")
+	marker
 }
 
-run_guest! : U64, Str, (Str => Try(Str, Str)) => Try(Str, Str)
-run_guest! = |handle, history, read!| {
+run_guest! : U64, Str, (Str, Str => Try(Str, Str)) => Try(Str, Str)
+run_guest! = |handle, history, dispatch!| {
 	{ results, finish } = history_values(history)?
 	match finish {
 		[value] => return Ok(display(value))
@@ -114,16 +120,16 @@ run_guest! = |handle, history, read!| {
 	var $cursor = 0
 	while True {
 		frame = Runner.next!(handle)?
-		if frame.kind == "read" {
+		if frame.kind == "read" or frame.kind == "call" {
 			if $cursor >= 128 {
 				return Err("Too many platform calls")
 			}
 			value = match results.get($cursor) {
 				Ok(saved) => saved
 				Err(_) => {
-					live = match read!(frame.value) {
-						Ok(text) => Success(text)
-						Err(text) => Failure(text)
+					live = match dispatch!(frame.kind, frame.value) {
+						Ok(text) => Success(bounded(text, 65536))
+						Err(text) => Failure(bounded(text, 65536))
 					}
 					Runner.append!(handle, Json.to_str({ tool_result: wire(live) }))?
 					live

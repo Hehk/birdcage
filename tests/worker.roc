@@ -46,11 +46,14 @@ fixture! = |mode, workspace, identity, body| {
 		Runner.close!(handle)
 		return Err("not killed")
 	}
+	if mode == "live" {
+		return Codemode.run!(workspace, identity, { name: "codemode", arguments: Json.to_str({ source: body }), call_id: identity })
+	}
 	Codemode.execute!(
 		workspace,
 		identity,
 		body,
-		|path| {
+		|_kind, path| {
 			File.append!("${workspace}/trace", "${path}\n").map_err(|error| error.detail)?
 			if mode == "sequence" {
 				match File.read!("${workspace}/trace") {

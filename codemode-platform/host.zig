@@ -18,7 +18,7 @@ pub fn main() void {
     send(if (result.tag == .Ok) 'O' else 'E', value.asSlice());
 }
 fn send(tag: u8, data: []const u8) void {
-    if (data.len > 65536) linux.exit_group(2);
+    if (tag != 'C' and data.len > 65536) linux.exit_group(2);
     var header: [5]u8 = undefined;
     header[0] = tag;
     std.mem.writeInt(u32, header[1..5], @intCast(data.len), .big);
@@ -42,8 +42,16 @@ fn readAll(bytes: []u8) void {
     }
 }
 export fn bc_read(path: abi.RocStr) abi.WorkspaceReadResult {
-    defer path.decref(&host);
-    send('R', path.asSlice());
+    return request(abi.WorkspaceReadResult, 'R', path);
+}
+export fn bc_call(args: abi.RocStr) abi.RequestCallResult {
+    return request(abi.RequestCallResult, 'C', args);
+}
+fn request(comptime T: type, tag: u8, args: abi.RocStr) T {
+    defer args.decref(&host);
+    const max: usize = if (tag == 'C') 1 << 20 else 65536;
+    if (args.asSlice().len > max) return .{ .tag = .Err, .payload = .{ .err = abi.RocStr.fromSlice("Workspace request too large", &host) } };
+    send(tag, args.asSlice());
     var header: [5]u8 = undefined;
     readAll(&header);
     const n = std.mem.readInt(u32, header[1..5], .big);

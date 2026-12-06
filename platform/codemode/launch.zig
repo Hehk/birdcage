@@ -15,7 +15,8 @@ pub fn main(init: std.process.Init) !void {
     try limit(.AS, if (compile) 1 << 30 else 128 << 20);
     try limit(.FSIZE, 32 << 20);
     try limit(.CORE, 0);
-    _ = alarm(if (compile) 35 else 10);
+    // The guest's wall budget includes time waiting for 30s Bash calls.
+    _ = alarm(if (compile) 35 else 120);
 
     var argv: std.ArrayList([]const u8) = .empty;
     try argv.appendSlice(a, &.{ try executable(init, "bwrap"), "--unshare-all", "--unshare-user", "--die-with-parent", "--new-session", "--disable-userns", "--cap-drop", "ALL", "--clearenv" });
@@ -25,7 +26,7 @@ pub fn main(init: std.process.Init) !void {
             .{ ".tools/roc/roc", "/roc" },                                     .{ try executable(init, "zig"), "/zig" },
             .{ "build/codemode/compile", "/compile" },                         .{ "build/codemode/host.o", "/host.o" },
             .{ args[3], "/app.roc" },                                          .{ "codemode-platform/main.roc", "/platform/main.roc" },
-            .{ "codemode-platform/Workspace.roc", "/platform/Workspace.roc" },
+            .{ "codemode-platform/Workspace.roc", "/platform/Workspace.roc" }, .{ "codemode-platform/Request.roc", "/platform/Request.roc" },
         }) |pair| try argv.appendSlice(a, &.{ "--ro-bind", pair[0], pair[1] });
         try argv.appendSlice(a, &.{ "--remount-ro", "/", "/compile" });
     } else {

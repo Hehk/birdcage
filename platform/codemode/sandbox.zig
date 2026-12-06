@@ -76,17 +76,19 @@ pub fn next(child: *std.process.Child) !h.abi.RunnerNextOk {
     try exact(pipe, &header);
     const kind = switch (header[0]) {
         'R' => "read",
+        'C' => "call",
         'O' => "ok",
         'E' => "err",
         else => return error.InvalidFrame,
     };
     const size = std.mem.readInt(u32, header[1..5], .big);
-    if (size > limit) return error.FrameTooLarge;
+    const max: usize = if (header[0] == 'C') 1 << 20 else limit;
+    if (size > max) return error.FrameTooLarge;
     const data = try h.A.alloc(u8, size);
     defer h.A.free(data);
     try exact(pipe, data);
     if (!std.unicode.utf8ValidateSlice(data)) return error.InvalidUtf8;
-    if (header[0] != 'R') {
+    if (header[0] == 'O' or header[0] == 'E') {
         var byte: [1]u8 = undefined;
         const n = pipe.readStreaming(h.io, &.{&byte}) catch |e| switch (e) {
             error.EndOfStream => 0,

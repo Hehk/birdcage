@@ -71,6 +71,29 @@ class CodemodeTests(unittest.TestCase):
             self.assertTrue(self.invoke(str(index), body).startswith('Error: '))
         self.assertIn('compilation failed', self.invoke('bad', 'not_a_defined_function(1)'))
 
+    def test_replay_does_not_repeat_mutations(self):
+        body = ('_ = Workspace.write!("x", "old")?\n'
+                '_ = Workspace.edit!("x", "old", "new")?\nWorkspace.read!("x")')
+        self.assertEqual(self.invoke('mutations', body, 'live'), 'new')
+        journal, = self.dir.glob('runs/*/*.jsonl')
+        # Lose the terminal record and last read. Only that read should be live.
+        journal.write_bytes(b''.join(journal.read_bytes().splitlines(keepends=True)[:-2]))
+        (self.ws / 'x').write_text('changed since sync')
+        self.assertEqual(self.invoke('mutations', body, 'live'), 'changed since sync')
+
+    def test_mutation_confinement_and_unique_edit(self):
+        secret = self.dir / 'secret'
+        secret.write_text('original')
+        (self.ws / 'link').symlink_to(secret)
+        for n, path in enumerate(['link', '../secret', str(secret)]):
+            for op, args in [('write', '"replaced"'), ('edit', '"original", "changed"')]:
+                body = f'Workspace.{op}!({json.dumps(path)}, {args})'
+                self.assertTrue(self.invoke(f'{op}{n}', body, 'live').startswith('Error: '))
+        self.assertEqual(secret.read_text(), 'original')
+        (self.ws / 'x').write_text('repeat repeat')
+        self.assertIn('more than once', self.invoke('edit', 'Workspace.edit!("x", "repeat", "x")', 'live'))
+        self.assertEqual((self.ws / 'x').read_text(), 'repeat repeat')
+
     def test_runaway_pure_code_is_stopped(self):
         (self.ws / 'count').write_text('go')
         body = ('n = Workspace.read!("count")?\nvar $i : U64\nvar $i = 0\n'
