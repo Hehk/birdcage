@@ -1,8 +1,7 @@
 const std = @import("std");
 const h = @import("../common.zig");
-const cwd = std.Io.Dir.cwd();
+const protocol = @import("protocol");
 const File = std.Io.File;
-pub const limit = 65536;
 
 fn launch(mode: []const u8, path: []const u8, in: std.process.SpawnOptions.StdIo, out: std.process.SpawnOptions.StdIo, err: std.process.SpawnOptions.StdIo) !std.process.Child {
     var buf: [32]u8 = undefined;
@@ -72,23 +71,14 @@ fn exact(file: File, bytes: []u8) !void {
 
 pub fn next(child: *std.process.Child) !h.abi.RunnerNextOk {
     const pipe = child.stdout orelse return error.GuestFinished;
-    var header: [5]u8 = undefined;
+    var header: protocol.Header = undefined;
     try exact(pipe, &header);
-    const kind = switch (header[0]) {
-        'R' => "read",
-        'C' => "call",
-        'O' => "ok",
-        'E' => "err",
-        else => return error.InvalidFrame,
-    };
-    const size = std.mem.readInt(u32, header[1..5], .big);
-    const max: usize = if (header[0] == 'C') 1 << 20 else limit;
-    if (size > max) return error.FrameTooLarge;
-    const data = try h.A.alloc(u8, size);
+    const frame = try protocol.decode(&header);
+    const data = try h.A.alloc(u8, frame.size);
     defer h.A.free(data);
     try exact(pipe, data);
     if (!std.unicode.utf8ValidateSlice(data)) return error.InvalidUtf8;
-    if (header[0] == 'O' or header[0] == 'E') {
+    if (frame.kind == .ok or frame.kind == .err) {
         var byte: [1]u8 = undefined;
         const n = pipe.readStreaming(h.io, &.{&byte}) catch |e| switch (e) {
             error.EndOfStream => 0,
@@ -96,15 +86,18 @@ pub fn next(child: *std.process.Child) !h.abi.RunnerNextOk {
         };
         if (n != 0 or !(try child.wait(h.io)).success()) return error.InvalidFinish;
     }
-    return .{ .kind = h.str(kind), .value = h.str(data) };
+    const value = h.str(data);
+    return switch (frame.kind) {
+        .read => .{ .tag = .Read, .payload = .{ .read = value } },
+        .call => .{ .tag = .Call, .payload = .{ .call = value } },
+        .ok => .{ .tag = .Returned, .payload = .{ .returned = value } },
+        .err => .{ .tag = .Failed, .payload = .{ .failed = value } },
+    };
 }
 
 pub fn reply(child: *std.process.Child, ok: bool, value: []const u8) !void {
     const pipe = child.stdin orelse return error.GuestFinished;
-    if (value.len > limit) return error.FrameTooLarge;
-    var header: [5]u8 = undefined;
-    header[0] = if (ok) 'O' else 'E';
-    std.mem.writeInt(u32, header[1..5], @intCast(value.len), .big);
+    const header = try protocol.encode(if (ok) .ok else .err, value.len);
     try pipe.writeStreamingAll(h.io, &header);
     try pipe.writeStreamingAll(h.io, value);
 }

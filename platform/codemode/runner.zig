@@ -23,6 +23,22 @@ fn hash(data: []const u8) [64]u8 {
     return std.fmt.bytesToHex(bytes, .lower);
 }
 
+fn artifactHash(path: []const u8) ![64]u8 {
+    const file = try cwd.openFile(h.io, path, .{});
+    defer file.close(h.io);
+    var sha = std.crypto.hash.sha2.Sha256.init(.{});
+    var offset: usize = 0;
+    var chunk: [8192]u8 = undefined;
+    while (true) {
+        const n = try file.readPositionalAll(h.io, &chunk, offset);
+        if (n > max_guest - offset) return error.ArtifactTooLarge;
+        sha.update(chunk[0..n]);
+        if (n < chunk.len) break;
+        offset += n;
+    }
+    return std.fmt.bytesToHex(sha.finalResult(), .lower);
+}
+
 fn directory(parent: std.Io.Dir, name: []const u8) !std.Io.Dir {
     parent.createDir(h.io, name, .fromMode(0o700)) catch |e| if (e != error.PathAlreadyExists) return e;
     try sandbox.syncDir(parent);
@@ -46,15 +62,14 @@ fn header(a: std.mem.Allocator, run: *Run, dir: std.Io.Dir, root: []const u8, bo
         var entry: Header = .{ .v = 1, .source = digest };
         entry.compile_error = try sandbox.compile(a, dir, root, body);
         if (entry.compile_error == null) {
-            const bytes = try dir.readFileAlloc(h.io, "guest", a, .limited(max_guest));
-            entry.artifact = try a.dupe(u8, &hash(bytes));
+            entry.artifact = try a.dupe(u8, &try artifactHash(run.guest));
         }
         try append(run, try std.json.Stringify.valueAlloc(a, entry, .{ .emit_null_optional_fields = false }));
         break :blk entry;
     };
     if (entry.v != 1 or !std.mem.eql(u8, entry.source, digest)) return error.InvalidHeader;
     if (entry.compile_error) |detail| {
-        if (entry.artifact != null or rest.len != 0 or detail.len > sandbox.limit) return error.InvalidHeader;
+        if (entry.artifact != null or rest.len != 0 or detail.len > @import("protocol").value_limit) return error.InvalidHeader;
         return std.json.Stringify.valueAlloc(a, .{ .finish = .{ .err = detail } }, .{});
     }
     const fingerprint = entry.artifact orelse return error.InvalidHeader;
@@ -116,9 +131,7 @@ export fn roc_runner_open(workspace: h.Str, identity: h.Str, body: h.Str) abi.Ru
 fn next(run: *Run) !abi.RunnerNextOk {
     if (run.child == null) {
         const fingerprint = run.fingerprint orelse return error.NoArtifact;
-        const data = try cwd.readFileAlloc(h.io, run.guest, h.A, .limited(max_guest));
-        defer h.A.free(data);
-        if (!std.mem.eql(u8, &fingerprint, &hash(data))) return error.ArtifactChanged;
+        if (!std.mem.eql(u8, &fingerprint, &try artifactHash(run.guest))) return error.ArtifactChanged;
         run.child = try sandbox.start(run.guest);
     }
     return sandbox.next(&run.child.?);

@@ -5,10 +5,13 @@ import Edit
 Request : { write ?: { path : Str, content : Str }, edit ?: Edit.Args, bash ?: Str }
 
 WorkspaceEffects := [].{
-	run! : Str, Str, Str => Try(Str, Str)
-	run! = |workspace, kind, payload| {
-		if kind == "read" {
-			return File.read_beneath!(workspace, payload).map_err(|e| e.detail)
+	Operation : [Read(Str), Call(Str)]
+
+	run! : Str, Operation => Try(Str, Str)
+	run! = |workspace, operation| {
+		payload = match operation {
+			Read(path) => return File.read_beneath!(workspace, path).map_err(|e| e.detail)
+			Call(args) => args
 		}
 		request : Request
 		request = Json.parse(payload).map_err(|_| "Invalid workspace request")?

@@ -42,8 +42,11 @@ fixture! : Str, Str, Str, Str => Try(Str, Str)
 fixture! = |mode, workspace, identity, body| {
 	if mode == "stop-before-reply" {
 		{ handle, .. } = Runner.open!(workspace, identity, body)?
-		frame = Runner.next!(handle)?
-		value = File.read_beneath!(workspace, frame.value).map_err(|error| error.detail)?
+		path = match Runner.next!(handle)? {
+			Read(p) => p
+			_ => return Err("Expected read")
+		}
+		value = File.read_beneath!(workspace, path).map_err(|error| error.detail)?
 		Runner.append!(handle, Json.to_str({ tool_result: { ok: value } }))?
 		File.write!("${workspace}/ready", "").map_err(|error| error.detail)?
 		Task.sleep!(60000)
@@ -57,7 +60,11 @@ fixture! = |mode, workspace, identity, body| {
 		workspace,
 		identity,
 		body,
-		|_kind, path| {
+		|operation| {
+			path = match operation {
+				Read(p) => p
+				Call(_) => return Err("Expected read")
+			}
 			File.append!("${workspace}/trace", "${path}\n").map_err(|error| error.detail)?
 			if mode == "sequence" {
 				match File.read!("${workspace}/trace") {

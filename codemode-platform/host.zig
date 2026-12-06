@@ -1,5 +1,6 @@
 const std = @import("std");
 const abi = @import("abi");
+const protocol = @import("protocol.zig");
 const linux = std.os.linux;
 
 // Guest faults terminate the process; startup needn't install an alternate signal stack.
@@ -15,13 +16,10 @@ pub fn main() void {
     const result = abi.roc_script();
     defer result.decref(&host);
     const value = if (result.tag == .Ok) result.payload_ok() else result.payload_err();
-    send(if (result.tag == .Ok) 'O' else 'E', value.asSlice());
+    send(if (result.tag == .Ok) .ok else .err, value.asSlice());
 }
-fn send(tag: u8, data: []const u8) void {
-    if (tag != 'C' and data.len > 65536) linux.exit_group(2);
-    var header: [5]u8 = undefined;
-    header[0] = tag;
-    std.mem.writeInt(u32, header[1..5], @intCast(data.len), .big);
+fn send(kind: protocol.Kind, data: []const u8) void {
+    const header = protocol.encode(kind, data.len) catch linux.exit_group(2);
     writeAll(&header);
     writeAll(data);
 }
@@ -42,26 +40,26 @@ fn readAll(bytes: []u8) void {
     }
 }
 export fn bc_read(path: abi.RocStr) abi.ToolsReadResult {
-    return request(abi.ToolsReadResult, 'R', path);
+    return request(abi.ToolsReadResult, .read, path);
 }
 export fn bc_call(args: abi.RocStr) abi.RequestCallResult {
-    return request(abi.RequestCallResult, 'C', args);
+    return request(abi.RequestCallResult, .call, args);
 }
-fn request(comptime T: type, tag: u8, args: abi.RocStr) T {
+fn request(comptime T: type, kind: protocol.Kind, args: abi.RocStr) T {
     defer args.decref(&host);
-    const max: usize = if (tag == 'C') 1 << 20 else 65536;
-    if (args.asSlice().len > max) return .{ .tag = .Err, .payload = .{ .err = abi.RocStr.fromSlice("Workspace request too large", &host) } };
-    send(tag, args.asSlice());
-    var header: [5]u8 = undefined;
+    if (args.asSlice().len > kind.limit()) return .{ .tag = .Err, .payload = .{ .err = abi.RocStr.fromSlice("Workspace request too large", &host) } };
+    send(kind, args.asSlice());
+    var header: protocol.Header = undefined;
     readAll(&header);
-    const n = std.mem.readInt(u32, header[1..5], .big);
-    var buf: [65536]u8 = undefined;
-    if (n > buf.len) linux.exit_group(2);
-    readAll(buf[0..n]);
-    const value = abi.RocStr.fromSlice(buf[0..n], &host);
-    return switch (header[0]) {
-        'O' => .{ .tag = .Ok, .payload = .{ .ok = value } },
-        'E' => .{ .tag = .Err, .payload = .{ .err = value } },
+    const frame = protocol.decode(&header) catch linux.exit_group(2);
+    if (frame.kind != .ok and frame.kind != .err) linux.exit_group(2);
+    var buf: [protocol.value_limit]u8 = undefined;
+    const payload = buf[0..frame.size];
+    readAll(payload);
+    const value = abi.RocStr.fromSlice(payload, &host);
+    return switch (frame.kind) {
+        .ok => .{ .tag = .Ok, .payload = .{ .ok = value } },
+        .err => .{ .tag = .Err, .payload = .{ .err = value } },
         else => unreachable,
     };
 }

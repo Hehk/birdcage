@@ -29,7 +29,7 @@ main! = |_args| {
 	if stale!(guest_glue, common.concat(guest).append(".tools/roc/ZigGlue.roc"))? {
 		Cmd.call!(".tools/roc/roc", ["glue", ".tools/roc/ZigGlue.roc", "build/codemode", "codemode-platform/main.roc"])?
 	}
-	if stale!("build/codemode/host.o", common.concat([guest_glue, "codemode-platform/host.zig"]))? {
+	if stale!("build/codemode/host.o", common.concat([guest_glue, "codemode-platform/host.zig", "codemode-platform/protocol.zig"]))? {
 		Cmd.call!("zig", ["build-obj", "-target", "x86_64-linux-musl", "-fsingle-threaded", "-O", "ReleaseSmall", "-fcompiler-rt", "--dep", "abi", "-Mroot=codemode-platform/host.zig", "-Mabi=build/codemode/roc_platform_abi.zig", "-femit-bin=build/codemode/host.o"])?
 	}
 	if stale!("build/codemode/compile", common.append("codemode-platform/compile.zig"))? {

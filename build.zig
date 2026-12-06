@@ -24,6 +24,7 @@ pub fn build(b: *std.Build) void {
             .pic = true,
             .imports = &.{
                 .{ .name = "abi", .module = abi },
+                .{ .name = "protocol", .module = b.createModule(.{ .root_source_file = b.path("codemode-platform/protocol.zig") }) },
                 .{ .name = "native", .module = native.createModule() },
             },
         }),
