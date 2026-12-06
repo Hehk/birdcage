@@ -39,16 +39,40 @@ fn readAll(bytes: []u8) void {
         left = left[n..];
     }
 }
-export fn bc_read(path: abi.RocStr) abi.ToolsReadResult {
-    return request(abi.ToolsReadResult, .read, path);
+const Result = abi.ToolsBashResult;
+
+export fn bc_read(path: abi.RocStr) Result {
+    defer path.decref(&host);
+    if (path.asSlice().len > guest_pipe.Kind.read.limit()) return tooLarge();
+    return request(.read, path.asSlice());
 }
-export fn bc_call(args: abi.RocStr) abi.RequestCallResult {
-    return request(abi.RequestCallResult, .call, args);
+export fn bc_write(path: abi.RocStr, content: abi.RocStr) Result {
+    defer path.decref(&host);
+    defer content.decref(&host);
+    return call(.{ .write = .{ .path = path.asSlice(), .content = content.asSlice() } });
 }
-fn request(comptime T: type, kind: guest_pipe.Kind, args: abi.RocStr) T {
-    defer args.decref(&host);
-    if (args.asSlice().len > kind.limit()) return .{ .tag = .Err, .payload = .{ .err = abi.RocStr.fromSlice("Workspace request too large", &host) } };
-    send(kind, args.asSlice());
+export fn bc_edit(path: abi.RocStr, old: abi.RocStr, new: abi.RocStr) Result {
+    defer path.decref(&host);
+    defer old.decref(&host);
+    defer new.decref(&host);
+    return call(.{ .edit = .{ .path = path.asSlice(), .oldText = old.asSlice(), .newText = new.asSlice() } });
+}
+export fn bc_bash(command: abi.RocStr) Result {
+    defer command.decref(&host);
+    return call(.{ .bash = command.asSlice() });
+}
+
+var call_buffer: [guest_pipe.Kind.call.limit()]u8 = undefined;
+fn call(args: guest_pipe.Call) Result {
+    var writer = std.Io.Writer.fixed(&call_buffer);
+    std.json.Stringify.value(args, .{}, &writer) catch return tooLarge();
+    return request(.call, writer.buffered());
+}
+fn tooLarge() Result {
+    return .{ .tag = .Err, .payload = .{ .err = abi.RocStr.fromSlice("Workspace request too large", &host) } };
+}
+fn request(kind: guest_pipe.Kind, bytes: []const u8) Result {
+    send(kind, bytes);
     var header: guest_pipe.Header = undefined;
     readAll(&header);
     const frame = guest_pipe.decode(&header) catch linux.exit_group(2);

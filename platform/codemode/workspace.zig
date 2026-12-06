@@ -1,5 +1,6 @@
 const std = @import("std");
 const c = @import("native");
+const guest_pipe = @import("guest_pipe");
 const shell = @import("bash.zig");
 const dir_flags = c.O_DIRECTORY | c.O_RDONLY | c.O_CLOEXEC;
 
@@ -17,16 +18,11 @@ fn cstr(a: std.mem.Allocator, s: []const u8) ![:0]u8 {
     return a.dupeSentinel(u8, s, 0);
 }
 
-pub fn dispatch(a: std.mem.Allocator, io: std.Io, workspace: []const u8, kind: @import("guest_pipe").Kind, payload: []const u8) ![]const u8 {
+pub fn dispatch(a: std.mem.Allocator, io: std.Io, workspace: []const u8, kind: guest_pipe.Kind, payload: []const u8) ![]const u8 {
     const root = try std.Io.Dir.cwd().openDir(io, workspace, .{ .follow_symlinks = false });
     defer root.close(io);
     if (kind == .read) return read(a, io, root, payload);
-    const Request = union(enum) {
-        write: struct { path: []const u8, content: []const u8 },
-        edit: struct { path: []const u8, oldText: []const u8, newText: []const u8 },
-        bash: []const u8,
-    };
-    const req = std.json.parseFromSliceLeaky(Request, a, payload, .{}) catch return error.InvalidWorkspaceRequest;
+    const req = std.json.parseFromSliceLeaky(guest_pipe.Call, a, payload, .{}) catch return error.InvalidWorkspaceRequest;
     switch (req) {
         .write => |w| {
             try write(a, io, root, w.path, w.content);

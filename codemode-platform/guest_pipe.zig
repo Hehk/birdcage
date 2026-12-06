@@ -2,6 +2,12 @@
 const std = @import("std");
 
 pub const value_limit = 64 * 1024;
+pub const Call = union(enum) {
+    write: struct { path: []const u8, content: []const u8 },
+    edit: struct { path: []const u8, oldText: []const u8, newText: []const u8 },
+    bash: []const u8,
+};
+
 pub const Header = [5]u8;
 pub const Kind = enum(u8) {
     read = 'R',

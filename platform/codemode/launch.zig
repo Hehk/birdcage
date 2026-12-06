@@ -42,7 +42,7 @@ pub fn main(init: std.process.Init) !void {
                 .{ ".tools/roc/roc", "/roc" },                             .{ try executable(init, "zig"), "/zig" },
                 .{ "build/codemode/compile", "/compile" },                 .{ "build/codemode/host.o", "/host.o" },
                 .{ args[3], "/codemode.roc" },                             .{ "codemode-platform/main.roc", "/platform/main.roc" },
-                .{ "codemode-platform/Tools.roc", "/platform/Tools.roc" }, .{ "codemode-platform/Request.roc", "/platform/Request.roc" },
+                .{ "codemode-platform/Tools.roc", "/platform/Tools.roc" },
             }) |pair| try argv.appendSlice(a, &.{ "--ro-bind", pair[0], pair[1] });
             try argv.appendSlice(a, &.{ "--remount-ro", "/", "/compile" });
         },

@@ -5,7 +5,12 @@ platform "codemode-platform"
 	exposes [Tools]
 	packages {}
 	provides { "roc_script": run! }
-	hosted { "bc_call": Request.call!, "bc_read": Tools.read! }
+	hosted {
+		"bc_bash": Tools.bash!,
+		"bc_edit": Tools.edit!,
+		"bc_read": Tools.read!,
+		"bc_write": Tools.write!,
+	}
 	targets: {
 		x64glibc: {
 			inputs: [app],
@@ -14,7 +19,6 @@ platform "codemode-platform"
 	}
 
 import Tools
-import Request
 
 run! : {} => Try(Str, Str)
 run! = main!
