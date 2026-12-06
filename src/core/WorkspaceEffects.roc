@@ -38,29 +38,7 @@ WorkspaceEffects := [].{
 bash! : Str, Str => Try(Str, Str)
 bash! = |workspace, command| {
 	directory = File.directory_path!(workspace).map_err(|e| e.detail)?
-	if directory.contains(":") {
-		return Err("smolvm volume paths cannot contain ':'")
-	}
-	args = [
-		"machine",
-		"run",
-		"--image",
-		"debian:bookworm-slim",
-		"--unprivileged",
-		"--timeout",
-		"30s",
-		"--volume",
-		"${directory}:/workspace:rw",
-		"--workdir",
-		"/workspace",
-		"--",
-		"/bin/bash",
-		"--noprofile",
-		"--norc",
-		"-c",
-		command,
-	]
-	{ status, output, truncated } = Process.run!("smolvm", args)?
+	{ status, output, truncated } = Process.run!("birdcage-workspace-bash", [directory, command])?
 	suffix = if truncated {
 		"\n[output truncated]"
 	} else {

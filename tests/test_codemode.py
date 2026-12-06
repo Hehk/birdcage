@@ -1,5 +1,6 @@
 """Offline, real compiler/sandbox. Run via `nix develop -c just test`."""
 import json
+import os
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -93,6 +94,39 @@ class CodemodeTests(unittest.TestCase):
         (self.ws / 'x').write_text('repeat repeat')
         self.assertIn('more than once', self.invoke('edit', 'Workspace.edit!("x", "repeat", "x")', 'live'))
         self.assertEqual((self.ws / 'x').read_text(), 'repeat repeat')
+
+    def test_bash_confinement_and_replay(self):
+        (self.dir / 'secret').write_text('outside')
+        (self.ws / 'link').symlink_to(self.dir / 'secret')
+        command = ('set -eu; test "$PWD" = /workspace; test ! -e link; '
+                   'test ! -e ../runs; test ! -v BIRDCAGE_TEST_SECRET; '
+                   'printf x >> count; cat count; echo stderr >&2; '
+                   'readlink /proc/self/ns/net; exit 7')
+        body = 'Workspace.bash!(' + json.dumps(command) + ')'
+        p = subprocess.run([FIXTURE, 'live', str(self.ws), 'shell', body],
+                           capture_output=True, text=True, check=True, timeout=15,
+                           env={**os.environ, 'BIRDCAGE_TEST_SECRET': 'private'})
+        output = p.stdout.removesuffix('\n')
+        self.assertRegex(output, r'^exit status: 7\nxstderr\nnet:\[\d+\]\n$')
+        self.assertNotIn(os.readlink('/proc/self/ns/net'), output)
+        journal, = self.dir.glob('runs/*/*.jsonl')
+        journal.write_bytes(b''.join(journal.read_bytes().splitlines(keepends=True)[:-1]))
+        self.assertEqual(self.invoke('shell', body, 'live'), output)
+        self.assertEqual((self.ws / 'count').read_text(), 'x')
+
+    def test_bash_stops_when_worker_dies(self):
+        body = 'Workspace.bash!("(sleep 1; touch survived) & touch ready; wait")'
+        with subprocess.Popen([FIXTURE, 'live', str(self.ws), 'shell', body]) as worker:
+            try:
+                deadline = time.monotonic() + 10
+                while not (self.ws / 'ready').exists():
+                    self.assertIsNone(worker.poll())
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(.01)
+            finally:
+                worker.kill(); worker.wait()
+        time.sleep(1.2)
+        self.assertFalse((self.ws / 'survived').exists())
 
     def test_runaway_pure_code_is_stopped(self):
         (self.ws / 'count').write_text('go')

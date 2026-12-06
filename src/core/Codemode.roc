@@ -10,7 +10,7 @@ Codemode := [].{
 		type: "function",
 		name: "codemode",
 		strict: True,
-		description: "Write only the body of Roc main! in source. Birdcage supplies the app, platform, imports and braces. No Markdown fences. Workspace.read!(path) reads a UTF-8 file (64 KiB max); Workspace.write!(path, content) creates or replaces a file; Workspace.edit!(path, oldText, newText) replaces exactly one match. Paths are workspace-relative; parent directories must exist. Workspace.bash!(command) runs Bash in the workspace in an unprivileged VM without network; returns exit status and bounded combined output (30s command timeout). All arguments are Str. Each call and the final expression return Try(Str, Str). Unfinished effects can repeat after a crash. Example: _ = Workspace.write!(\"note.txt\", \"hello\")?\nWorkspace.read!(\"note.txt\")",
+		description: "Write only the body of Roc main! in source. Birdcage supplies the app, platform, imports and braces. No Markdown fences. Workspace.read!(path) reads a UTF-8 file (64 KiB max); Workspace.write!(path, content) creates or replaces a file; Workspace.edit!(path, oldText, newText) replaces exactly one match. Paths are workspace-relative; parent directories must exist. Workspace.bash!(command) runs Bash in the workspace in a bubblewrap sandbox with basic Unix tools and no external network; returns exit status and bounded combined output (30s command timeout). All arguments are Str. Each call and the final expression return Try(Str, Str). Unfinished effects can repeat after a crash. Example: _ = Workspace.write!(\"note.txt\", \"hello\")?\nWorkspace.read!(\"note.txt\")",
 		parameters: { type: "object", properties: { source: { type: "string" } }, required: ["source"], additionalProperties: False },
 	}
 
