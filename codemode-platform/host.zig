@@ -1,25 +1,21 @@
 const std = @import("std");
 const abi = @import("abi");
 const linux = std.os.linux;
+
+// Guest faults terminate the process; startup needn't install an alternate signal stack.
+pub const std_options: std.Options = .{ .signal_stack_size = null, .enable_segfault_handler = false };
+
 var memory: [16 * 1024 * 1024]u8 = undefined;
 var arena = std.heap.FixedBufferAllocator.init(&memory);
 var env: abi.RocEnv = .{ .allocator = undefined, .roc_io = abi.RocIo.freestanding() };
 var host = abi.makeRocHost(&env);
 
-export fn _start() callconv(.naked) noreturn {
-    asm volatile (
-        \\andq $-16, %rsp
-        \\call run
-        \\ud2
-    );
-}
-export fn run() callconv(.c) noreturn {
+pub fn main() void {
     env.allocator = arena.allocator();
     const result = abi.roc_script();
     defer result.decref(&host);
     const value = if (result.tag == .Ok) result.payload_ok() else result.payload_err();
     send(if (result.tag == .Ok) 'O' else 'E', value.asSlice());
-    linux.exit_group(0);
 }
 fn send(tag: u8, data: []const u8) void {
     if (data.len > 65536) linux.exit_group(2);
