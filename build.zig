@@ -15,6 +15,7 @@ pub fn build(b: *std.Build) void {
     const abi = b.createModule(.{
         .root_source_file = b.path("build/roc_platform_abi.zig"),
     });
+    addCodemodeArtifacts(b);
     const host = b.addObject(.{
         .name = "birdcage-host",
         .root_module = b.createModule(.{
@@ -41,6 +42,44 @@ pub fn build(b: *std.Build) void {
     const server = link.addOutputFileArg(name);
     const install = b.addInstallFileWithDir(server, .prefix, name);
     b.getInstallStep().dependOn(&install.step);
+}
+
+fn addCodemodeArtifacts(b: *std.Build) void {
+    const target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .musl });
+    const host = b.addObject(.{
+        .name = "codemode-host",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("codemode-platform/host.zig"),
+            .target = target,
+            .optimize = .small,
+            .single_threaded = true,
+            .imports = &.{.{ .name = "abi", .module = b.createModule(.{
+                .root_source_file = b.path("build/codemode/roc_platform_abi.zig"),
+            }) }},
+        }),
+    });
+    host.bundle_compiler_rt = true;
+    const install = b.addInstallFileWithDir(host.getEmittedBin(), .prefix, "codemode/host.o");
+    b.getInstallStep().dependOn(&install.step);
+
+    const Tool = struct { name: []const u8, path: []const u8, libc: bool = false };
+    for ([_]Tool{
+        .{ .name = "compile", .path = "codemode-platform/compile.zig" },
+        .{ .name = "launch", .path = "platform/codemode/launch.zig", .libc = true },
+    }) |tool| {
+        const exe = b.addExecutable(.{
+            .name = tool.name,
+            .linkage = .static,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(tool.path),
+                .target = target,
+                .optimize = .small,
+                .link_libc = tool.libc,
+            }),
+        });
+        const step = b.addInstallFileWithDir(exe.getEmittedBin(), .prefix, b.fmt("codemode/{s}", .{tool.name}));
+        b.getInstallStep().dependOn(&step.step);
+    }
 }
 
 fn envOr(b: *std.Build, name: []const u8, fallback: []const u8) []const u8 {
