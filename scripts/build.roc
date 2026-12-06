@@ -24,8 +24,8 @@ main! = |_args| {
 	if stale!("build/codemode/host.o", common.concat([guest_glue, "codemode-platform/host.zig"]))? {
 		Cmd.call!("zig", ["build-obj", "-target", "x86_64-freestanding", "-O", "ReleaseSmall", "-fcompiler-rt", "--dep", "abi", "-Mroot=codemode-platform/host.zig", "-Mabi=build/codemode/roc_platform_abi.zig", "-femit-bin=build/codemode/host.o"])?
 	}
-	if stale!("build/codemode/compile", common.append("codemode-platform/compile.c"))? {
-		Cmd.call!("zig", ["cc", "-static", "-target", "x86_64-linux-musl", "-Os", "codemode-platform/compile.c", "-o", "build/codemode/compile"])?
+	if stale!("build/codemode/compile", common.append("codemode-platform/compile.zig"))? {
+		Cmd.call!("zig", ["build-exe", "-static", "-target", "x86_64-linux-musl", "-O", "ReleaseSmall", "codemode-platform/compile.zig", "-femit-bin=build/codemode/compile"])?
 	}
 
 	inputs = common.concat(platform_sources).concat(sources!("src")?)
