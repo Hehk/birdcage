@@ -2,12 +2,12 @@ import pf.Task
 import OpenAI
 import Session
 import Storage
-import Tools
+import Codemode
 
 WorkerAgent := [].{
 	Effects : {
 		model : (List(OpenAI.InputItem) => Try(List(OpenAI.Reply), OpenAI.Error)),
-		tool : (Str, Str, Str => Try(Str, Tools.Error)),
+		tool : (Str, Str, OpenAI.ToolCall => Try(Str, Str)),
 		initial_metadata : (Str => Try(Metadata, Str)),
 	}
 
@@ -22,10 +22,10 @@ WorkerAgent := [].{
 				text: { format: { type: "text" } },
 				include: ["reasoning.encrypted_content"],
 				reasoning: { effort: "medium" },
-				tools: Tools.definitions.map(function_tool),
+				tools: [Codemode.definition],
 			},
 		),
-		tool: Tools.run!,
+		tool: Codemode.run!,
 		initial_metadata: |opening| generate_metadata!(openai_api_key, opening),
 	}
 
@@ -41,10 +41,27 @@ WorkerAgent := [].{
 			Err(error) => return Err("Could not claim input for session ${id}: ${Storage.error_message(error)}")
 		}
 		start_initial_metadata!(storage, id, claimed, effects)
+		WorkerAgent.resume!(storage, id, claimed, "", effects, format_update!)
+	}
+
+	resume! : Storage, Str, Storage.ClaimedInput, Str, Effects, (Completion => Str) => Try({}, Str)
+	resume! = |storage, id, claimed, saved, effects, format_update!| {
 		match Session.continue!(storage, id) {
 			Ok(conversation) => {
-				context = conversation.messages.map(OpenAI.message_item)
-				finish_turn!(storage, conversation, claimed, effects, format_update!, context)
+				state : State
+				state = if saved.is_empty() {
+					{ input: conversation.messages.map(OpenAI.message_item), calls: [], corrections: [], active: False, round: 0, answer: "" }
+				} else {
+					Json.parse(saved).map_err(|_| "Invalid worker checkpoint")?
+				}
+				if saved.is_empty() {
+					save!(storage, id, claimed.turn_id, state, [])?
+				}
+				match drive!(storage, id, conversation.workspace, claimed, effects, format_update!, state) {
+					Ok({}) => Ok({})
+					Err(WorkerFailed(detail)) => fail_turn!(storage, id, claimed, format_update!, detail)
+					Err(CheckpointFailed(detail)) => Err(detail)
+				}
 			}
 			Err(error) => fail_turn!(storage, id, claimed, format_update!, continue_session_message(id, error))
 		}
@@ -128,21 +145,6 @@ decode_metadata = |replies| {
 expect decode_metadata([Text("{\"title\":\" Trip \",\"summary\":\"Plan a hike\"}")]) == Ok({ title: "Trip", summary: "Plan a hike" })
 expect decode_metadata([Text("{\"title\":\"Trip\",\"summary\":\" \"}")]) == Err("Empty session metadata")
 
-finish_turn! : Storage, Session.Conversation, Storage.ClaimedInput, WorkerAgent.Effects, (WorkerAgent.Completion => Str), List(OpenAI.InputItem) => Try({}, Str)
-finish_turn! = |storage, conversation, claimed, effects, format_update!, input| {
-	{ answer, context } = match run_round!(storage, conversation, claimed.turn_id, effects, input) {
-		Ok(result) => result
-		Err(detail) => return fail_turn!(storage, conversation.id, claimed, format_update!, detail)
-	}
-	update = format_update!({ instruction: claimed.text, outcome: answer, failed: False })
-	finished = storage.try_finish_turn!(conversation.id, claimed.turn_id, answer, update).map_err(Storage.error_message)?
-	if finished {
-		Ok({})
-	} else {
-		finish_turn!(storage, conversation, claimed, effects, format_update!, context)
-	}
-}
-
 fail_turn! : Storage, Str, Storage.ClaimedInput, (WorkerAgent.Completion => Str), Str => Try({}, Str)
 fail_turn! = |storage, id, claimed, format_update!, detail| {
 	outcome = "Session ${id} failed: ${detail}"
@@ -158,107 +160,128 @@ continue_session_message = |id, error| match error {
 	CreateWorkspaceFailed(io) => "Could not create workspace for session ${id}: ${io.detail}"
 }
 
-Round : { answer : Str, context : List(OpenAI.InputItem) }
+State : { input : List(OpenAI.InputItem), calls : List(OpenAI.ToolCall), corrections : List(OpenAI.InputItem), active : Bool, round : U64, answer : Str }
 
-FunctionTool : { type : Str, name : Str, description : Str, strict : Bool, parameters : { type : Str, properties : Tools.Properties, required : List(Str), additionalProperties : Bool } }
-
-function_tool : Tools.Definition -> FunctionTool
-function_tool = |{ name, description, properties, required }| {
-	type: "function",
-	name,
-	description,
-	strict: True,
-	parameters: { type: "object", properties, required, additionalProperties: False },
+correct : State, List(Str) -> State
+correct = |state, texts| {
+	messages = texts.map(|content| OpenAI.message_item({ role: "user", content }))
+	if state.calls.is_empty() {
+		{ ..state, input: state.input.concat(messages), answer: "" }
+	} else {
+		{ ..state, corrections: state.corrections.concat(messages) }
+	}
 }
 
-run_round! : Storage, Session.Conversation, Str, WorkerAgent.Effects, List(OpenAI.InputItem) => Try(Round, Str)
-run_round! = |storage, conversation, turn, effects, previous| {
-	{ id, workspace, .. } = conversation
-	model! = effects.model
-	tool! = effects.tool
-	initial = correction_messages!(storage, id, turn)?
-	input = previous.concat(initial)
-	response = model!(input)
-	after_model = correction_messages!(storage, id, turn)?
-	if !after_model.is_empty() {
-		return run_round!(storage, conversation, turn, effects, input.concat(after_model))
-	}
-	replies = response.map_err(|error| "${OpenAI.error_message(error)}\nsession_id: ${id}")?
-	var $has_tools = False
-	for reply in replies {
-		match reply {
-			ToolCall(_) => {
-				$has_tools = True
+refresh! = |storage, id, turn, state| {
+	texts = storage.consume_worker_corrections!(id, turn, |items| Json.to_str(correct(state, items))).map_err(Storage.error_message)?
+	Ok(
+		if texts.is_empty() {
+			state
+		} else {
+			correct(state, texts)
+		},
+	)
+}
+
+save! = |storage, id, turn, state, events| storage.save_worker!(id, turn, Json.to_str(state), events).map_err(Storage.error_message)
+
+drive! : Storage, Str, Str, Storage.ClaimedInput, WorkerAgent.Effects, (WorkerAgent.Completion => Str), State => Try({}, [WorkerFailed(Str), CheckpointFailed(Str)])
+drive! = |storage, id, workspace, claimed, effects, format_update!, initial| {
+	turn = claimed.turn_id
+	var $next = initial
+	while True {
+		state = if $next.active {
+			$next
+		} else {
+			refresh!(storage, id, turn, $next).map_err(|detail| CheckpointFailed(detail))?
+		}
+		match state.calls {
+			[call, .. as rest] => {
+				var $events : List(Storage.Event)
+				var $events = []
+				output = if state.corrections.is_empty() {
+					if !state.active {
+						save!(storage, id, turn, { ..state, active: True }, [ToolCall({ tool: call.name, call_id: call.call_id, arguments: call.arguments })]).map_err(|detail| CheckpointFailed(detail))?
+					}
+					tool! = effects.tool
+					identity = Json.to_str({ session: id, turn, round: state.round, call_id: call.call_id })
+					value = tool!(workspace, identity, call).map_err(|detail| WorkerFailed(detail))?
+					$events = [ToolResult({ tool: call.name, call_id: call.call_id, content: value })]
+					value
+				} else {
+					"Not executed: a user correction arrived."
+				}
+				input = state.input.append(OpenAI.tool_output(call.call_id, output))
+				$next = if rest.is_empty() {
+					{ ..state, calls: [], input: input.concat(state.corrections), corrections: [], active: False }
+				} else {
+					{ ..state, calls: rest, input, active: False }
+				}
+				save!(storage, id, turn, $next, $events).map_err(|detail| CheckpointFailed(detail))?
 			}
-			_ => {}
+			[] => {
+				if !state.answer.is_empty() {
+					update = format_update!({ instruction: claimed.text, outcome: state.answer, failed: False })
+					if storage.try_finish_turn!(id, turn, state.answer, update).map_err(|error| CheckpointFailed(Storage.error_message(error)))? {
+						break
+					}
+					$next = state
+				} else {
+					if state.round >= 64 {
+						return Err(WorkerFailed("Worker round limit reached"))
+					}
+					model! = effects.model
+					response = model!(state.input)
+					fresh = refresh!(storage, id, turn, state).map_err(|detail| CheckpointFailed(detail))?
+					if fresh.input.len() != state.input.len() {
+						$next = fresh
+					} else {
+						replies = response.map_err(|error| WorkerFailed(OpenAI.error_message(error)))?
+						batch = accept(state, replies).map_err(|detail| WorkerFailed(detail))?
+						$next = batch.state
+						save!(storage, id, turn, $next, batch.events).map_err(|detail| CheckpointFailed(detail))?
+					}
+				}
+			}
 		}
 	}
-	var $outputs = []
-	var $corrections = []
-	var $text = []
-	for reply in replies {
-		match reply {
-			Text(text) => {
-				if $has_tools and $corrections.is_empty() {
-					Session.append_reply!(storage, id, turn, text).map_err(|error| reply_error_message(id, error))?
-				}
-				$text = $text.append(text)
-			}
+	Ok({})
+}
+
+accept : State, List(OpenAI.Reply) -> Try({ state : State, events : List(Storage.Event) }, Str)
+accept = |state, replies| {
+	var $ids = []
+	var $calls = []
+	var $texts = []
+	for item in replies {
+		match item {
 			ToolCall(call) => {
-				if $corrections.is_empty() {
-					$corrections = correction_messages!(storage, id, turn)?
+				if call.name != "codemode" or call.call_id.trim().is_empty() or $ids.contains(call.call_id) {
+					return Err("Invalid worker tool call")
 				}
-				if $corrections.is_empty() {
-					Session.append_tool_record!(storage, id, turn, Call(call)).map_err(|error| tool_record_error_message(id, error))?
-					output = tool!(workspace, call.name, call.arguments).map_err(|error| "${tool_error_message(call.call_id, error)}\nsession_id: ${id}")?
-					result = { call_id: call.call_id, name: call.name, output }
-					Session.append_tool_record!(storage, id, turn, Result(result)).map_err(|error| tool_record_error_message(id, error))?
-					$outputs = $outputs.append(OpenAI.tool_output(result.call_id, result.output))
-				} else {
-					# Keep the API's call/result pairing without executing the superseded call.
-					$outputs = $outputs.append(OpenAI.tool_output(call.call_id, "Not executed: a user correction arrived."))
-				}
+				$ids = $ids.append(call.call_id)
+				$calls = $calls.append(call)
+			}
+			Text(text) => {
+				$texts = $texts.append(text)
 			}
 			Reasoning(_) => {}
 		}
 	}
-	if $outputs.is_empty() {
-		answer = Str.join_with($text, "")
-		if answer.trim().is_empty() {
-			Err("Model returned no terminal answer\nsession_id: ${id}")
-		} else {
-			Ok({ answer, context: input })
-		}
+	answer = if $calls.is_empty() {
+		Str.join_with($texts, "")
 	} else {
-		next = input.concat(replies.map(OpenAI.replay_item)).concat($outputs).concat($corrections)
-		run_round!(storage, conversation, turn, effects, next)
+		""
 	}
-}
-
-correction_messages! : Storage, Str, Str => Try(List(OpenAI.InputItem), Str)
-correction_messages! = |storage, id, turn| {
-	texts = storage.take_corrections!(id, turn).map_err(Storage.error_message)?
-	Ok(texts.map(|content| OpenAI.message_item({ role: "user", content })))
-}
-
-reply_error_message = |id, error| {
-	detail = match error {
-		InvalidSessionId => "Invalid session ID"
-		AppendReplyFailed(storage) => Storage.error_message(storage)
+	if $calls.is_empty() and answer.trim().is_empty() {
+		return Err("Model returned no terminal answer")
 	}
-	"Could not save reply for session ${id}: ${detail}"
-}
-
-tool_record_error_message = |id, error| {
-	detail = match error {
-		InvalidSessionId => "Invalid session ID"
-		AppendToolRecordFailed(storage) => Storage.error_message(storage)
-	}
-	"Could not save tool record for session ${id}: ${detail}"
-}
-
-tool_error_message : Str, Tools.Error -> Str
-tool_error_message = |call_id, error| match error {
-	UnknownTool(name) => "Unknown tool: ${name}"
-	InvalidArguments => "Invalid arguments for tool call ${call_id}"
+	Ok({
+		state: { ..state, calls: $calls, input: state.input.concat(replies.map(OpenAI.replay_item)), round: state.round + 1, answer },
+		events: if $calls.is_empty() {
+			[]
+		} else {
+			$texts.map(|text| Assistant(text))
+		},
+	})
 }

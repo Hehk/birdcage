@@ -89,6 +89,36 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 	claim_input! : Storage, QueuedInput => Try(ClaimedInput, Error)
 	claim_input! = |Storage.{ db, .. }, input| transaction!(db, || claim_in_turn!(db, input))
 
+	opening_for_turn! = |Storage.{ db, .. }, session, turn| insert_id!(db, "SELECT content FROM worker_session_events WHERE session_id=?1 AND turn_id=?2 AND parent_id=?2 AND kind='message_received' ORDER BY event_id LIMIT 1", [session, turn])
+
+	worker_checkpoint! = |Storage.{ db, .. }, turn| query!(db, "SELECT state FROM worker_codemode_v1 WHERE turn_id = ?1", [turn])
+
+	save_worker! : Storage, Str, Str, Str, List(Event) => Try({}, Error)
+	save_worker! = |Storage.{ db, .. }, session, turn, state, events| transaction!(
+		db,
+		|| {
+			for event in events {
+				append_in_turn!(db, session, turn, event)?
+			}
+			save_checkpoint!(db, turn, state)
+		},
+	)
+
+	consume_worker_corrections! : Storage, Str, Str, (List(Str) -> Str) => Try(List(Str), Error)
+	consume_worker_corrections! = |Storage.{ db, .. }, session, turn, checkpoint| {
+		if query!(db, pending_corrections_sql, [session, turn])?.is_empty() {
+			return Ok([])
+		}
+		transaction!(
+			db,
+			|| {
+				texts = take_pending_corrections!(db, session, turn)?
+				save_checkpoint!(db, turn, checkpoint(texts))?
+				Ok(texts)
+			},
+		)
+	}
+
 	needs_initial_metadata! : Storage, Str, Str => Try(Bool, Error)
 	needs_initial_metadata! = |Storage.{ db, .. }, session, turn| {
 		matches = query!(db, "SELECT id FROM worker_sessions WHERE id = ?1 AND auto_title = '' AND ?2 = CAST((SELECT min(event_id) FROM worker_session_events WHERE session_id = ?1 AND kind = 'turn_started') AS TEXT)", [session, turn])?
@@ -389,8 +419,11 @@ append_in_turn! = |db, id, turn, event| {
 	}
 }
 
+save_checkpoint! = |db, turn, state| execute!(db, "INSERT INTO worker_codemode_v1(turn_id,state) VALUES (?1,?2) ON CONFLICT(turn_id) DO UPDATE SET state=excluded.state", [turn, state])
+
 insert_turn_update! : Sqlite.Connection, Str, Str, Str => Try({}, Storage.Error)
 insert_turn_update! = |db, turn, answer, update| {
+	execute!(db, "DELETE FROM worker_codemode_v1 WHERE turn_id=?1", [turn])?
 	parent = turn_tail!(db, turn)?
 	outcome = insert_id!(db, "INSERT INTO worker_session_events (session_id, kind, turn_id, content, parent_id, created_at) SELECT session_id, 'turn_finished', event_id, ?2, ?3, ${utc_now_sql} FROM worker_session_events WHERE event_id = ?1 AND kind = 'turn_started' RETURNING CAST(event_id AS TEXT)", [turn, answer, parent])?
 	execute!(db, "INSERT INTO chat_events (role, content, worker_outcome_event_id, created_at) VALUES ('assistant', ?1, ?2, ${utc_now_sql})", [update, outcome])
@@ -398,6 +431,10 @@ insert_turn_update! = |db, turn, answer, update| {
 
 claim_in_turn! : Sqlite.Connection, Storage.QueuedInput => Try(Storage.ClaimedInput, Storage.Error)
 claim_in_turn! = |db, { session_id, event_id }| {
+	open = query!(db, "SELECT 1 FROM worker_codemode_v1 c JOIN worker_session_events e ON e.event_id=c.turn_id WHERE e.session_id=?1 LIMIT 1", [session_id])?
+	if !open.is_empty() {
+		return Err(InputUnavailable)
+	}
 	turn_id = insert_id!(db, "INSERT INTO worker_session_events (session_id, kind, created_at) SELECT session_id, 'turn_started', ${utc_now_sql} FROM worker_session_events WHERE event_id = ?1 AND session_id = ?2 AND kind = 'message_received' AND parent_id IS NULL RETURNING CAST(event_id AS TEXT)", [event_id, session_id]).map_err(
 		|error| match error {
 			UnexpectedRow => InputUnavailable
@@ -405,6 +442,7 @@ claim_in_turn! = |db, { session_id, event_id }| {
 		},
 	)?
 	text = insert_id!(db, "UPDATE worker_session_events SET turn_id = ?2, parent_id = ?2 WHERE event_id = ?1 RETURNING content", [event_id, turn_id])?
+	save_checkpoint!(db, turn_id, "")?
 	Ok({ turn_id, text })
 }
 
@@ -767,6 +805,7 @@ schema = Str.join_with(
 	[
 		"CREATE TABLE IF NOT EXISTS worker_sessions (id TEXT PRIMARY KEY NOT NULL) STRICT;",
 		event_table_sql("worker_session_events"),
+		"CREATE TABLE IF NOT EXISTS worker_codemode_v1 (turn_id INTEGER PRIMARY KEY REFERENCES worker_session_events(event_id), state TEXT NOT NULL) STRICT;",
 		chat_table_sql("chat_events"),
 	],
 	"\n",

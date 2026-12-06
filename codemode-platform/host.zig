@@ -1,0 +1,79 @@
+const std = @import("std");
+const abi = @import("abi");
+const linux = std.os.linux;
+var memory: [16 * 1024 * 1024]u8 = undefined;
+var arena = std.heap.FixedBufferAllocator.init(&memory);
+var env: abi.RocEnv = .{ .allocator = undefined, .roc_io = abi.RocIo.freestanding() };
+var host = abi.makeRocHost(&env);
+
+export fn _start() callconv(.naked) noreturn {
+    asm volatile (
+        \\andq $-16, %rsp
+        \\call run
+        \\ud2
+    );
+}
+export fn run() callconv(.c) noreturn {
+    env.allocator = arena.allocator();
+    const result = abi.roc_script();
+    defer result.decref(&host);
+    const value = if (result.tag == .Ok) result.payload_ok() else result.payload_err();
+    send(if (result.tag == .Ok) 'O' else 'E', value.asSlice());
+    linux.exit_group(0);
+}
+fn send(tag: u8, data: []const u8) void {
+    if (data.len > 65536) linux.exit_group(2);
+    var header: [5]u8 = undefined;
+    header[0] = tag;
+    std.mem.writeInt(u32, header[1..5], @intCast(data.len), .big);
+    writeAll(&header);
+    writeAll(data);
+}
+fn writeAll(bytes: []const u8) void {
+    var left = bytes;
+    while (left.len != 0) {
+        const n = linux.write(1, left.ptr, left.len);
+        if (n == 0 or n > left.len) linux.exit_group(2);
+        left = left[n..];
+    }
+}
+fn readAll(bytes: []u8) void {
+    var left = bytes;
+    while (left.len != 0) {
+        const n = linux.read(0, left.ptr, left.len);
+        if (n == 0 or n > left.len) linux.exit_group(2);
+        left = left[n..];
+    }
+}
+export fn bc_read(path: abi.RocStr) abi.WorkspaceReadResult {
+    defer path.decref(&host);
+    send('R', path.asSlice());
+    var header: [5]u8 = undefined;
+    readAll(&header);
+    const n = std.mem.readInt(u32, header[1..5], .big);
+    var buf: [65536]u8 = undefined;
+    if (n > buf.len) linux.exit_group(2);
+    readAll(buf[0..n]);
+    const value = abi.RocStr.fromSlice(buf[0..n], &host);
+    return switch (header[0]) {
+        'O' => .{ .tag = .Ok, .payload = .{ .ok = value } },
+        'E' => .{ .tag = .Err, .payload = .{ .err = value } },
+        else => unreachable,
+    };
+}
+export fn roc_alloc(n: usize, alignment: usize) *anyopaque {
+    return host.roc_alloc(&host, n, alignment);
+}
+export fn roc_dealloc(p: *anyopaque, alignment: usize) void {
+    host.roc_dealloc(&host, p, alignment);
+}
+export fn roc_realloc(p: *anyopaque, n: usize, alignment: usize) *anyopaque {
+    return host.roc_realloc(&host, p, n, alignment);
+}
+export fn roc_crashed(_: [*]const u8, _: usize) noreturn {
+    linux.exit_group(3);
+}
+export fn roc_expect_failed(_: [*]const u8, _: usize) void {
+    linux.exit_group(3);
+}
+export fn roc_dbg(_: [*]const u8, _: usize) void {}

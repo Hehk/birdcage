@@ -32,11 +32,13 @@ pub fn build(b: *std.Build) void {
 
     const link = b.addSystemCommand(&.{envOr(b, "CC", "cc")});
     link.addFileArg(host.getEmittedBin());
-    link.addFileArg(b.path("build/libserver.a"));
+    const fixture = b.option(bool, "worker-test", "Link the offline worker fixture") orelse false;
+    link.addFileArg(b.path(if (fixture) "build/libworker-test.a" else "build/libserver.a"));
     link.addArgs(pkgFlags(b, pkg_config, "--libs"));
     link.addArgs(&.{ "-no-pie", "-Wl,-z,noexecstack", "-lm", "-o" });
-    const server = link.addOutputFileArg("birdcage-server");
-    const install = b.addInstallFileWithDir(server, .prefix, "birdcage-server");
+    const name = if (fixture) "worker-test" else "birdcage-server";
+    const server = link.addOutputFileArg(name);
+    const install = b.addInstallFileWithDir(server, .prefix, name);
     b.getInstallStep().dependOn(&install.step);
 }
 

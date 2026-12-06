@@ -17,6 +17,8 @@
 !.env.example
 /.dev/
 
+__pycache__/
+
 # Editor and OS files
 *.swp
 *.swo

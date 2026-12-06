@@ -44,6 +44,8 @@
       pkgs.mkShell {
         packages = with pkgs; [
           smolvm
+          bubblewrap
+          python3
           zig
           pkg-config
           sqlite

@@ -15,6 +15,19 @@ main! = |_args| {
 		Path.rename!("build/glue/roc_platform_abi.zig", "build/roc_platform_abi.zig")?
 	}
 
+	guest = sources!("codemode-platform")?
+	guest_glue = "build/codemode/roc_platform_abi.zig"
+	Path.create_all!("build/codemode")?
+	if stale!(guest_glue, common.concat(guest).append(".tools/roc/ZigGlue.roc"))? {
+		Cmd.call!(".tools/roc/roc", ["glue", ".tools/roc/ZigGlue.roc", "build/codemode", "codemode-platform/main.roc"])?
+	}
+	if stale!("build/codemode/host.o", common.concat([guest_glue, "codemode-platform/host.zig"]))? {
+		Cmd.call!("zig", ["build-obj", "-target", "x86_64-freestanding", "-O", "ReleaseSmall", "-fcompiler-rt", "--dep", "abi", "-Mroot=codemode-platform/host.zig", "-Mabi=build/codemode/roc_platform_abi.zig", "-femit-bin=build/codemode/host.o"])?
+	}
+	if stale!("build/codemode/compile", common.append("codemode-platform/compile.c"))? {
+		Cmd.call!("zig", ["cc", "-static", "-target", "x86_64-linux-musl", "-Os", "codemode-platform/compile.c", "-o", "build/codemode/compile"])?
+	}
+
 	inputs = common.concat(platform_sources).concat(sources!("src")?)
 	if stale!("build/libserver.a", inputs)? {
 		Stdout.line!("Compiling webserver")?
