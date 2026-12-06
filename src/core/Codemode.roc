@@ -7,6 +7,7 @@ import CodemodeToolsGen
 import OpenAI
 
 Codemode := [].{
+	definition : { type : Str, name : Str, strict : Bool, description : Str, parameters : { type : Str, properties : { source : { type : Str } }, required : List(Str), additionalProperties : Bool } }
 	definition = {
 		type: "function",
 		name: "codemode",
@@ -39,6 +40,13 @@ Codemode := [].{
 		Runner.close!(handle)
 		result
 	}
+}
+
+expect {
+	encoded = Json.to_str([Codemode.definition])
+	decoded : Try(List({ name : Str, strict : Bool, parameters : { additionalProperties : Bool } }), _)
+	decoded = Json.parse(encoded)
+	decoded == Ok([{ name: "codemode", strict: True, parameters: { additionalProperties: False } }])
 }
 
 Wire : { ok ?: Str, err ?: Str }
