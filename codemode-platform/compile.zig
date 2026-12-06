@@ -13,8 +13,8 @@ pub fn main(init: std.process.Init) !u8 {
     const io = init.io;
     try std.posix.setrlimit(.NPROC, .{ .cur = 64, .max = 64 });
     if (!try command(io, &.{
-        "/roc",              "build",                  "--jobs=1", "--no-cache", "--opt=dev",
-        "--target=x64glibc", "--output=/tmp/script.a", "/app.roc",
+        "/roc",              "build",                  "--jobs=1",      "--no-cache", "--opt=dev",
+        "--target=x64glibc", "--output=/tmp/script.a", "/codemode.roc",
     })) return 2;
     if (!try command(io, &.{
         "/zig",    "ld.lld",        "--threads=1", "-static",    "-z", "noexecstack",

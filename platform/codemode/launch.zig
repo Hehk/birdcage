@@ -25,7 +25,7 @@ pub fn main(init: std.process.Init) !void {
         for ([_][2][]const u8{
             .{ ".tools/roc/roc", "/roc" },                             .{ try executable(init, "zig"), "/zig" },
             .{ "build/codemode/compile", "/compile" },                 .{ "build/codemode/host.o", "/host.o" },
-            .{ args[3], "/app.roc" },                                  .{ "codemode-platform/main.roc", "/platform/main.roc" },
+            .{ args[3], "/codemode.roc" },                             .{ "codemode-platform/main.roc", "/platform/main.roc" },
             .{ "codemode-platform/Tools.roc", "/platform/Tools.roc" }, .{ "codemode-platform/Request.roc", "/platform/Request.roc" },
         }) |pair| try argv.appendSlice(a, &.{ "--ro-bind", pair[0], pair[1] });
         try argv.appendSlice(a, &.{ "--remount-ro", "/", "/compile" });

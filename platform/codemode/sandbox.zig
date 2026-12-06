@@ -14,8 +14,8 @@ pub fn start(guest: []const u8) !std.process.Child {
 }
 
 pub fn compile(a: std.mem.Allocator, dir: std.Io.Dir, root: []const u8, source: []const u8) !?[]const u8 {
-    const app = try dir.createFile(h.io, "app.roc", .{});
-    defer dir.deleteFile(h.io, "app.roc") catch {};
+    const app = try dir.createFile(h.io, "codemode.roc", .{});
+    defer dir.deleteFile(h.io, "codemode.roc") catch {};
     {
         defer app.close(h.io);
         var writer = std.Io.Writer.Allocating.init(a);
@@ -33,7 +33,7 @@ pub fn compile(a: std.mem.Allocator, dir: std.Io.Dir, root: []const u8, source: 
     const diag = try dir.createFile(h.io, "diagnostic", .{ .read = true });
     defer diag.close(h.io);
     defer dir.deleteFile(h.io, "diagnostic") catch {};
-    const path = try std.fs.path.join(a, &.{ root, "app.roc" });
+    const path = try std.fs.path.join(a, &.{ root, "codemode.roc" });
     var child = try launch("compile", path, .ignore, .{ .file = obj }, .{ .file = diag });
     defer child.kill(h.io);
     switch (try child.wait(h.io)) {

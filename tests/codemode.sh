@@ -112,6 +112,7 @@ read_confinement() {
     done
     invoke bad 'not_a_defined_function(1)'
     grep -q 'compilation failed' "$out"
+    grep -Eq 'codemode\.roc:[0-9]+:[0-9]+' "$out"
 }
 
 replay_mutations() {
