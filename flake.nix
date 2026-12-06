@@ -22,11 +22,10 @@
             cp -r lib $out/lib/zig
           '';
         };
-        workspaceBash = pkgs.callPackage ./platform/codemode/bash.nix {};
       in
       pkgs.mkShell {
+        BIRDCAGE_BASH_TOOLBOX = pkgs.callPackage ./platform/codemode/bash.nix {};
         packages = with pkgs; [
-          workspaceBash
           bubblewrap
           zig
           pkg-config

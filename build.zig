@@ -77,6 +77,13 @@ fn addCodemodeArtifacts(b: *std.Build) void {
                 .link_libc = tool.libc,
             }),
         });
+        if (std.mem.eql(u8, tool.name, "launch")) {
+            const options = b.addOptions();
+            const toolbox = b.graph.environ_map.get("BIRDCAGE_BASH_TOOLBOX") orelse
+                std.process.fatal("BIRDCAGE_BASH_TOOLBOX missing; build in the Nix dev shell", .{});
+            options.addOption([]const u8, "toolbox", toolbox);
+            exe.root_module.addOptions("bash_config", options);
+        }
         const step = b.addInstallFileWithDir(exe.getEmittedBin(), .prefix, b.fmt("codemode/{s}", .{tool.name}));
         b.getInstallStep().dependOn(&step.step);
     }

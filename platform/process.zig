@@ -1,14 +1,12 @@
 const std = @import("std");
 const h = @import("common.zig");
 const T = h.abi.ProcessRunResult;
-fn run(program: []const u8, args: []const h.Str) !h.abi.ProcessRunOk {
+fn run(argv: []const []const u8) !h.abi.ProcessRunOk {
     var arena = std.heap.ArenaAllocator.init(h.A);
     defer arena.deinit();
     const a = arena.allocator();
-    const argv = try a.alloc([]const u8, args.len + 1);
-    for (argv, 0..) |*slot, i| {
-        slot.* = if (i == 0) program else args[i - 1].asSlice();
-        if (std.mem.findScalar(u8, slot.*, 0) != null) return error.EmbeddedNul;
+    for (argv) |arg| {
+        if (std.mem.findScalar(u8, arg, 0) != null) return error.EmbeddedNul;
     }
     const fds = try std.Io.Uring.pipe2(.{ .CLOEXEC = true });
     const reader: std.Io.File = .{
@@ -70,7 +68,21 @@ fn run(program: []const u8, args: []const h.Str) !h.abi.ProcessRunOk {
 export fn roc_process_run(p: h.Str, args: h.Strings) T {
     defer p.decref(&h.host);
     defer h.abi.decrefListOfStr(args, &h.host);
-    const result = run(p.asSlice(), args.items()) catch |e|
+    const argv = h.A.alloc([]const u8, args.items().len + 1) catch return h.fail(T, h.str("OutOfMemory"));
+    defer h.A.free(argv);
+    argv[0] = p.asSlice();
+    for (args.items(), argv[1..]) |arg, *slot| slot.* = arg.asSlice();
+    const result = run(argv) catch |e|
+        return h.fail(T, h.str(@errorName(e)));
+    return h.ok(T, result);
+}
+
+export fn roc_workspace_bash(directory: h.Str, command: h.Str) T {
+    defer directory.decref(&h.host);
+    defer command.decref(&h.host);
+    var buf: [32]u8 = undefined;
+    const parent = std.fmt.bufPrint(&buf, "{d}", .{std.os.linux.getpid()}) catch unreachable;
+    const result = run(&.{ "build/codemode/launch", "bash", parent, directory.asSlice(), command.asSlice() }) catch |e|
         return h.fail(T, h.str(@errorName(e)));
     return h.ok(T, result);
 }

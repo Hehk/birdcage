@@ -51,6 +51,7 @@ platform "birdcage"
 		"roc_task_run": Task.run_boxed!,
 		"roc_task_sleep": Task.sleep!,
 		"roc_task_start": Task.start!,
+		"roc_workspace_bash": Process.workspace_bash!,
 	}
 	targets: {
 		x64glibc: {

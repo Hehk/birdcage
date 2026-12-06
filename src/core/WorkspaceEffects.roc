@@ -41,7 +41,7 @@ WorkspaceEffects := [].{
 bash! : Str, Str => Try(Str, Str)
 bash! = |workspace, command| {
 	directory = File.directory_path!(workspace).map_err(|e| e.detail)?
-	{ status, output, truncated } = Process.run!("birdcage-workspace-bash", [directory, command])?
+	{ status, output, truncated } = Process.workspace_bash!(directory, command)?
 	suffix = if truncated {
 		"\n[output truncated]"
 	} else {
