@@ -5,11 +5,7 @@ import Storage
 Session := [].{
 
 	Message : Storage.Message
-	Conversation : { id : Str, workspace : Str, messages : List(Message) }
-	ToolCall : { call_id : Str, name : Str, arguments : Str }
-	ToolResult : { call_id : Str, name : Str, output : Str }
-	ToolRecord : [Call(ToolCall), Result(ToolResult)]
-
+	Conversation : { workspace : Str, messages : List(Message) }
 	is_session_id : Str -> Bool
 	is_session_id = valid_session_id
 
@@ -27,28 +23,7 @@ Session := [].{
 		}
 		history = storage.load_messages!(id).map_err(|error| ReadSessionFailed(error))?
 		workspace = ensure_workspace!(storage.sessions_directory(), id).map_err(|error| CreateWorkspaceFailed(error))?
-		Ok({ id, workspace, messages: history })
-	}
-
-	append_reply! : Storage, Str, Str, Str => Try({}, [InvalidSessionId, AppendReplyFailed(Storage.Error)])
-	append_reply! = |storage, id, turn, reply| {
-		if !is_session_id(id) {
-			return Err(InvalidSessionId)
-		}
-		storage.append_event!(id, turn, Assistant(reply)).map_err(|error| AppendReplyFailed(error))
-	}
-
-	append_tool_record! : Storage, Str, Str, ToolRecord => Try({}, [InvalidSessionId, AppendToolRecordFailed(Storage.Error)])
-	append_tool_record! = |storage, id, turn, record| {
-		if !is_session_id(id) {
-			return Err(InvalidSessionId)
-		}
-		event : Storage.Event
-		event = match record {
-			Call({ name, call_id, arguments }) => ToolCall({ tool: name, call_id, arguments })
-			Result({ name, call_id, output }) => ToolResult({ tool: name, call_id, content: output })
-		}
-		storage.append_event!(id, turn, event).map_err(|error| AppendToolRecordFailed(error))
+		Ok({ workspace, messages: history })
 	}
 
 }

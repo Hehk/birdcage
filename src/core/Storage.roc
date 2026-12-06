@@ -135,22 +135,6 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 		),
 	)
 
-	take_corrections! : Storage, Str, Str => Try(List(Str), Error)
-	take_corrections! = |Storage.{ db, .. }, session, turn| {
-		args = [session, turn]
-		# The common case is read-only; re-read under the write transaction before consuming.
-		waiting = query!(db, pending_corrections_sql, args)?
-		if waiting.is_empty() {
-			return Ok([])
-		}
-		transaction!(
-			db,
-			|| {
-				take_pending_corrections!(db, session, turn)
-			},
-		)
-	}
-
 	try_finish_turn! : Storage, Str, Str, Str, Str => Try(Bool, Error)
 	try_finish_turn! = |Storage.{ db, .. }, session, turn, answer, update| transaction!(
 		db,
@@ -168,12 +152,6 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 
 	record_turn_update! : Storage, Str, Str, Str => Try({}, Error)
 	record_turn_update! = |Storage.{ db, .. }, turn, answer, update| transaction!(db, || insert_turn_update!(db, turn, answer, update))
-
-	append_event! : Storage, Str, Str, Event => Try({}, Error)
-	append_event! = |Storage.{ db, .. }, id, turn, event| transaction!(
-		db,
-		|| append_in_turn!(db, id, turn, event),
-	)
 
 	load_messages! : Storage, Str => Try(List(Message), Error)
 	load_messages! = |Storage.{ db, .. }, id| {

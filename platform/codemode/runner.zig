@@ -11,7 +11,6 @@ const Run = struct {
     log: std.Io.File,
     end: usize,
     guest: []u8,
-    fingerprint: ?[64]u8 = null,
 };
 fn hash(data: []const u8) [64]u8 {
     var bytes: [32]u8 = undefined;
@@ -50,7 +49,12 @@ fn append(run: *Run, record: []const u8) !void {
     run.end += record.len + 1;
 }
 
-fn header(a: std.mem.Allocator, run: *Run, dir: std.Io.Dir, root: []const u8, body: []const u8, digest: []const u8, saved: []const u8) ![]const u8 {
+const Preparation = union(enum) {
+    ready: struct { fingerprint: [64]u8, records: []const u8 },
+    compile_error: []const u8,
+};
+
+fn header(a: std.mem.Allocator, run: *Run, dir: std.Io.Dir, root: []const u8, body: []const u8, digest: []const u8, saved: []const u8) !Preparation {
     const nl = std.mem.indexOfScalar(u8, saved, '\n');
     const rest = if (nl) |n| saved[n + 1 ..] else "";
     const Header = struct { v: u32, source: []const u8, artifact: ?[]const u8 = null, compile_error: ?[]const u8 = null };
@@ -65,15 +69,13 @@ fn header(a: std.mem.Allocator, run: *Run, dir: std.Io.Dir, root: []const u8, bo
     };
     if (entry.v != 1 or !std.mem.eql(u8, entry.source, digest)) return error.InvalidHeader;
     if (entry.compile_error) |detail| {
-        if (entry.artifact != null or rest.len != 0 or detail.len > @import("guest_pipe").value_limit) return error.InvalidHeader;
-        return std.json.Stringify.valueAlloc(a, .{ .finish = .{ .err = detail } }, .{});
+        if (entry.artifact != null or rest.len != 0 or detail.len > guest_pipe.value_limit or !std.unicode.utf8ValidateSlice(detail)) return error.InvalidHeader;
+        return .{ .compile_error = detail };
     }
     const fingerprint = entry.artifact orelse return error.InvalidHeader;
     if (fingerprint.len != 64) return error.InvalidHeader;
-    run.fingerprint = fingerprint[0..64].*;
-    if (rest.len == 0) return "";
     if (rest.len == 1) return error.InvalidJournal;
-    return rest[0 .. rest.len - 1]; // strip the framing newline, not empty records
+    return .{ .ready = .{ .fingerprint = fingerprint[0..64].*, .records = if (rest.len == 0) "" else rest[0 .. rest.len - 1] } };
 }
 
 fn execute(a: std.mem.Allocator, workspace: []const u8, identity: []const u8, body: []const u8) ![]const u8 {
@@ -104,7 +106,11 @@ fn execute(a: std.mem.Allocator, workspace: []const u8, identity: []const u8, bo
     try log.sync(io);
     if (!std.unicode.utf8ValidateSlice(data[0..end])) return error.InvalidJournal;
     var run: Run = .{ .log = log, .end = end, .guest = try std.fs.path.join(a, &.{ root, "guest" }) };
-    const records = try header(a, &run, dir, root, body, &digest, data[0..end]);
+    const ready = switch (try header(a, &run, dir, root, body, &digest, data[0..end])) {
+        .compile_error => |detail| return display(a, .{ .err = detail }),
+        .ready => |artifact| artifact,
+    };
+    const records = ready.records;
     var history: std.ArrayList(Outcome) = .empty;
     if (records.len != 0) {
         var lines = std.mem.splitScalar(u8, records, '\n');
@@ -122,8 +128,7 @@ fn execute(a: std.mem.Allocator, workspace: []const u8, identity: []const u8, bo
             }
         }
     }
-    const fingerprint = run.fingerprint orelse return error.NoArtifact;
-    if (!std.mem.eql(u8, &fingerprint, &try artifactHash(run.guest))) return error.ArtifactChanged;
+    if (!std.mem.eql(u8, &ready.fingerprint, &try artifactHash(run.guest))) return error.ArtifactChanged;
     var child = try sandbox.start(run.guest);
     defer child.kill(io);
     var cursor: usize = 0;

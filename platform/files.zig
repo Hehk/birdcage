@@ -1,9 +1,7 @@
 const std = @import("std");
 const h = @import("common.zig");
 const c = @import("native");
-const Unit = h.abi.FileAppendResult;
-const Text = h.abi.FileReadResult;
-const Names = h.abi.FileList_filesResult;
+const Unit = h.abi.FileCreate_dir_allResult;
 const dir_flags = c.O_RDONLY | c.O_DIRECTORY | c.O_CLOEXEC;
 // A deferred close can yield before reporting an error. Save errno on stack.
 fn checked(err: *c_int, n: anytype) !@TypeOf(n) {
@@ -15,7 +13,7 @@ fn checked(err: *c_int, n: anytype) !@TypeOf(n) {
 }
 fn failed(err: *c_int, comptime T: type, e: anyerror) T {
     const code = if (e == error.Syscall) err.* else 0;
-    const kind: @FieldType(h.abi.FileAppendErr, "kind") = switch (code) {
+    const kind: @FieldType(h.abi.FileCreate_dir_allErr, "kind") = switch (code) {
         c.ENOENT => .not_found,
         c.EACCES, c.EPERM => .permission_denied,
         c.EEXIST => .already_exists,
@@ -30,7 +28,7 @@ fn failed(err: *c_int, comptime T: type, e: anyerror) T {
             else => .other,
         },
     };
-    return h.fail(T, h.abi.FileAppendErr{
+    return h.fail(T, h.abi.FileCreate_dir_allErr{
         .kind = kind,
         .os_code = if (code != 0)
             .{ .tag = .OsCode, .payload = .{ .os_code = code } }
@@ -54,46 +52,6 @@ fn open(
         .flags = .{ .nonblocking = false },
         .handle = try checked(err, c.open(z, flags | c.O_CLOEXEC, mode)),
     };
-}
-fn readFile(f: std.Io.File, max: usize) !h.Str {
-    var buffer: [4096]u8 = undefined;
-    var reader = f.readerStreaming(h.io, &buffer);
-    const bytes = try reader.interface.allocRemaining(h.A, .limited(max));
-    defer h.A.free(bytes);
-    if (!std.unicode.utf8ValidateSlice(bytes)) return error.InvalidUtf8;
-    return h.str(bytes);
-}
-export fn roc_file_read(p: h.Str) Text {
-    var errno_value: c_int = 0;
-    const err = &errno_value;
-    defer p.decref(&h.host);
-    const f = open(err, p.asSlice(), c.O_RDONLY, 0) catch |e|
-        return failed(err, Text, e);
-    defer f.close(h.io);
-    const content = readFile(f, std.math.maxInt(usize)) catch |e|
-        return failed(err, Text, e);
-    return h.ok(Text, content);
-}
-fn write(p: h.Str, s: h.Str, flags: c_int, mode: c_uint) Unit {
-    var errno_value: c_int = 0;
-    const err = &errno_value;
-    defer p.decref(&h.host);
-    defer s.decref(&h.host);
-    const f = open(err, p.asSlice(), flags | c.O_WRONLY, mode) catch |e|
-        return failed(err, Unit, e);
-    defer f.close(h.io);
-    f.writeStreamingAll(h.io, s.asSlice()) catch |e|
-        return failed(err, Unit, e);
-    return h.ok(Unit, .{});
-}
-export fn roc_file_write(p: h.Str, s: h.Str) Unit {
-    return write(p, s, c.O_CREAT | c.O_TRUNC, 0o666);
-}
-export fn roc_file_create_new(p: h.Str, s: h.Str) Unit {
-    return write(p, s, c.O_CREAT | c.O_EXCL, 0o600);
-}
-export fn roc_file_append(p: h.Str, s: h.Str) Unit {
-    return write(p, s, c.O_APPEND, 0);
 }
 fn mkdirs(err: *c_int, path: []const u8) !void {
     var it = std.mem.tokenizeScalar(u8, path, '/');
@@ -129,34 +87,4 @@ export fn roc_file_lock_until_exit(p: h.Str) Unit {
     };
     // Keep the descriptor open until exit. Never unlink the lock file.
     return h.ok(Unit, .{});
-}
-fn list(err: *c_int, path: []const u8, kind: std.Io.File.Kind) !h.Strings {
-    const f = try open(err, path, dir_flags, 0);
-    defer f.close(h.io);
-    const d: std.Io.Dir = .{ .handle = f.handle };
-    var it = d.iterate();
-    var names: std.ArrayList(h.Str) = .empty;
-    defer names.deinit(h.A);
-    errdefer for (names.items) |s| s.decref(&h.host);
-    while (try it.next(h.io)) |entry| {
-        if (entry.kind == kind and std.unicode.utf8ValidateSlice(entry.name)) {
-            try names.ensureUnusedCapacity(h.A, 1);
-            names.appendAssumeCapacity(h.str(entry.name));
-        }
-    }
-    return h.Strings.fromSlice(names.items, &h.host);
-}
-fn entries(p: h.Str, kind: std.Io.File.Kind) Names {
-    var errno_value: c_int = 0;
-    const err = &errno_value;
-    defer p.decref(&h.host);
-    const names = list(err, p.asSlice(), kind) catch |e|
-        return failed(err, Names, e);
-    return h.ok(Names, names);
-}
-export fn roc_file_list_files(p: h.Str) Names {
-    return entries(p, .file);
-}
-export fn roc_file_list_directories(p: h.Str) Names {
-    return entries(p, .directory);
 }
