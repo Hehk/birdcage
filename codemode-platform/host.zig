@@ -41,8 +41,8 @@ fn readAll(bytes: []u8) void {
         left = left[n..];
     }
 }
-export fn bc_read(path: abi.RocStr) abi.WorkspaceReadResult {
-    return request(abi.WorkspaceReadResult, 'R', path);
+export fn bc_read(path: abi.RocStr) abi.ToolsReadResult {
+    return request(abi.ToolsReadResult, 'R', path);
 }
 export fn bc_call(args: abi.RocStr) abi.RequestCallResult {
     return request(abi.RequestCallResult, 'C', args);

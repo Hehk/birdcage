@@ -20,7 +20,7 @@ pub fn compile(a: std.mem.Allocator, dir: std.Io.Dir, root: []const u8, source: 
     {
         defer app.close(h.io);
         var writer = std.Io.Writer.Allocating.init(a);
-        try writer.writer.writeAll("app [main!] { pf: platform \"platform/main.roc\" }\nimport pf.Workspace\nmain! = |_input| {\n");
+        try writer.writer.writeAll("app [main!] { pf: platform \"platform/main.roc\" }\nimport pf.Tools\nmain! = |_input| {\n");
         var lines = std.mem.splitScalar(u8, source, '\n');
         while (lines.next()) |line| try writer.writer.print("    {s}\n", .{line});
         try writer.writer.writeAll("}\n");

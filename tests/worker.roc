@@ -13,6 +13,10 @@ session = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
 
 main! = |args| {
 	match args {
+		["description"] => {
+			Stdout.line!(Codemode.definition.description)
+			0
+		}
 		[mode, workspace, identity, body] => match fixture!(mode, workspace, identity, body) {
 			Ok(value) => {
 				Stdout.line!(value)
@@ -77,7 +81,7 @@ work! = |mode, dir| {
 		model: |input| if mode == "start" {
 			Ok([
 				Reasoning({ id: "r", encrypted_content: "opaque", summary: [] }),
-				ToolCall({ call_id: "c", name: "codemode", arguments: Json.to_str({ source: "Workspace.read!(\"index.txt\")" }) }),
+				ToolCall({ call_id: "c", name: "codemode", arguments: Json.to_str({ source: "Tools.read!(\"index.txt\")" }) }),
 			])
 		} else {
 			match input {

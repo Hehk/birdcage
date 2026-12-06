@@ -38,7 +38,7 @@ lose_last_records() {
 }
 
 crash_before_reply() {
-    local body=$'path = Workspace.read!("index.txt")?\nWorkspace.read!(path.trim())' log
+    local body=$'path = Tools.read!("index.txt")?\nTools.read!(path.trim())' log
     printf ' second.txt ' > "$ws/index.txt"
     printf old > "$ws/second.txt"
     build/worker-test stop-before-reply "$ws" 1 "$body" & pid=$!
@@ -62,7 +62,7 @@ crash_before_reply() {
 }
 
 recorded_error() {
-    local body=$'_ = Workspace.read!("x")?\nWorkspace.read!("x")'
+    local body=$'_ = Tools.read!("x")?\nTools.read!("x")'
     invoke twice "$body" sequence
     grep -Fxq 'Error: gone' "$out"
     lose_last_records 1
@@ -75,7 +75,7 @@ read_confinement() {
     printf outside > "$dir/secret"
     ln -s "$dir/secret" "$ws/link"
     for path in link ../secret . /etc/passwd; do
-        invoke "$path" "Workspace.read!(\"$path\")" live
+        invoke "$path" "Tools.read!(\"$path\")" live
         grep -q '^Error: ' "$out"
     done
     invoke bad 'not_a_defined_function(1)'
@@ -83,7 +83,7 @@ read_confinement() {
 }
 
 replay_mutations() {
-    local body=$'_ = Workspace.write!("x", "old")?\n_ = Workspace.edit!("x", "old", "new")?\nWorkspace.read!("x")'
+    local body=$'_ = Tools.write!("x", "old")?\n_ = Tools.edit!("x", "old", "new")?\nTools.read!("x")'
     invoke mutations "$body" live
     grep -Fxq new "$out"
     lose_last_records 2
@@ -96,14 +96,14 @@ mutation_confinement() {
     printf original > "$dir/secret"
     ln -s "$dir/secret" "$ws/link"
     for path in link ../secret "$dir/secret"; do
-        invoke "write:$path" "Workspace.write!(\"$path\", \"replaced\")" live
+        invoke "write:$path" "Tools.write!(\"$path\", \"replaced\")" live
         grep -q '^Error: ' "$out"
-        invoke "edit:$path" "Workspace.edit!(\"$path\", \"original\", \"changed\")" live
+        invoke "edit:$path" "Tools.edit!(\"$path\", \"original\", \"changed\")" live
         grep -q '^Error: ' "$out"
     done
     cmp <(printf original) "$dir/secret"
     printf 'repeat repeat' > "$ws/x"
-    invoke edit 'Workspace.edit!("x", "repeat", "x")' live
+    invoke edit 'Tools.edit!("x", "repeat", "x")' live
     grep -q 'more than once' "$out"
     cmp <(printf 'repeat repeat') "$ws/x"
 }
@@ -111,7 +111,7 @@ mutation_confinement() {
 bash_confinement() {
     printf outside > "$dir/secret"
     ln -s "$dir/secret" "$ws/link"
-    local body='Workspace.bash!("set -eu; test \"$PWD\" = /workspace; test ! -e link; test ! -e ../runs; test ! -v BIRDCAGE_TEST_SECRET; printf x >> count; cat count; echo stderr >&2; readlink /proc/self/ns/net; exit 7")'
+    local body='Tools.bash!("set -eu; test \"$PWD\" = /workspace; test ! -e link; test ! -e ../runs; test ! -v BIRDCAGE_TEST_SECRET; printf x >> count; cat count; echo stderr >&2; readlink /proc/self/ns/net; exit 7")'
     BIRDCAGE_TEST_SECRET=private invoke shell "$body" live
     grep -Fxq 'exit status: 7' "$out"
     grep -Fxq xstderr "$out"
@@ -125,7 +125,7 @@ bash_confinement() {
 }
 
 bash_parent_death() {
-    build/worker-test live "$ws" shell 'Workspace.bash!("(sleep 1; touch survived) & touch ready; wait")' & pid=$!
+    build/worker-test live "$ws" shell 'Tools.bash!("(sleep 1; touch survived) & touch ready; wait")' & pid=$!
     await_file "$ws/ready"
     stop_worker
     sleep 1.2
@@ -134,7 +134,7 @@ bash_parent_death() {
 
 runaway_guest() {
     printf go > "$ws/count"
-    expect_failure loop $'n = Workspace.read!("count")?\nvar $i : U64\nvar $i = 0\nwhile n == "go" {\n    $i = $i + 1\n}\nOk($i.to_str())'
+    expect_failure loop $'n = Tools.read!("count")?\nvar $i : U64\nvar $i = 0\nwhile n == "go" {\n    $i = $i + 1\n}\nOk($i.to_str())'
     invoke other 'Ok("alive")'
     grep -Fxq alive "$out"
 }
@@ -161,7 +161,12 @@ turn_finished|'recovered answer'
 EXPECTED
 }
 
-for test in crash_before_reply recorded_error read_confinement replay_mutations mutation_confinement bash_confinement bash_parent_death runaway_guest parent_restart; do
+description() {
+    build/worker-test description > "$out"
+    { printf '%s\n\n%s\n' 'Write only the body of Roc main! in source. Birdcage supplies the app, platform, imports and braces. No Markdown fences. Your platform' '```roc'; cat codemode-platform/Tools.roc; printf '%s\n' '```'; } | cmp - "$out"
+}
+
+for test in description crash_before_reply recorded_error read_confinement replay_mutations mutation_confinement bash_confinement bash_parent_death runaway_guest parent_restart; do
     echo "codemode: $test"
     dir="$root/$test"; ws="$dir/workspace"; out="$dir/output"
     mkdir -p "$ws"

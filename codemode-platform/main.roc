@@ -2,10 +2,10 @@ platform "codemode-platform"
 	requires {
 		main! : {} => Try(Str, Str)
 	}
-	exposes [Workspace]
+	exposes [Tools]
 	packages {}
 	provides { "roc_script": run! }
-	hosted { "bc_call": Request.call!, "bc_read": Workspace.read! }
+	hosted { "bc_call": Request.call!, "bc_read": Tools.read! }
 	targets: {
 		x64glibc: {
 			inputs: [app],
@@ -13,7 +13,7 @@ platform "codemode-platform"
 		},
 	}
 
-import Workspace
+import Tools
 import Request
 
 run! : {} => Try(Str, Str)
