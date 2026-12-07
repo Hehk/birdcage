@@ -91,8 +91,8 @@ process! = |storage, openai_api_key, id| match Core.process_message!(storage, op
 	Err(detail) => Stderr.line!("Message ${id}: ${detail}")
 }
 
-startup_recovery! = |storage| {
-	Core.fail_interrupted_turns!(storage)?
+startup_recovery! = |storage, openai_api_key| {
+	Core.recover_interrupted_turns!(storage, openai_api_key)?
 	Core.recoverable_sources!(storage)
 }
 
@@ -112,7 +112,7 @@ main! = |_args| {
 			return 1
 		}
 	}
-	pending = match startup_recovery!(storage) {
+	pending = match startup_recovery!(storage, openai_api_key) {
 		Ok(ids) => ids
 		Err(detail) => {
 			Stderr.line!(detail)

@@ -5,6 +5,5 @@ import pf.Cmd
 main! = |_args| {
 	Cmd.call!(".tools/roc/roc", ["test", "src/core/main.roc"])?
 	Cmd.call!(".tools/roc/roc", ["test", "src/webserver/main.roc"])?
-	Cmd.call!("timeout", ["60", "zig", "test", "-lc", "platform/scheduler_test.zig"])?
-	Ok({})
+	Cmd.call!("timeout", ["60", "zig", "test", "-lc", "platform/scheduler_test.zig"])
 }

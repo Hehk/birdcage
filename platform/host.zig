@@ -6,7 +6,7 @@ const abi = h.abi;
 comptime {
     _ = @import("sqlite.zig");
     _ = @import("files.zig");
-    _ = @import("process.zig");
+    _ = @import("invoke_runner.zig");
     _ = @import("http.zig");
     _ = @import("listener.zig");
 }

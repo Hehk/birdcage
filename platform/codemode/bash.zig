@@ -1,40 +1,34 @@
 const std = @import("std");
-const h = @import("common.zig");
-const T = h.abi.ProcessRunResult;
-fn run(program: []const u8, args: []const h.Str) !h.abi.ProcessRunOk {
-    var arena = std.heap.ArenaAllocator.init(h.A);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const argv = try a.alloc([]const u8, args.len + 1);
-    for (argv, 0..) |*slot, i| {
-        slot.* = if (i == 0) program else args[i - 1].asSlice();
-        if (std.mem.findScalar(u8, slot.*, 0) != null) return error.EmbeddedNul;
-    }
+
+pub fn run(a: std.mem.Allocator, io: std.Io, directory: []const u8, command: []const u8) ![]const u8 {
+    if (std.mem.indexOfScalar(u8, command, 0) != null) return error.EmbeddedNul;
+    var parent_buf: [32]u8 = undefined;
+    const parent = try std.fmt.bufPrint(&parent_buf, "{d}", .{std.os.linux.getpid()});
     const fds = try std.Io.Uring.pipe2(.{ .CLOEXEC = true });
     const reader: std.Io.File = .{
         .handle = fds[0],
         .flags = .{ .nonblocking = false },
     };
-    defer reader.close(h.io);
+    defer reader.close(io);
     var child = blk: {
         const writer: std.Io.File = .{
             .handle = fds[1],
             .flags = .{ .nonblocking = false },
         };
-        defer writer.close(h.io);
-        break :blk try std.process.spawn(h.io, .{
-            .argv = argv,
+        defer writer.close(io);
+        break :blk try std.process.spawn(io, .{
+            .argv = &.{ "build/codemode/launch", "bash", parent, directory, command },
             .stdin = .ignore,
             .stdout = .{ .file = writer },
             .stderr = .{ .file = writer },
         });
     };
-    errdefer child.kill(h.io);
+    errdefer child.kill(io);
     var out: std.ArrayList(u8) = .empty;
     var truncated = false;
     var buf: [8192]u8 = undefined;
     while (true) {
-        const n = reader.readStreaming(h.io, &.{&buf}) catch |e| switch (e) {
+        const n = reader.readStreaming(io, &.{&buf}) catch |e| switch (e) {
             error.EndOfStream => break,
             else => return e,
         };
@@ -43,7 +37,7 @@ fn run(program: []const u8, args: []const h.Str) !h.abi.ProcessRunOk {
         truncated = truncated or keep < n;
         try out.appendSlice(a, buf[0..keep]);
     }
-    const status = switch (try child.wait(h.io)) {
+    const status = switch (try child.wait(io)) {
         .exited => |code| code,
         else => return error.ChildSignaled,
     };
@@ -61,16 +55,5 @@ fn run(program: []const u8, args: []const h.Str) !h.abi.ProcessRunOk {
             tail = tail[1..];
         }
     }
-    return .{
-        .status = status,
-        .output = h.str(utf8.items),
-        .truncated = truncated,
-    };
-}
-export fn roc_process_run(p: h.Str, args: h.Strings) T {
-    defer p.decref(&h.host);
-    defer h.abi.decrefListOfStr(args, &h.host);
-    const result = run(p.asSlice(), args.items()) catch |e|
-        return h.fail(T, h.str(@errorName(e)));
-    return h.ok(T, result);
+    return std.fmt.allocPrint(a, "exit status: {d}\n{s}{s}", .{ status, utf8.items, if (truncated) "\n[output truncated]" else "" });
 }

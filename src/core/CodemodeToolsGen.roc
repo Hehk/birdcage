@@ -1,0 +1,5 @@
+# Generated from codemode-platform/Tools.roc by scripts/build.roc.
+CodemodeToolsGen := [].{
+	tool : Str
+	tool = "# Return Try(Str, Str) from main!. Calls run in order; unfinished effects may repeat after a crash.\nTools := [].{\n\n\t## Read a workspace-relative UTF-8 file (64 KiB maximum).\n\tread! : Str => Try(Str, Str)\n\n\t## Create or replace a UTF-8 file. Its parent directory must exist.\n\t## For multiline content, prefix each line with two backslashes. Example main! body:\n\t## manifest =\n\t##     \\\\{\n\t##     \\\\  \"name\": \"simple-react-todo\",\n\t##     \\\\  \"private\": true,\n\t##     \\\\  \"scripts\": { \"dev\": \"vite\" }\n\t##     \\\\}\n\t## _ = Tools.write!(\"package.json\", manifest)?\n\t## Tools.read!(\"package.json\")\n\twrite! : Str, Str => Try(Str, Str)\n\n\t## Replace exactly one match in a workspace file.\n\tedit! : Str, Str, Str => Try(Str, Str)\n\n\t## Run Bash in the workspace without external network access. Returns status and bounded combined output (30s timeout).\n\tbash! : Str => Try(Str, Str)\n}\n"
+}

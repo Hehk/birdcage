@@ -4,6 +4,7 @@ import RouterAgent
 import Session
 import Storage
 import WorkerAgent
+import Codemode
 
 Core := [].{
 	open_storage! : Str => Try(Storage, Str)
@@ -67,13 +68,23 @@ Core := [].{
 		)
 	}
 
-	fail_interrupted_turns! : Storage => Try({}, Str)
-	fail_interrupted_turns! = |storage| {
-		# TODO: Support explicit resumption from a safe checkpoint without replaying tools.
+	recover_interrupted_turns! : Storage, Str => Try({}, Str)
+	recover_interrupted_turns! = |storage, openai_api_key| {
+		Codemode.retry_cleanups!(storage)
 		turns = storage.interrupted_turns!().map_err(|error| "Could not inspect interrupted turns: ${Storage.error_message(error)}")?
 		for { session_id, turn_id } in turns {
-			failure = "Turn ${turn_id} in session ${session_id} failed because the server was interrupted. It was not retried."
-			storage.record_turn_update!(turn_id, failure, failure).map_err(|error| "Could not mark interrupted turn ${turn_id} as failed: ${Storage.error_message(error)}")?
+			saved = storage.worker_checkpoint!(turn_id).map_err(Storage.error_message)?
+			match saved {
+				[state] => {
+					instruction = storage.opening_for_turn!(session_id, turn_id).map_err(Storage.error_message)?
+					WorkerAgent.resume!(storage, session_id, { turn_id, text: instruction }, state, WorkerAgent.live(openai_api_key), |completion| RouterAgent.completion_update!(openai_api_key, completion))?
+				}
+				[] => {
+					failure = "Turn ${turn_id} in session ${session_id} failed because the server was interrupted. It was not retried."
+					storage.record_turn_update!(turn_id, failure, failure).map_err(|error| "Could not mark interrupted turn ${turn_id} as failed: ${Storage.error_message(error)}")?
+				}
+				_ => return Err("Invalid worker checkpoint count")
+			}
 		}
 		Ok({})
 	}
