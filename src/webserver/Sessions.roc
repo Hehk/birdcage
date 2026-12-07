@@ -125,6 +125,7 @@ event_json = |event| {
 	worker_outcome_event_id: NullableText.from_empty(event.worker_outcome_event_id),
 	tool: NullableText.from_empty(event.tool),
 	call_id: NullableText.from_empty(event.call_id),
+	tool_call_event_id: NullableText.from_empty(event.tool_call_event_id),
 	arguments: NullableText.from_empty(event.arguments),
 	created_at: event.created_at,
 }

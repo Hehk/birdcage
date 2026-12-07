@@ -17,6 +17,7 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 		source_chat_event_id : Str,
 		source_router_event_id : Str,
 		worker_outcome_event_id : Str,
+		tool_call_event_id : Str,
 		tool : Str,
 		call_id : Str,
 		arguments : Str,
@@ -93,11 +94,33 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 
 	worker_checkpoint! = |Storage.{ db, .. }, turn| query!(db, "SELECT state FROM worker_codemode_v1 WHERE turn_id = ?1", [turn])
 
+	# Accepting a response and receiving a correction compete for the same SQLite writer.
+	accept_block! = |Storage.{ db, .. }, session, turn, items, checkpoint| transaction!(
+		db,
+		|| {
+			if !query!(db, pending_corrections_sql, [session, turn])?.is_empty() {
+				return Ok(Superseded)
+			}
+			var $queue = []
+			for item in items {
+				match item {
+					Text(content) => append_in_turn!(db, session, turn, Assistant(content))?
+					Call(call) => {
+						event_id = insert_call!(db, session, turn, call)?
+						$queue = $queue.append({ name: call.name, call_id: call.call_id, arguments: call.arguments, event_id })
+					}
+				}
+			}
+			save_checkpoint!(db, turn, checkpoint($queue))?
+			Ok(Accepted($queue))
+		},
+	)
+
+	# Only needed to finish work queued by older workers that logged calls one at a time.
 	begin_call! = |Storage.{ db, .. }, session, turn, call, checkpoint| transaction!(
 		db,
 		|| {
-			parent = turn_tail!(db, turn)?
-			event = insert_id!(db, "INSERT INTO worker_session_events(session_id,kind,tool,call_id,arguments,turn_id,parent_id,created_at) VALUES (?1,'tool_call',?2,?3,?4,?5,?6,${utc_now_sql}) RETURNING CAST(event_id AS TEXT)", [session, call.name, call.call_id, call.arguments, turn, parent])?
+			event = insert_call!(db, session, turn, call)?
 			save_checkpoint!(db, turn, checkpoint(event))?
 			Ok(event)
 		},
@@ -320,7 +343,7 @@ router_events_sql = Str.join_with(
 	[
 		"SELECT id, CASE WHEN worker_outcome_event_id IS NOT NULL THEN 'worker_update'",
 		"  WHEN source_chat_event_id IS NOT NULL THEN 'router_reply' ELSE role END, content,",
-		"  coalesce(parent_id, ''), '', coalesce(source_chat_event_id, ''), '', coalesce(worker_outcome_event_id, ''), '', '', '', created_at",
+		"  coalesce(parent_id, ''), '', coalesce(source_chat_event_id, ''), '', coalesce(worker_outcome_event_id, ''), '', '', '', created_at, ''",
 		"FROM chat_events WHERE id > ?1 ORDER BY id LIMIT ?2",
 	],
 	"\n",
@@ -331,7 +354,7 @@ worker_events_sql = Str.join_with(
 	[
 		"SELECT event_id, kind, coalesce(content, ''), coalesce(parent_id, ''), coalesce(turn_id, ''),",
 		"  coalesce(source_chat_event_id, ''), coalesce(source_router_event_id, ''), '',",
-		"  coalesce(tool, ''), coalesce(call_id, ''), coalesce(arguments, ''), created_at",
+		"  coalesce(tool, ''), coalesce(call_id, ''), coalesce(arguments, ''), created_at, coalesce(tool_call_event_id, '')",
 		"FROM worker_session_events WHERE session_id = ?1 AND event_id > ?2 ORDER BY event_id LIMIT ?3",
 	],
 	"\n",
@@ -351,7 +374,8 @@ read_audit_event! = |statement| {
 	call_id = column!(statement, 9)?
 	arguments = column!(statement, 10)?
 	created_at = column!(statement, 11)?
-	Ok({ id, kind, content, parent_id, turn_id, source_chat_event_id, source_router_event_id, worker_outcome_event_id, tool, call_id, arguments, created_at })
+	tool_call_event_id = column!(statement, 12)?
+	Ok({ id, kind, content, parent_id, turn_id, source_chat_event_id, source_router_event_id, worker_outcome_event_id, tool_call_event_id, tool, call_id, arguments, created_at })
 }
 
 insert_user_message! : Sqlite.Connection, Str => Try(Str, Storage.Error)
@@ -410,6 +434,11 @@ turn_tail! = |db, turn| insert_id!(
 	[turn],
 )
 
+insert_call! = |db, session, turn, call| {
+	parent = turn_tail!(db, turn)?
+	insert_id!(db, "INSERT INTO worker_session_events(session_id,kind,tool,call_id,arguments,turn_id,parent_id,created_at) VALUES (?1,'tool_call',?2,?3,?4,?5,?6,${utc_now_sql}) RETURNING CAST(event_id AS TEXT)", [session, call.name, call.call_id, call.arguments, turn, parent])
+}
+
 append_in_turn! : Sqlite.Connection, Str, Str, Storage.Event => Try({}, Storage.Error)
 append_in_turn! = |db, id, turn, event| {
 	parent = turn_tail!(db, turn)?
@@ -418,7 +447,7 @@ append_in_turn! = |db, id, turn, event| {
 		ToolResult({ event_id, identity, tool, call_id, content }) => {
 			# Authorize cleanup only in the transaction that commits the result and next checkpoint.
 			_ = insert_id!(db, "UPDATE worker_session_events SET run_identity=?1 WHERE event_id=?2 AND session_id=?3 AND turn_id=?4 AND kind='tool_call' AND tool=?5 AND call_id=?6 AND run_identity IS NULL RETURNING CAST(event_id AS TEXT)", [identity, event_id, id, turn, tool, call_id])?
-			execute!(db, "INSERT INTO worker_session_events (session_id, kind, tool, call_id, content, turn_id, parent_id, created_at) VALUES (?1, 'tool_result', ?2, ?3, ?4, ?5, ?6, ${utc_now_sql})", [id, tool, call_id, content, turn, parent])
+			execute!(db, "INSERT INTO worker_session_events (session_id, kind, tool, call_id, content, turn_id, parent_id, tool_call_event_id, created_at) VALUES (?1, 'tool_result', ?2, ?3, ?4, ?5, ?6, ?7, ${utc_now_sql})", [id, tool, call_id, content, turn, parent, event_id])
 		}
 	}
 }
@@ -597,6 +626,9 @@ initialize! = |db| {
 				execute!(db, "ALTER TABLE chat_events ADD COLUMN parent_id INTEGER REFERENCES chat_events(id)", [])?
 			}
 			worker_columns = query!(db, "SELECT name FROM pragma_table_info('worker_session_events')", [])?
+			if !worker_columns.contains("tool_call_event_id") {
+				execute!(db, "ALTER TABLE worker_session_events ADD COLUMN tool_call_event_id INTEGER REFERENCES worker_session_events(event_id)", [])?
+			}
 			if !worker_columns.contains("run_identity") {
 				execute!(db, "ALTER TABLE worker_session_events ADD COLUMN run_identity TEXT", [])?
 			}
