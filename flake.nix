@@ -24,7 +24,7 @@
         };
       in
       pkgs.mkShell {
-        BIRDCAGE_BASH_TOOLBOX = pkgs.callPackage ./platform/codemode/bash.nix {};
+        BIRDCAGE_BASH_TOOLBOX = pkgs.callPackage ./codemode-platform/bash.nix {};
         packages = with pkgs; [
           bubblewrap
           zig
