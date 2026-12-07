@@ -55,7 +55,7 @@ WorkerAgent := [].{
 					Json.parse(saved).map_err(|_| "Invalid worker checkpoint")?
 				}
 				if saved.is_empty() {
-					save!(storage, id, claimed.turn_id, state, [])?
+					storage.start_worker!(claimed.turn_id, Json.to_str(state)).map_err(Storage.error_message)?
 				}
 				match drive!(storage, id, conversation.workspace, claimed, effects, format_update!, state) {
 					Ok({}) => Ok({})
@@ -181,8 +181,6 @@ refresh! = |storage, id, turn, state| {
 	)
 }
 
-save! = |storage, id, turn, state, events| storage.save_worker!(id, turn, Json.to_str(state), events).map_err(Storage.error_message)
-
 drive! : Storage, Str, Str, Storage.ClaimedInput, WorkerAgent.Effects, (WorkerAgent.Completion => Str), State => Try({}, [WorkerFailed(Str), CheckpointFailed(Str)])
 drive! = |storage, id, workspace, claimed, effects, format_update!, initial| {
 	turn = claimed.turn_id
@@ -205,8 +203,7 @@ drive! = |storage, id, workspace, claimed, effects, format_update!, initial| {
 				} else {
 					{ ..state, calls: rest, input, active: False }
 				}
-				result = ToolResult({ event_id: key.event, identity: key.identity, tool: call.name, call_id: call.call_id, content: output })
-				save!(storage, id, turn, $next, [result]).map_err(|detail| CheckpointFailed(detail))?
+				storage.finish_call!(id, turn, key, call, output, Json.to_str($next)).map_err(|e| CheckpointFailed(Storage.error_message(e)))?
 				Codemode.cleanup!(storage, { session: id, event: key.event, identity: key.identity, arguments: call.arguments })
 			}
 			[] => {

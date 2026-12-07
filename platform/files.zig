@@ -11,7 +11,7 @@ fn checked(err: *c_int, n: anytype) !@TypeOf(n) {
     }
     return n;
 }
-fn failed(err: *c_int, comptime T: type, e: anyerror) T {
+fn failed(err: *c_int, e: anyerror) Unit {
     const code = if (e == error.Syscall) err.* else 0;
     const kind: @FieldType(h.abi.FileCreate_dir_allErr, "kind") = switch (code) {
         c.ENOENT => .not_found,
@@ -21,14 +21,11 @@ fn failed(err: *c_int, comptime T: type, e: anyerror) T {
         c.EINVAL => .invalid_input,
         c.ENOMEM => .out_of_memory,
         else => switch (e) {
-            error.FileNotFound => .not_found,
-            error.AccessDenied => .permission_denied,
-            error.InvalidPath, error.EmbeddedNul => .invalid_input,
-            error.StreamTooLong, error.InvalidUtf8 => .invalid_data,
+            error.EmbeddedNul => .invalid_input,
             else => .other,
         },
     };
-    return h.fail(T, h.abi.FileCreate_dir_allErr{
+    return h.fail(Unit, h.abi.FileCreate_dir_allErr{
         .kind = kind,
         .os_code = if (code != 0)
             .{ .tag = .OsCode, .payload = .{ .os_code = code } }
@@ -71,7 +68,7 @@ export fn roc_file_create_dir_all(p: h.Str) Unit {
     var errno_value: c_int = 0;
     const err = &errno_value;
     defer p.decref(&h.host);
-    mkdirs(err, p.asSlice()) catch |e| return failed(err, Unit, e);
+    mkdirs(err, p.asSlice()) catch |e| return failed(err, e);
     return h.ok(Unit, .{});
 }
 export fn roc_file_lock_until_exit(p: h.Str) Unit {
@@ -80,10 +77,10 @@ export fn roc_file_lock_until_exit(p: h.Str) Unit {
     defer p.decref(&h.host);
     const flags = c.O_CREAT | c.O_RDWR | c.O_NOFOLLOW;
     const f = open(err, p.asSlice(), flags, 0o600) catch |e|
-        return failed(err, Unit, e);
+        return failed(err, e);
     _ = checked(err, c.flock(f.handle, c.LOCK_EX | c.LOCK_NB)) catch |e| {
         f.close(h.io);
-        return failed(err, Unit, e);
+        return failed(err, e);
     };
     // Keep the descriptor open until exit. Never unlink the lock file.
     return h.ok(Unit, .{});
