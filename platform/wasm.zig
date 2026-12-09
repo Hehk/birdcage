@@ -18,10 +18,9 @@ fn compile(source: []const u8) !CompileResult {
     // Separate file-backed stderr avoids a pipe deadlock on large diagnostics.
     const diagnostic: std.Io.File = .{ .handle = @intCast(fd), .flags = .{ .nonblocking = false } };
     defer diagnostic.close(h.io);
-    var buf: [32]u8 = undefined;
-    const parent = try std.fmt.bufPrint(&buf, "{d}", .{linux.getpid()});
+
     var child = try std.process.spawn(h.io, .{
-        .argv = &.{ "build/codemode/launch", "compile_wasm", parent, "build/codemode/compile", "build/codemode/wasm-host.o" },
+        .argv = &.{ "timeout", "--kill-after=2s", "35s", "build/codemode/compile", "build/codemode/wasm-host.o" },
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .{ .file = diagnostic },

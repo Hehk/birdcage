@@ -1,21 +1,36 @@
+//! TODO: Embed the Roc compiler as a library instead of invoking the `roc` CLI.
+//! Pass the generated app and pinned platform sources through the library API
+//! and return Wasm bytes or structured diagnostics to Birdcage. Keep source and
+//! module resolution explicit so compiling a model submission does not inherit
+//! the server's filesystem or network access. Embedding is not itself a sandbox.
 const std = @import("std");
 
-fn command(io: std.Io, argv: []const []const u8) !bool {
+fn command(io: std.Io, dir: std.Io.Dir, env: *const std.process.Environ.Map, argv: []const []const u8) !bool {
     // stdout is reserved for the artifact, never compiler diagnostics.
     var child = try std.process.spawn(io, .{
         .argv = argv,
+        .cwd = .{ .dir = dir },
+        .environ_map = env,
+        .stdin = .ignore,
         .stdout = .{ .file = .stderr() },
     });
     return (try child.wait(io)).success();
 }
 
 pub fn main(init: std.process.Init) !u8 {
-    const io = init.io;
-    try std.posix.setrlimit(.NPROC, .{ .cur = 64, .max = 64 });
-    return compileWasm(io);
+    try std.posix.setrlimit(.CPU, .{ .cur = 25, .max = 25 });
+    try std.posix.setrlimit(.AS, .{ .cur = 1 << 30, .max = 1 << 30 });
+    try std.posix.setrlimit(.FSIZE, .{ .cur = 32 << 20, .max = 32 << 20 });
+    try std.posix.setrlimit(.CORE, .{ .cur = 0, .max = 0 });
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    if (args.len != 2) return error.InvalidArguments;
+    return compileWasm(init, args[1]);
 }
 
-fn compileWasm(io: std.Io) !u8 {
+fn compileWasm(init: std.process.Init, bridge_path: []const u8) !u8 {
+    const io = init.io;
+    const a = init.arena.allocator();
+    const cwd = std.Io.Dir.cwd();
     var body: [16 * 1024 + 1]u8 = undefined;
     var stdin = std.Io.File.stdin().readerStreaming(io, &.{});
     const size = try stdin.interface.readSliceShort(&body);
@@ -24,10 +39,28 @@ fn compileWasm(io: std.Io) !u8 {
         try std.Io.File.stderr().writeStreamingAll(io, "Expected a nonempty UTF-8 main! body of at most 16 KiB\n");
         return 2;
     }
+    const roc = try cwd.realPathFileAlloc(io, ".tools/roc/roc", a);
+    const bridge = try cwd.realPathFileAlloc(io, bridge_path, a);
+    var nonce: [16]u8 = undefined;
+    try io.randomSecure(&nonce);
+    const scratch = try std.fmt.allocPrint(a, "/tmp/birdcage-compile-{x}", .{@as(u128, @bitCast(nonce))});
+    try cwd.createDir(io, scratch, .fromMode(0o700));
+    defer cwd.deleteTree(io, scratch) catch {};
+    const dir = try cwd.openDir(io, scratch, .{});
+    defer dir.close(io);
+    try dir.createDir(io, "platform", .fromMode(0o700));
+    for ([_][]const u8{ "main.roc", "Tools.roc" }) |name| {
+        const input = try std.fs.path.join(a, &.{ "codemode-platform", name });
+        const dest = try std.fs.path.join(a, &.{ "platform", name });
+        try cwd.copyFile(input, dir, dest, io, .{});
+    }
+    var env = std.process.Environ.Map.init(a);
+    try env.put("HOME", scratch);
+    try env.put("TMPDIR", scratch);
     {
-        const app = try std.Io.Dir.cwd().createFile(io, "/tmp/codemode.roc", .{ .exclusive = true });
+        const app = try dir.createFile(io, "codemode.roc", .{ .exclusive = true });
         defer app.close(io);
-        try app.writeStreamingAll(io, "app [main!] { pf: platform \"../platform/main.roc\" }\nimport pf.Tools\nmain! = |_input| {\n");
+        try app.writeStreamingAll(io, "app [main!] { pf: platform \"platform/main.roc\" }\nimport pf.Tools\nmain! = |_input| {\n");
         var lines = std.mem.splitScalar(u8, source, '\n');
         var buffer: [4096]u8 = undefined;
         var writer = app.writerStreaming(io, &buffer);
@@ -35,18 +68,18 @@ fn compileWasm(io: std.Io) !u8 {
         try writer.interface.writeAll("}\n");
         try writer.interface.flush();
     }
-    if (!try command(io, &.{
-        "/roc", "build", "--jobs=1", "--no-cache", "--opt=dev", "--target=wasm32", "--output=/tmp/script.a", "/tmp/codemode.roc",
+    if (!try command(io, dir, &env, &.{
+        roc, "build", "--jobs=1", "--no-cache", "--opt=dev", "--target=wasm32", "--output=script.a", "codemode.roc",
     })) return 2;
-    if (!try command(io, &.{
-        "/zig",    "wasm-ld",       "--threads=1", "--no-entry",      "--export=run", "--export-memory", "--max-memory=4194304",
-        "/host.o", "/tmp/script.a", "-o",          "/tmp/guest.wasm",
+    if (!try command(io, dir, &env, &.{
+        "zig",  "wasm-ld",  "--threads=1", "--no-entry", "--export=run", "--export-memory", "--max-memory=4194304",
+        bridge, "script.a", "-o",          "guest.wasm",
     })) return 1;
-    return emit(io, "/tmp/guest.wasm", 1 << 20);
+    return emit(io, dir, "guest.wasm", 1 << 20);
 }
 
-fn emit(io: std.Io, path: []const u8, limit: u64) !u8 {
-    const guest = try std.Io.Dir.openFileAbsolute(io, path, .{});
+fn emit(io: std.Io, dir: std.Io.Dir, path: []const u8, limit: u64) !u8 {
+    const guest = try dir.openFile(io, path, .{});
     defer guest.close(io);
     if ((try guest.stat(io)).size > limit) {
         try std.Io.File.stderr().writeStreamingAll(io, "Compiled bundle too large\n");

@@ -133,12 +133,12 @@ check_tools! = |directory| {
 	source =
 		\\_ = Tools.write!("note.txt", "before")?
 		\\_ = Tools.edit!("note.txt", "before", "after")?
-		\\Tools.bash!("printf x >> count; cat note.txt; exit 7")
+		\\Tools.bash!("printf x >> count; cat note.txt; printf '!' >&2; exit 7")
 	call = { name: "codemode", call_id: "fixture", arguments: Json.to_str({ source: source }) }
 	first = Codemode.run!(workspace, "1", call)?
 	replay = Codemode.run!(workspace, "1", call)?
 	count = File.read_synced_text!("${workspace}/count", 10).map_err(|error| error.detail)?
-	Ok(first == "exit status: 7\nafter" and replay == first and count == "x")
+	Ok(first == "exit status: 7\nafter!" and replay == first and count == "x")
 }
 
 check_cancel! = |bundle| {

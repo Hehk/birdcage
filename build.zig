@@ -15,7 +15,7 @@ pub fn build(b: *std.Build) void {
     const abi = b.createModule(.{
         .root_source_file = b.path("build/roc_platform_abi.zig"),
     });
-    const helpers = addCodemodeArtifacts(b);
+    const compiler = addCodemodeCompiler(b);
     const wasm_bridge = wasmBridge(b);
     b.getInstallStep().dependOn(&b.addInstallFileWithDir(wasm_bridge, .prefix, "codemode/wasm-host.o").step);
     const wasm_lib = requiredEnv(b, "WASMTIME_LIB");
@@ -40,7 +40,7 @@ pub fn build(b: *std.Build) void {
     const server = linkWithHost(b, pkg_config, wasm_lib, host, b.path("build/libserver.a"), name);
     const install = b.addInstallFileWithDir(server, .prefix, name);
     b.getInstallStep().dependOn(&install.step);
-    addWasmTests(b, wasm_api, wasm_lib, pkg_config, host, wasmFixture(b, helpers, wasm_bridge));
+    addWasmTests(b, wasm_api, wasm_lib, pkg_config, host, wasmFixture(b, compiler, wasm_bridge));
 }
 
 fn linkWithHost(b: *std.Build, pkg_config: []const u8, wasm_lib: []const u8, host: *std.Build.Step.Compile, app: std.Build.LazyPath, name: []const u8) std.Build.LazyPath {
@@ -113,10 +113,9 @@ fn rocArchive(b: *std.Build, app: std.Build.LazyPath, inputs: []const std.Build.
     return archive;
 }
 
-fn wasmFixture(b: *std.Build, helpers: CodemodeHelpers, bridge: std.Build.LazyPath) std.Build.LazyPath {
-    const run = b.addSystemCommand(&.{ "sh", "-c", "\"$1\" compile_wasm \"$$\" \"$2\" \"$3\"; exit $?", "compile-wasm" });
-    run.addArtifactArg(helpers.launch);
-    run.addArtifactArg(helpers.compile);
+fn wasmFixture(b: *std.Build, compiler: *std.Build.Step.Compile, bridge: std.Build.LazyPath) std.Build.LazyPath {
+    const run = b.addSystemCommand(&.{ "timeout", "--kill-after=2s", "35s" });
+    run.addArtifactArg(compiler);
     run.addFileArg(bridge);
     run.addFileInput(b.path("codemode-platform/main.roc"));
     run.addFileInput(b.path("codemode-platform/Tools.roc"));
@@ -145,38 +144,18 @@ fn wasmBridge(b: *std.Build) std.Build.LazyPath {
     return bridge.getEmittedBin();
 }
 
-const CodemodeHelpers = struct { compile: *std.Build.Step.Compile, launch: *std.Build.Step.Compile };
-
-fn addCodemodeArtifacts(b: *std.Build) CodemodeHelpers {
-    const target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .musl });
-    var helpers: CodemodeHelpers = undefined;
-    const Tool = struct { name: []const u8, path: []const u8, libc: bool = false };
-    inline for ([_]Tool{
-        .{ .name = "compile", .path = "codemode-platform/compile.zig" },
-        .{ .name = "launch", .path = "platform/codemode/launch.zig", .libc = true },
-    }) |tool| {
-        const exe = b.addExecutable(.{
-            .name = tool.name,
-            .linkage = .static,
-            .root_module = b.createModule(.{
-                .root_source_file = b.path(tool.path),
-                .target = target,
-                .optimize = .small,
-                .link_libc = tool.libc,
-            }),
-        });
-        if (std.mem.eql(u8, tool.name, "launch")) {
-            const options = b.addOptions();
-            const toolbox = b.graph.environ_map.get("BIRDCAGE_BASH_TOOLBOX") orelse
-                std.process.fatal("BIRDCAGE_BASH_TOOLBOX missing; build in the Nix dev shell", .{});
-            options.addOption([]const u8, "toolbox", toolbox);
-            exe.root_module.addOptions("bash_config", options);
-        }
-        @field(helpers, tool.name) = exe;
-        const step = b.addInstallFileWithDir(exe.getEmittedBin(), .prefix, b.fmt("codemode/{s}", .{tool.name}));
-        b.getInstallStep().dependOn(&step.step);
-    }
-    return helpers;
+fn addCodemodeCompiler(b: *std.Build) *std.Build.Step.Compile {
+    const compiler = b.addExecutable(.{
+        .name = "compile",
+        .linkage = .static,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("codemode-platform/compile.zig"),
+            .target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .musl }),
+            .optimize = .small,
+        }),
+    });
+    b.getInstallStep().dependOn(&b.addInstallFileWithDir(compiler.getEmittedBin(), .prefix, "codemode/compile").step);
+    return compiler;
 }
 
 fn requiredEnv(b: *std.Build, name: []const u8) []const u8 {

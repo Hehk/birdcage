@@ -2,8 +2,8 @@ const std = @import("std");
 
 pub fn run(a: std.mem.Allocator, io: std.Io, directory: []const u8, command: []const u8) ![]const u8 {
     if (std.mem.indexOfScalar(u8, command, 0) != null) return error.EmbeddedNul;
-    var parent_buf: [32]u8 = undefined;
-    const parent = try std.fmt.bufPrint(&parent_buf, "{d}", .{std.os.linux.getpid()});
+    if (std.mem.indexOfScalar(u8, directory, ':') != null) return error.InvalidVolumePath;
+    const volume = try std.fmt.allocPrint(a, "{s}:/workspace:rw", .{directory});
     const fds = try std.Io.Uring.pipe2(.{ .CLOEXEC = true });
     const reader: std.Io.File = .{
         .handle = fds[0],
@@ -17,10 +17,17 @@ pub fn run(a: std.mem.Allocator, io: std.Io, directory: []const u8, command: []c
         };
         defer writer.close(io);
         break :blk try std.process.spawn(io, .{
-            .argv = &.{ "build/codemode/launch", "bash", parent, directory, command },
+            .argv = &.{
+                "smolvm",         "machine",    "run",                                              "--image",   "debian:bookworm-slim",
+                "--unprivileged", "--timeout",  "30s",                                              "--volume",  volume,
+                "--workdir",      "/workspace", "--",                                               "/bin/bash", "--noprofile",
+                "--norc",         "-c",
+                // Merge guest stderr without mixing VM startup messages into the tool reply.
+                        "exec /bin/bash --noprofile --norc -c \"$1\" 2>&1", "birdcage",  command,
+            },
             .stdin = .ignore,
             .stdout = .{ .file = writer },
-            .stderr = .{ .file = writer },
+            .stderr = .inherit,
         });
     };
     errdefer child.kill(io);
