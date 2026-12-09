@@ -1,4 +1,4 @@
-platform "codemode-wasm"
+platform "codemode-platform"
 	requires {
 		main! : {} => Try(Str, Str)
 	}
