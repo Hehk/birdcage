@@ -1,0 +1,2 @@
+path = Tools.read!("index.txt")?
+Tools.read!(path)

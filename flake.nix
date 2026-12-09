@@ -25,9 +25,12 @@
       in
       pkgs.mkShell {
         BIRDCAGE_BASH_TOOLBOX = pkgs.callPackage ./codemode-platform/bash.nix {};
+        WASMTIME_INCLUDE = "${pkgs.wasmtime.dev}/include";
+        WASMTIME_LIB = "${pkgs.wasmtime.lib}/lib";
         packages = with pkgs; [
           bubblewrap
           zig
+          lld
           pkg-config
           sqlite
           just

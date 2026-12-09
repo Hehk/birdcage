@@ -6,9 +6,9 @@ const abi = h.abi;
 comptime {
     _ = @import("sqlite.zig");
     _ = @import("files.zig");
-    _ = @import("invoke_runner.zig");
     _ = @import("http.zig");
     _ = @import("listener.zig");
+    _ = @import("wasm.zig");
 }
 var exit_code: ?i32 = null;
 export fn main(argc: c_int, argv: [*][*:0]u8) c_int {

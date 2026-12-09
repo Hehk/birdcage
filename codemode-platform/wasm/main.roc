@@ -1,4 +1,4 @@
-platform "codemode-platform"
+platform "codemode-wasm"
 	requires {
 		main! : {} => Try(Str, Str)
 	}
@@ -12,7 +12,7 @@ platform "codemode-platform"
 		"bc_write": Tools.write!,
 	}
 	targets: {
-		x64glibc: {
+		wasm32: {
 			inputs: [app],
 			output: Archive,
 		},

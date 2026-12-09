@@ -1,8 +1,7 @@
-import pf.Runner
-import pf.Stderr
-import Storage
-import Session
+import pf.File
+import pf.Workspace
 import CodemodeToolsGen
+import CodemodeEval
 import OpenAI
 
 Codemode := [].{
@@ -21,41 +20,33 @@ Codemode := [].{
 			return Err("Unknown tool: ${call.name}")
 		}
 		match source(call.arguments) {
-			Ok(body) => Runner.run!(workspace, identity, body)
+			Ok(body) => run_wasm!(workspace, identity, body)
 			Err(detail) => Ok(detail)
 		}
 	}
-
-	cleanup! : Storage, Storage.Cleanup => {}
-	cleanup! = |storage, item| {
-		match remove!(storage, item) {
-			Ok({}) => {}
-			Err(detail) => Stderr.line!("Cleanup pending for codemode event ${item.event}: ${detail}")
-		}
-	}
-
-	retry_cleanups! = |storage| match storage.pending_cleanups!() {
-		Ok(items) => {
-			for item in items {
-				Codemode.cleanup!(storage, item)
-			}
-		}
-		Err(error) => Stderr.line!("Could not load pending run cleanups: ${Storage.error_message(error)}")
-	}
 }
 
-remove! = |storage, item| {
-	if !Session.is_session_id(item.session) {
-		return Err("Invalid session ID")
+run_wasm! = |workspace, identity, body| {
+	id = U64.from_str(identity).map_err(|_| "Invalid codemode event ID")?
+	if id == 0 {
+		return Err("Invalid codemode event ID")
 	}
-	match source(item.arguments) {
-		Ok(body) => {
-			workspace = "${storage.sessions_directory()}/${item.session}/workspace"
-			_ = Runner.cleanup!(workspace, item.identity, body)?
-		}
-		Err(_) => {} # Invalid source never entered the runner.
+	directory = "${workspace}/../.codemode-wasm/${id.to_str()}"
+	_ = File.create_dir_all!(directory).map_err(|error| "Create codemode directory: ${error.detail}")?
+	outcome = CodemodeEval.run_pinned!(
+		directory,
+		body,
+		|tool| match tool {
+			Read({ path }) => Ok(Workspace.read!(workspace, path))
+			Write({ path, content }) => Ok(Workspace.write!(workspace, path, content))
+			Edit({ path, oldText, newText }) => Ok(Workspace.edit!(workspace, path, oldText, newText))
+			Bash(command) => Ok(Workspace.bash!(workspace, command))
+		},
+	)?
+	match outcome {
+		Ok(text) => Ok(text)
+		Err(detail) => Ok("Error: ${detail}")
 	}
-	storage.mark_cleaned!(item.event, item.identity).map_err(Storage.error_message)
 }
 
 source = |arguments| {

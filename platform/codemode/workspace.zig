@@ -1,6 +1,5 @@
 const std = @import("std");
 const c = @import("native");
-const guest_pipe = @import("guest_pipe");
 const shell = @import("bash.zig");
 const dir_flags = c.O_DIRECTORY | c.O_RDONLY | c.O_CLOEXEC;
 
@@ -18,12 +17,18 @@ fn cstr(a: std.mem.Allocator, s: []const u8) ![:0]u8 {
     return a.dupeSentinel(u8, s, 0);
 }
 
-pub fn dispatch(a: std.mem.Allocator, io: std.Io, workspace: []const u8, kind: guest_pipe.Kind, payload: []const u8) ![]const u8 {
+pub const Operation = union(enum) {
+    read: []const u8,
+    write: struct { path: []const u8, content: []const u8 },
+    edit: struct { path: []const u8, oldText: []const u8, newText: []const u8 },
+    bash: []const u8,
+};
+
+pub fn execute(a: std.mem.Allocator, io: std.Io, workspace: []const u8, operation: Operation) ![]const u8 {
     const root = try std.Io.Dir.cwd().openDir(io, workspace, .{ .follow_symlinks = false });
     defer root.close(io);
-    if (kind == .read) return read(a, io, root, payload);
-    const req = std.json.parseFromSliceLeaky(guest_pipe.Call, a, payload, .{}) catch return error.InvalidWorkspaceRequest;
-    switch (req) {
+    switch (operation) {
+        .read => |path| return read(a, io, root, path),
         .write => |w| {
             try write(a, io, root, w.path, w.content);
             return std.fmt.allocPrint(a, "Wrote {s}", .{w.path});
@@ -49,7 +54,6 @@ pub fn message(e: anyerror) []const u8 {
         error.EmptyOldText => "oldText must not be empty",
         error.NoMatch => "oldText not found",
         error.MultipleMatches => "oldText matches more than once",
-        error.InvalidWorkspaceRequest => "Invalid workspace request",
         error.FileNotFound => "No such file or directory",
         error.AccessDenied => "Permission denied",
         else => @errorName(e),
@@ -143,5 +147,7 @@ fn write(
     defer f.close(io);
     errdefer _ = c.unlinkat(parent.handle, tmp, 0);
     try f.writeStreamingAll(io, s);
+    try f.sync(io);
     _ = try checked(c.renameat(parent.handle, tmp, parent.handle, name));
+    try parent.sync(io);
 }
