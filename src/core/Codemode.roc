@@ -32,15 +32,17 @@ run_wasm! = |workspace, identity, body| {
 		return Err("Invalid codemode event ID")
 	}
 	directory = "${workspace}/../.codemode-wasm/${id.to_str()}"
-	_ = File.create_dir_all!(directory).map_err(|error| "Create codemode directory: ${error.detail}")?
+	_ = File.create_dir_all_synced!(directory).map_err(|error| "Create codemode directory: ${error.detail}")?
 	outcome = CodemodeEval.run_pinned!(
 		directory,
 		body,
 		|tool| Ok(dispatch!(workspace, tool)),
-	)?
+	)
 	match outcome {
-		Ok(text) => Ok(text)
-		Err(detail) => Ok("Error: ${detail}")
+		Ok(Ok(text)) => Ok(text)
+		Ok(Err(detail)) => Ok("Error: ${detail}")
+		Err(CompilationFailure(detail)) => Ok("Error: ${detail}")
+		Err(RunFailure(detail)) => Err(detail)
 	}
 }
 

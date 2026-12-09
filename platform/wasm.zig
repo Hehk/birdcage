@@ -6,7 +6,10 @@ const CompileResult = h.abi.WasmCompileResult;
 
 export fn roc_wasm_compile(source: h.Str) CompileResult {
     defer source.decref(&h.host);
-    return compile(source.asSlice()) catch |err| h.fail(CompileResult, h.str(@errorName(err)));
+    return compile(source.asSlice()) catch |err| h.fail(CompileResult, h.abi.WasmCompileErr{
+        .tag = .CompilerUnavailable,
+        .payload = .{ .compiler_unavailable = h.str(@errorName(err)) },
+    });
 }
 
 fn compile(source: []const u8) !CompileResult {
@@ -44,7 +47,11 @@ fn compile(source: []const u8) !CompileResult {
             2 => {
                 const len = try diagnostic.readPositionalAll(h.io, &buffer, 0);
                 const msg = buffer[0..len];
-                return h.fail(CompileResult, h.str(if (len != 0 and std.unicode.utf8ValidateSlice(msg)) msg else "Roc compilation failed"));
+                const detail = h.str(if (len != 0 and std.unicode.utf8ValidateSlice(msg)) msg else "Roc compilation failed");
+                return h.fail(CompileResult, h.abi.WasmCompileErr{
+                    .tag = .CompilationFailure,
+                    .payload = .{ .compilation_failure = detail },
+                });
             },
             else => return error.IsolatedBuildFailed,
         },

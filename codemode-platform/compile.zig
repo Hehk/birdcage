@@ -5,7 +5,7 @@
 //! the server's filesystem or network access. Embedding is not itself a sandbox.
 const std = @import("std");
 
-fn command(io: std.Io, dir: std.Io.Dir, env: *const std.process.Environ.Map, argv: []const []const u8) !bool {
+fn command(io: std.Io, dir: std.Io.Dir, env: *const std.process.Environ.Map, argv: []const []const u8) !std.process.Child.Term {
     // stdout is reserved for the artifact, never compiler diagnostics.
     var child = try std.process.spawn(io, .{
         .argv = argv,
@@ -14,7 +14,7 @@ fn command(io: std.Io, dir: std.Io.Dir, env: *const std.process.Environ.Map, arg
         .stdin = .ignore,
         .stdout = .{ .file = .stderr() },
     });
-    return (try child.wait(io)).success();
+    return child.wait(io);
 }
 
 pub fn main(init: std.process.Init) !u8 {
@@ -68,13 +68,22 @@ fn compileWasm(init: std.process.Init, bridge_path: []const u8) !u8 {
         try writer.interface.writeAll("}\n");
         try writer.interface.flush();
     }
-    if (!try command(io, dir, &env, &.{
+    const build = try command(io, dir, &env, &.{
         roc, "build", "--jobs=1", "--no-cache", "--opt=dev", "--target=wasm32", "--output=script.a", "codemode.roc",
-    })) return 2;
-    if (!try command(io, dir, &env, &.{
+    });
+    switch (build) {
+        .exited => |code| switch (code) {
+            0 => {},
+            1, 2 => return 2,
+            else => return 1,
+        },
+        else => return 1,
+    }
+    const link = try command(io, dir, &env, &.{
         "zig",  "wasm-ld",  "--threads=1", "--no-entry", "--export=run", "--export-memory", "--max-memory=4194304",
         bridge, "script.a", "-o",          "guest.wasm",
-    })) return 1;
+    });
+    if (!link.success()) return 1;
     return emit(io, dir, "guest.wasm", 1 << 20);
 }
 

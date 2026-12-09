@@ -73,7 +73,7 @@ fn open(
         .handle = try checked(err, c.open(z, flags | c.O_CLOEXEC, mode)),
     };
 }
-fn mkdirs(err: *c_int, path: []const u8) !void {
+fn mkdirs(err: *c_int, path: []const u8, synced: bool) !void {
     var it = std.mem.tokenizeScalar(u8, path, '/');
     while (it.next() != null) {
         const prefix = try h.cstr(path[0..it.index]);
@@ -85,13 +85,21 @@ fn mkdirs(err: *c_int, path: []const u8) !void {
             const f = try open(err, prefix, dir_flags, 0);
             f.close(h.io);
         }
+        // An earlier attempt may have created the entry without syncing it.
+        if (synced) try syncParent(err, prefix);
     }
 }
 export fn roc_file_create_dir_all(p: h.Str) Unit {
+    return createDirAll(p, false);
+}
+export fn roc_file_create_dir_all_synced(p: h.Str) Unit {
+    return createDirAll(p, true);
+}
+fn createDirAll(p: h.Str, synced: bool) Unit {
     var errno_value: c_int = 0;
     const err = &errno_value;
     defer p.decref(&h.host);
-    mkdirs(err, p.asSlice()) catch |e| return failed(Unit, err, e);
+    mkdirs(err, p.asSlice(), synced) catch |e| return failed(Unit, err, e);
     return h.ok(Unit, .{});
 }
 export fn roc_file_lock_until_exit(p: h.Str) Unit {
@@ -184,8 +192,29 @@ fn appendSynced(err: *c_int, path: []const u8, bytes: []const u8, max_bytes: u64
     try syncFileAndParent(err, file, path);
 }
 
+export fn roc_file_shrink_synced(path: h.Str, length: u64) Unit {
+    defer path.decref(&h.host);
+    var errno_value: c_int = 0;
+    shrinkSynced(&errno_value, path.asSlice(), length) catch |e| return failed(Unit, &errno_value, e);
+    return h.ok(Unit, .{});
+}
+
+fn shrinkSynced(err: *c_int, path: []const u8, length: u64) !void {
+    const file = try open(err, path, c.O_WRONLY | text_flags, 0);
+    defer file.close(h.io);
+    const info = try file.stat(h.io);
+    if (info.kind != .file) return error.NotRegularFile;
+    if (length > info.size) return error.InvalidLength;
+    try file.setLength(h.io, length);
+    try syncFileAndParent(err, file, path);
+}
+
 fn syncFileAndParent(err: *c_int, file: std.Io.File, path: []const u8) !void {
     try file.sync(h.io);
+    try syncParent(err, path);
+}
+
+fn syncParent(err: *c_int, path: []const u8) !void {
     const dir = try open(err, std.fs.path.dirname(path) orelse ".", dir_flags, 0);
     defer dir.close(h.io);
     try dir.sync(h.io);
