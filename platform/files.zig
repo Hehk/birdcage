@@ -117,17 +117,7 @@ export fn roc_file_lock_until_exit(p: h.Str) Unit {
     return h.ok(Unit, .{});
 }
 
-const Text = h.abi.FileRead_synced_textResult;
-const text_flags = c.O_NOFOLLOW | c.O_NONBLOCK;
-
-export fn roc_file_read_synced_text(path: h.Str, max_bytes: u64) Text {
-    defer path.decref(&h.host);
-    var errno_value: c_int = 0;
-    const bytes = readSynced(&errno_value, path.asSlice(), max_bytes) catch |e| return failed(Text, &errno_value, e);
-    defer h.A.free(bytes);
-    if (!std.unicode.utf8ValidateSlice(bytes)) return failed(Text, &errno_value, error.InvalidUtf8);
-    return h.ok(Text, h.str(bytes));
-}
+const synced_file_flags = c.O_NOFOLLOW | c.O_NONBLOCK;
 
 const Bytes = h.abi.FileRead_synced_bytesResult;
 
@@ -142,7 +132,7 @@ export fn roc_file_read_synced_bytes(path: h.Str, max_bytes: u64) Bytes {
 }
 
 fn readSynced(err: *c_int, path: []const u8, max_bytes: u64) ![]u8 {
-    const file = try open(err, path, c.O_RDONLY | text_flags, 0);
+    const file = try open(err, path, c.O_RDONLY | synced_file_flags, 0);
     defer file.close(h.io);
     if ((try file.stat(h.io)).kind != .file) return error.NotRegularFile;
     var buffer: [4096]u8 = undefined;
@@ -183,7 +173,7 @@ export fn roc_file_append_synced(path: h.Str, text: h.Str, max_bytes: u64) Unit 
 
 fn appendSynced(err: *c_int, path: []const u8, bytes: []const u8, max_bytes: u64) !void {
     if (bytes.len > max_bytes) return error.FileTooBig;
-    const file = try open(err, path, c.O_WRONLY | c.O_CREAT | c.O_APPEND | text_flags, 0o600);
+    const file = try open(err, path, c.O_WRONLY | c.O_CREAT | c.O_APPEND | synced_file_flags, 0o600);
     defer file.close(h.io);
     const info = try file.stat(h.io);
     if (info.kind != .file) return error.NotRegularFile;
@@ -200,7 +190,7 @@ export fn roc_file_shrink_synced(path: h.Str, length: u64) Unit {
 }
 
 fn shrinkSynced(err: *c_int, path: []const u8, length: u64) !void {
-    const file = try open(err, path, c.O_WRONLY | text_flags, 0);
+    const file = try open(err, path, c.O_WRONLY | synced_file_flags, 0);
     defer file.close(h.io);
     const info = try file.stat(h.io);
     if (info.kind != .file) return error.NotRegularFile;

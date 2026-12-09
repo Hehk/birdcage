@@ -20,7 +20,6 @@ platform "birdcage"
 		"roc_file_lock_until_exit": File.lock_until_exit!,
 		"roc_file_read_beneath": File.read_beneath!,
 		"roc_file_read_synced_bytes": File.read_synced_bytes!,
-		"roc_file_read_synced_text": File.read_synced_text!,
 		"roc_file_replace_beneath": File.replace_beneath!,
 		"roc_file_shrink_synced": File.shrink_synced!,
 		"roc_http_listen": HttpListener.listen_raw!,

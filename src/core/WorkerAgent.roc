@@ -50,7 +50,7 @@ WorkerAgent := [].{
 			Ok(conversation) => {
 				state : State
 				state = if saved.is_empty() {
-					{ input: conversation.messages.map(OpenAI.message_item), calls: [], corrections: [], round: 0, answer: "" }
+					{ input: conversation.messages.map(OpenAI.message_item), calls: [], round: 0, answer: "" }
 				} else {
 					Json.parse(saved).map_err(|_| "Invalid worker checkpoint")?
 				}
@@ -162,7 +162,7 @@ continue_session_message = |id, error| match error {
 
 QueuedCall : { name : Str, call_id : Str, arguments : Str, event_id : Str }
 
-State : { input : List(OpenAI.InputItem), calls : List(QueuedCall), corrections : List(OpenAI.InputItem), round : U64, answer : Str }
+State : { input : List(OpenAI.InputItem), calls : List(QueuedCall), round : U64, answer : Str }
 
 correct : State, List(Str) -> State
 correct = |state, texts| {
@@ -193,12 +193,7 @@ drive! = |storage, id, workspace, claimed, effects, format_update!, initial| {
 				tool! = effects.tool
 				output = tool!(workspace, queued.event_id, call).map_err(|detail| WorkerFailed(detail))?
 				input = state.input.append(OpenAI.tool_output(call.call_id, output))
-				# Old checkpoints may already hold corrections consumed between calls.
-				$next = if rest.is_empty() {
-					{ ..state, calls: [], input: input.concat(state.corrections), corrections: [] }
-				} else {
-					{ ..state, calls: rest, input }
-				}
+				$next = { ..state, calls: rest, input }
 				storage.finish_call!(id, turn, queued.event_id, call, output, Json.to_str($next)).map_err(|e| CheckpointFailed(Storage.error_message(e)))?
 			}
 			[] => {
