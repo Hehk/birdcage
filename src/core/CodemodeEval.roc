@@ -5,13 +5,6 @@ import wire.ToolRequest
 CodemodeEval := [].{
 	Outcome : Try(Str, Str)
 
-	# Only a known tool outcome is sent back to the guest. A dispatch or journal
-	# failure stops the invocation instead of masquerading as a tool error.
-	run! : List(U8), (ToolRequest.Request => Try(Outcome, Str)) => Try(Outcome, Str)
-	run! = |bundle, resolve!| {
-		eval!(bundle, 0, |_index, tool| resolve!(tool))
-	}
-
 	# The caller provides a per-run directory and serializes access to it.
 	run_pinned! : Str, Str, (ToolRequest.Request => Try(Outcome, Str)) => Try(Outcome, Str)
 	run_pinned! = |directory, source, dispatch!| {

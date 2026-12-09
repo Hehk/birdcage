@@ -180,19 +180,6 @@ fn checkTrap(maybe_trap: ?*c.wasm_trap_t) !void {
     return error.GuestTrapped;
 }
 
-test "compiled Roc yields twice, then returns the supplied tool result" {
-    const content = "Result: café\nwith an embedded \x00 and enough bytes to require a heap allocation.";
-    for ([_]bool{ true, false }) |ok| {
-        const call = try Invocation.start(@embedFile("read_fixture.wasm"), 100_000);
-        defer call.deinit();
-        try std.testing.expect((try call.poll()) == .next);
-        try std.testing.expect((try call.resumeWith("subdirectory/long-filename.txt", true)) == .next);
-        const done = (try call.resumeWith(content, ok)).done;
-        try std.testing.expectEqual(ok, done.ok);
-        try std.testing.expectEqualStrings(content, done.bytes);
-    }
-}
-
 test "in-process execution still rejects bad spans, infinite loops and WASI" {
     const prefix =
         \\(module

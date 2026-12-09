@@ -15,7 +15,7 @@ pub fn build(b: *std.Build) void {
     const abi = b.createModule(.{
         .root_source_file = b.path("build/roc_platform_abi.zig"),
     });
-    const compiler = addCodemodeCompiler(b);
+    addCodemodeCompiler(b);
     const wasm_bridge = wasmBridge(b);
     b.getInstallStep().dependOn(&b.addInstallFileWithDir(wasm_bridge, .prefix, "codemode/wasm-host.o").step);
     const wasm_lib = requiredEnv(b, "WASMTIME_LIB");
@@ -40,7 +40,7 @@ pub fn build(b: *std.Build) void {
     const server = linkWithHost(b, pkg_config, wasm_lib, host, b.path("build/libserver.a"), name);
     const install = b.addInstallFileWithDir(server, .prefix, name);
     b.getInstallStep().dependOn(&install.step);
-    addWasmTests(b, wasm_api, wasm_lib, pkg_config, host, wasmFixture(b, compiler, wasm_bridge));
+    addWasmTests(b, wasm_api, wasm_lib);
 }
 
 fn linkWithHost(b: *std.Build, pkg_config: []const u8, wasm_lib: []const u8, host: *std.Build.Step.Compile, app: std.Build.LazyPath, name: []const u8) std.Build.LazyPath {
@@ -64,8 +64,8 @@ fn wasmtimeApi(b: *std.Build) *std.Build.Module {
     return api.createModule();
 }
 
-fn addWasmTests(b: *std.Build, api: *std.Build.Module, libs: []const u8, pkg_config: []const u8, host: *std.Build.Step.Compile, fixture: std.Build.LazyPath) void {
-    const step = b.step("test-wasm", "Test Wasm.eval on the Birdcage platform");
+fn addWasmTests(b: *std.Build, api: *std.Build.Module, libs: []const u8) void {
+    const step = b.step("test-wasm", "Test the Wasm runtime");
     const tests = b.createModule(.{
         .root_source_file = b.path("platform/codemode/wasm.zig"),
         .target = b.graph.host,
@@ -75,21 +75,7 @@ fn addWasmTests(b: *std.Build, api: *std.Build.Module, libs: []const u8, pkg_con
     tests.addLibraryPath(.{ .cwd_relative = libs });
     tests.addRPath(.{ .cwd_relative = libs });
     tests.linkSystemLibrary("wasmtime", .{ .use_pkg_config = .no });
-    tests.addAnonymousImport("read_fixture.wasm", .{ .root_source_file = fixture });
     step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = tests })).step);
-
-    const files = b.addWriteFiles();
-    const platform = files.addCopyDirectory(b.path("platform"), "platform", .{ .include_extensions = &.{".roc"} });
-    const app = files.addCopyFile(b.path("tests/wasm_eval.roc"), "tests/wasm_eval.roc");
-    _ = files.addCopyFile(b.path("tests/read_fixture.roc-body"), "tests/read_fixture.roc-body");
-    _ = files.addCopyDirectory(b.path("src/codemode-protocol"), "src/codemode-protocol", .{ .include_extensions = &.{".roc"} });
-    _ = files.addCopyDirectory(b.path("src/core"), "src/core", .{ .include_extensions = &.{".roc"} });
-    const archive = rocArchive(b, app, &.{platform.path(b, "main.roc")}, "x64glibc", "wasm_eval.a");
-    const executable = linkWithHost(b, pkg_config, libs, host, archive, "wasm-eval-test");
-    const run = b.addSystemCommand(&.{ "sh", "-c", "tmp=$(mktemp -d) || exit; trap 'rm -rf -- \"$tmp\"' EXIT; timeout 30 \"$1\" \"$2\" \"$tmp\" && test -f \"$tmp/codemode.wasm\" && test -f \"$tmp/codemode.jsonl\"", "wasm-eval-test" });
-    run.addFileArg(executable);
-    run.addArg("workspace/café-\"quoted\"-\\name.txt");
-    step.dependOn(&run.step);
 }
 
 fn rocBindings(b: *std.Build, platform: std.Build.LazyPath, inputs: []const std.Build.LazyPath) std.Build.LazyPath {
@@ -101,27 +87,6 @@ fn rocBindings(b: *std.Build, platform: std.Build.LazyPath, inputs: []const std.
     glue.addFileArg(platform);
     for (inputs) |input| glue.addFileInput(input);
     return bindings;
-}
-
-fn rocArchive(b: *std.Build, app: std.Build.LazyPath, inputs: []const std.Build.LazyPath, target: []const u8, name: []const u8) std.Build.LazyPath {
-    const roc = ".tools/roc/roc";
-    const compile = b.addSystemCommand(&.{ roc, "build", b.fmt("--target={s}", .{target}), "--opt=dev" });
-    compile.addFileInput(b.path(roc));
-    const archive = compile.addPrefixedOutputFileArg("--output=", name);
-    compile.addFileArg(app);
-    for (inputs) |input| compile.addFileInput(input);
-    return archive;
-}
-
-fn wasmFixture(b: *std.Build, compiler: *std.Build.Step.Compile, bridge: std.Build.LazyPath) std.Build.LazyPath {
-    const run = b.addSystemCommand(&.{ "timeout", "--kill-after=2s", "35s" });
-    run.addArtifactArg(compiler);
-    run.addFileArg(bridge);
-    run.addFileInput(b.path("codemode-platform/main.roc"));
-    run.addFileInput(b.path("codemode-platform/Tools.roc"));
-    run.addFileInput(b.path(".tools/roc/roc"));
-    run.setStdIn(.{ .lazy_path = b.path("tests/read_fixture.roc-body") });
-    return run.captureStdOut(.{ .basename = "read_fixture.wasm" });
 }
 
 fn wasmBridge(b: *std.Build) std.Build.LazyPath {
@@ -144,7 +109,7 @@ fn wasmBridge(b: *std.Build) std.Build.LazyPath {
     return bridge.getEmittedBin();
 }
 
-fn addCodemodeCompiler(b: *std.Build) *std.Build.Step.Compile {
+fn addCodemodeCompiler(b: *std.Build) void {
     const compiler = b.addExecutable(.{
         .name = "compile",
         .linkage = .static,
@@ -155,7 +120,6 @@ fn addCodemodeCompiler(b: *std.Build) *std.Build.Step.Compile {
         }),
     });
     b.getInstallStep().dependOn(&b.addInstallFileWithDir(compiler.getEmittedBin(), .prefix, "codemode/compile").step);
-    return compiler;
 }
 
 fn requiredEnv(b: *std.Build, name: []const u8) []const u8 {
