@@ -22,11 +22,30 @@
             cp -r lib $out/lib/zig
           '';
         };
+        smolvm = pkgs.stdenvNoCC.mkDerivation rec {
+          pname = "smolvm";
+          version = "1.37.6";
+          src = pkgs.fetchurl {
+            url = "https://github.com/smol-machines/smolvm/releases/download/v${version}/smolvm-${version}-linux-x86_64.tar.gz";
+            hash = "sha256-8VLWSaLNDrsjgS0KYZT+shlaTvOVBOX9sRWspF9PSNU=";
+          };
+          nativeBuildInputs = [ pkgs.autoPatchelfHook ];
+          buildInputs = [ pkgs.libdrm pkgs.libgbm pkgs.stdenv.cc.cc.lib ];
+          dontStrip = true;
+          installPhase = ''
+            dir=$out/libexec/smolvm
+            mkdir -p "$dir" $out/bin
+            cp -r smolvm smolvm-bin lib *-template.ext4.zst "$dir/"
+            tar -czf "$dir/agent-rootfs.tar.gz" -C agent-rootfs .
+            ln -s "$dir/smolvm" $out/bin/smolvm
+          '';
+        };
       in
       pkgs.mkShell {
-        BIRDCAGE_BASH_TOOLBOX = pkgs.callPackage ./codemode-platform/bash.nix {};
+        WASMTIME_INCLUDE = "${pkgs.wasmtime.dev}/include";
+        WASMTIME_LIB = "${pkgs.wasmtime.lib}/lib";
         packages = with pkgs; [
-          bubblewrap
+          smolvm
           zig
           pkg-config
           sqlite

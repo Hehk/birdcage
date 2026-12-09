@@ -1,7 +1,8 @@
 # Return Try(Str, Str) from main!. Calls run in order; unfinished effects may repeat after a crash.
+# Encoded requests and tool replies are limited to 16 KiB.
 Tools := [].{
 
-	## Read a workspace-relative UTF-8 file (64 KiB maximum).
+	## Read a workspace-relative UTF-8 file (16 KiB maximum).
 	read! : Str => Try(Str, Str)
 
 	## Create or replace a UTF-8 file. Its parent directory must exist.

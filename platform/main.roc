@@ -2,7 +2,7 @@ platform "birdcage"
 	requires {
 		main! : List(Str) => I32
 	}
-	exposes [Env, File, Headers, Host, Http, HttpListener, HttpServer, Random, Runner, Sqlite, Stderr, Stdout, Task]
+	exposes [Env, File, Headers, Host, Http, HttpListener, HttpServer, Random, Sandbox, Sqlite, Stderr, Stdout, Task, Wasm]
 	packages {}
 	provides {
 		"roc_deferred": deferred!,
@@ -13,13 +13,19 @@ platform "birdcage"
 		"roc_defer": Host.defer!,
 		"roc_env_var": Env.var!,
 		"roc_exit_code": Host.exit_code!,
+		"roc_file_append_synced": File.append_synced!,
 		"roc_file_create_dir_all": File.create_dir_all!,
+		"roc_file_create_dir_all_synced": File.create_dir_all_synced!,
+		"roc_file_create_synced": File.create_synced!,
 		"roc_file_lock_until_exit": File.lock_until_exit!,
+		"roc_file_read_beneath": File.read_beneath!,
+		"roc_file_read_synced_bytes": File.read_synced_bytes!,
+		"roc_file_replace_beneath": File.replace_beneath!,
+		"roc_file_shrink_synced": File.shrink_synced!,
 		"roc_http_listen": HttpListener.listen_raw!,
 		"roc_http_send": Http.send!,
 		"roc_random_bytes": Random.bytes!,
-		"roc_runner_cleanup": Runner.cleanup!,
-		"roc_runner_run": Runner.run!,
+		"roc_sandbox_bash": Sandbox.bash!,
 		"roc_sqlite_begin_immediate": Sqlite.begin_immediate!,
 		"roc_sqlite_bind_text": Sqlite.bind_text!,
 		"roc_sqlite_close": Sqlite.close!,
@@ -38,6 +44,10 @@ platform "birdcage"
 		"roc_task_run": Task.run_boxed!,
 		"roc_task_sleep": Task.sleep!,
 		"roc_task_start": Task.start!,
+		"roc_wasm_cancel": Wasm.cancel!,
+		"roc_wasm_compile": Wasm.compile!,
+		"roc_wasm_eval": Wasm.eval!,
+		"roc_wasm_resume": Wasm.resume!,
 	}
 	targets: {
 		x64glibc: {
@@ -56,9 +66,10 @@ import Http
 import HttpListener
 import HttpServer
 import Random
-import Runner
 import Sqlite
 import Task
+import Wasm
+import Sandbox
 
 main_for_host! : List(Str) => I32
 main_for_host! = main!

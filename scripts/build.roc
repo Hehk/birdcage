@@ -23,13 +23,6 @@ main! = |_args| {
 		Path.write_utf8!(generated, module_source)?
 	}
 
-	guest = sources!("codemode-platform")?
-	guest_glue = "build/codemode/roc_platform_abi.zig"
-	Path.create_all!("build/codemode")?
-	if stale!(guest_glue, common.concat(guest).append(".tools/roc/ZigGlue.roc"))? {
-		Cmd.call!(".tools/roc/roc", ["glue", ".tools/roc/ZigGlue.roc", "build/codemode", "codemode-platform/main.roc"])?
-	}
-
 	inputs = common.concat(platform_sources).concat(sources!("src")?)
 	if stale!("build/libserver.a", inputs)? {
 		Stdout.line!("Compiling webserver")?

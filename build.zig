@@ -15,21 +15,11 @@ pub fn build(b: *std.Build) void {
     const abi = b.createModule(.{
         .root_source_file = b.path("build/roc_platform_abi.zig"),
     });
-    addCodemodeArtifacts(b);
-    const runner = b.addExecutable(.{
-        .name = "runner",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("platform/codemode/runner.zig"),
-            .target = b.graph.host,
-            .optimize = .small,
-            .link_libc = true,
-            .imports = &.{
-                .{ .name = "guest_pipe", .module = b.createModule(.{ .root_source_file = b.path("codemode-platform/guest_pipe.zig") }) },
-                .{ .name = "native", .module = native.createModule() },
-            },
-        }),
-    });
-    b.getInstallStep().dependOn(&b.addInstallFileWithDir(runner.getEmittedBin(), .prefix, "codemode/runner").step);
+    addCodemodeCompiler(b);
+    const wasm_bridge = wasmBridge(b);
+    b.getInstallStep().dependOn(&b.addInstallFileWithDir(wasm_bridge, .prefix, "codemode/wasm-host.o").step);
+    const wasm_lib = requiredEnv(b, "WASMTIME_LIB");
+    const wasm_api = wasmtimeApi(b);
     const host = b.addObject(.{
         .name = "birdcage-host",
         .root_module = b.createModule(.{
@@ -40,65 +30,100 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "abi", .module = abi },
                 .{ .name = "native", .module = native.createModule() },
+                .{ .name = "wasmtime", .module = wasm_api },
             },
         }),
     });
     host.bundle_compiler_rt = true;
 
-    const link = b.addSystemCommand(&.{envOr(b, "CC", "cc")});
-    link.addFileArg(host.getEmittedBin());
-    link.addFileArg(b.path("build/libserver.a"));
-    link.addArgs(pkgFlags(b, pkg_config, "--libs"));
-    link.addArgs(&.{ "-no-pie", "-Wl,-z,noexecstack", "-lm", "-o" });
     const name = "birdcage-server";
-    const server = link.addOutputFileArg(name);
+    const server = linkWithHost(b, pkg_config, wasm_lib, host, b.path("build/libserver.a"), name);
     const install = b.addInstallFileWithDir(server, .prefix, name);
     b.getInstallStep().dependOn(&install.step);
+    addWasmTests(b, wasm_api, wasm_lib);
 }
 
-fn addCodemodeArtifacts(b: *std.Build) void {
-    const target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .musl });
-    const host = b.addObject(.{
-        .name = "codemode-host",
+fn linkWithHost(b: *std.Build, pkg_config: []const u8, wasm_lib: []const u8, host: *std.Build.Step.Compile, app: std.Build.LazyPath, name: []const u8) std.Build.LazyPath {
+    const link = b.addSystemCommand(&.{envOr(b, "CC", "cc")});
+    link.addFileArg(host.getEmittedBin());
+    link.addFileArg(app);
+    link.addArgs(pkgFlags(b, pkg_config, "--libs"));
+    link.addArgs(&.{ "-L", wasm_lib, "-Xlinker", "-rpath", "-Xlinker", wasm_lib, "-lwasmtime" });
+    link.addArgs(&.{ "-no-pie", "-Wl,-z,noexecstack", "-lm", "-o" });
+    return link.addOutputFileArg(name);
+}
+
+fn wasmtimeApi(b: *std.Build) *std.Build.Module {
+    const headers = requiredEnv(b, "WASMTIME_INCLUDE");
+    const api = b.addTranslateC(.{
+        .root_source_file = .{ .cwd_relative = b.pathJoin(&.{ headers, "wasmtime.h" }) },
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+    api.addIncludePath(.{ .cwd_relative = headers });
+    return api.createModule();
+}
+
+fn addWasmTests(b: *std.Build, api: *std.Build.Module, libs: []const u8) void {
+    const step = b.step("test-wasm", "Test the Wasm runtime");
+    const tests = b.createModule(.{
+        .root_source_file = b.path("platform/codemode/wasm.zig"),
+        .target = b.graph.host,
+        .link_libc = true,
+        .imports = &.{.{ .name = "wasmtime", .module = api }},
+    });
+    tests.addLibraryPath(.{ .cwd_relative = libs });
+    tests.addRPath(.{ .cwd_relative = libs });
+    tests.linkSystemLibrary("wasmtime", .{ .use_pkg_config = .no });
+    step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = tests })).step);
+}
+
+fn rocBindings(b: *std.Build, platform: std.Build.LazyPath, inputs: []const std.Build.LazyPath) std.Build.LazyPath {
+    const roc = ".tools/roc/roc";
+    const glue = b.addSystemCommand(&.{ roc, "glue" });
+    glue.addFileInput(b.path(roc));
+    glue.addFileArg(b.path(".tools/roc/ZigGlue.roc"));
+    const bindings = glue.addOutputDirectoryArg("glue").path(b, "roc_platform_abi.zig");
+    glue.addFileArg(platform);
+    for (inputs) |input| glue.addFileInput(input);
+    return bindings;
+}
+
+fn wasmBridge(b: *std.Build) std.Build.LazyPath {
+    const platform = b.path("codemode-platform/main.roc");
+    const inputs = [_]std.Build.LazyPath{
+        platform,
+        b.path("codemode-platform/Tools.roc"),
+    };
+    const bindings = rocBindings(b, platform, &inputs);
+
+    const bridge = b.addObject(.{
+        .name = "codemode-wasm-bridge",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("codemode-platform/host.zig"),
-            .target = target,
+            .root_source_file = b.path("codemode-platform/bridge.zig"),
+            .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding }),
             .optimize = .small,
-            .single_threaded = true,
-            .imports = &.{.{ .name = "abi", .module = b.createModule(.{
-                .root_source_file = b.path("build/codemode/roc_platform_abi.zig"),
-            }) }},
+            .imports = &.{.{ .name = "abi", .module = b.createModule(.{ .root_source_file = bindings }) }},
         }),
     });
-    host.bundle_compiler_rt = true;
-    const install = b.addInstallFileWithDir(host.getEmittedBin(), .prefix, "codemode/host.o");
-    b.getInstallStep().dependOn(&install.step);
+    return bridge.getEmittedBin();
+}
 
-    const Tool = struct { name: []const u8, path: []const u8, libc: bool = false };
-    for ([_]Tool{
-        .{ .name = "compile", .path = "codemode-platform/compile.zig" },
-        .{ .name = "launch", .path = "platform/codemode/launch.zig", .libc = true },
-    }) |tool| {
-        const exe = b.addExecutable(.{
-            .name = tool.name,
-            .linkage = .static,
-            .root_module = b.createModule(.{
-                .root_source_file = b.path(tool.path),
-                .target = target,
-                .optimize = .small,
-                .link_libc = tool.libc,
-            }),
-        });
-        if (std.mem.eql(u8, tool.name, "launch")) {
-            const options = b.addOptions();
-            const toolbox = b.graph.environ_map.get("BIRDCAGE_BASH_TOOLBOX") orelse
-                std.process.fatal("BIRDCAGE_BASH_TOOLBOX missing; build in the Nix dev shell", .{});
-            options.addOption([]const u8, "toolbox", toolbox);
-            exe.root_module.addOptions("bash_config", options);
-        }
-        const step = b.addInstallFileWithDir(exe.getEmittedBin(), .prefix, b.fmt("codemode/{s}", .{tool.name}));
-        b.getInstallStep().dependOn(&step.step);
-    }
+fn addCodemodeCompiler(b: *std.Build) void {
+    const compiler = b.addExecutable(.{
+        .name = "compile",
+        .linkage = .static,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("codemode-platform/compile.zig"),
+            .target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .musl }),
+            .optimize = .small,
+        }),
+    });
+    b.getInstallStep().dependOn(&b.addInstallFileWithDir(compiler.getEmittedBin(), .prefix, "codemode/compile").step);
+}
+
+fn requiredEnv(b: *std.Build, name: []const u8) []const u8 {
+    return b.graph.environ_map.get(name) orelse std.process.fatal("{s} missing; build in the Nix dev shell", .{name});
 }
 
 fn envOr(b: *std.Build, name: []const u8, fallback: []const u8) []const u8 {

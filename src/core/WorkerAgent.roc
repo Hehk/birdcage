@@ -50,7 +50,7 @@ WorkerAgent := [].{
 			Ok(conversation) => {
 				state : State
 				state = if saved.is_empty() {
-					{ input: conversation.messages.map(OpenAI.message_item), calls: [], corrections: [], active: False, round: 0, answer: "" }
+					{ input: conversation.messages.map(OpenAI.message_item), calls: [], round: 0, answer: "" }
 				} else {
 					Json.parse(saved).map_err(|_| "Invalid worker checkpoint")?
 				}
@@ -160,9 +160,9 @@ continue_session_message = |id, error| match error {
 	CreateWorkspaceFailed(io) => "Could not create workspace for session ${id}: ${io.detail}"
 }
 
-QueuedCall : { name : Str, call_id : Str, arguments : Str, event_id ?: Str }
+QueuedCall : { name : Str, call_id : Str, arguments : Str, event_id : Str }
 
-State : { input : List(OpenAI.InputItem), calls : List(QueuedCall), corrections : List(OpenAI.InputItem), active : Bool, event_id ?: Str, round : U64, answer : Str }
+State : { input : List(OpenAI.InputItem), calls : List(QueuedCall), round : U64, answer : Str }
 
 correct : State, List(Str) -> State
 correct = |state, texts| {
@@ -190,21 +190,11 @@ drive! = |storage, id, workspace, claimed, effects, format_update!, initial| {
 		match state.calls {
 			[queued, .. as rest] => {
 				call = { name: queued.name, call_id: queued.call_id, arguments: queued.arguments }
-				key = match queued.?event_id {
-					Ok(event) => { event, identity: event }
-					Err(_) => legacy_key!(storage, id, turn, state, call).map_err(|e| CheckpointFailed(Storage.error_message(e)))?
-				}
 				tool! = effects.tool
-				output = tool!(workspace, key.identity, call).map_err(|detail| WorkerFailed(detail))?
+				output = tool!(workspace, queued.event_id, call).map_err(|detail| WorkerFailed(detail))?
 				input = state.input.append(OpenAI.tool_output(call.call_id, output))
-				# Old checkpoints may already hold corrections consumed between calls.
-				$next = if rest.is_empty() {
-					{ ..state, calls: [], input: input.concat(state.corrections), corrections: [], active: False }
-				} else {
-					{ ..state, calls: rest, input, active: False }
-				}
-				storage.finish_call!(id, turn, key, call, output, Json.to_str($next)).map_err(|e| CheckpointFailed(Storage.error_message(e)))?
-				Codemode.cleanup!(storage, { session: id, event: key.event, identity: key.identity, arguments: call.arguments })
+				$next = { ..state, calls: rest, input }
+				storage.finish_call!(id, turn, queued.event_id, call, output, Json.to_str($next)).map_err(|e| CheckpointFailed(Storage.error_message(e)))?
 			}
 			[] => {
 				boundary = refresh!(storage, id, turn, state).map_err(|detail| CheckpointFailed(detail))?
@@ -244,21 +234,6 @@ drive! = |storage, id, workspace, claimed, effects, format_update!, initial| {
 		}
 	}
 	Ok({})
-}
-
-legacy_key! : Storage, Str, Str, State, OpenAI.ToolCall => Try({ event : Str, identity : Str }, Storage.Error)
-legacy_key! = |storage, id, turn, state, call| {
-	if !state.active {
-		event = storage.begin_call!(id, turn, call, |event_id| Json.to_str({ ..state, active: True, event_id }))?
-		return Ok({ event, identity: event })
-	}
-	match state.?event_id {
-		Ok(event) => Ok({ event, identity: event })
-		Err(_) => {
-			event = storage.legacy_active_event!(id, turn, call)?
-			Ok({ event, identity: Json.to_str({ session: id, turn, round: state.round, call_id: call.call_id }) })
-		}
-	}
 }
 
 accept : State, List(OpenAI.Reply) -> Try({ state : State, items : List([Text(Str), Call(OpenAI.ToolCall)]) }, Str)
