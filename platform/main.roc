@@ -2,7 +2,7 @@ platform "birdcage"
 	requires {
 		main! : List(Str) => I32
 	}
-	exposes [Env, File, Headers, Host, Http, HttpListener, HttpServer, Random, Sqlite, Stderr, Stdout, Task, Wasm, Workspace]
+	exposes [Env, File, Headers, Host, Http, HttpListener, HttpServer, Random, Sandbox, Sqlite, Stderr, Stdout, Task, Wasm]
 	packages {}
 	provides {
 		"roc_deferred": deferred!,
@@ -17,11 +17,14 @@ platform "birdcage"
 		"roc_file_create_dir_all": File.create_dir_all!,
 		"roc_file_create_synced": File.create_synced!,
 		"roc_file_lock_until_exit": File.lock_until_exit!,
+		"roc_file_read_beneath": File.read_beneath!,
 		"roc_file_read_synced_bytes": File.read_synced_bytes!,
 		"roc_file_read_synced_text": File.read_synced_text!,
+		"roc_file_replace_beneath": File.replace_beneath!,
 		"roc_http_listen": HttpListener.listen_raw!,
 		"roc_http_send": Http.send!,
 		"roc_random_bytes": Random.bytes!,
+		"roc_sandbox_bash": Sandbox.bash!,
 		"roc_sqlite_begin_immediate": Sqlite.begin_immediate!,
 		"roc_sqlite_bind_text": Sqlite.bind_text!,
 		"roc_sqlite_close": Sqlite.close!,
@@ -44,10 +47,6 @@ platform "birdcage"
 		"roc_wasm_compile": Wasm.compile!,
 		"roc_wasm_eval": Wasm.eval!,
 		"roc_wasm_resume": Wasm.resume!,
-		"roc_workspace_bash": Workspace.bash!,
-		"roc_workspace_edit": Workspace.edit!,
-		"roc_workspace_read": Workspace.read!,
-		"roc_workspace_write": Workspace.write!,
 	}
 	targets: {
 		x64glibc: {
@@ -69,7 +68,7 @@ import Random
 import Sqlite
 import Task
 import Wasm
-import Workspace
+import Sandbox
 
 main_for_host! : List(Str) => I32
 main_for_host! = main!

@@ -9,6 +9,7 @@ comptime {
     _ = @import("http.zig");
     _ = @import("listener.zig");
     _ = @import("wasm.zig");
+    _ = @import("sandbox.zig");
 }
 var exit_code: ?i32 = null;
 export fn main(argc: c_int, argv: [*][*:0]u8) c_int {

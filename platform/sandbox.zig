@@ -1,9 +1,26 @@
 const std = @import("std");
+const h = @import("common.zig");
+const Result = h.abi.SandboxBashResult;
 
-pub fn run(a: std.mem.Allocator, io: std.Io, directory: []const u8, command: []const u8) ![]const u8 {
+export fn roc_sandbox_bash(directory: h.Str, command: h.Str, limit: u64) Result {
+    defer directory.decref(&h.host);
+    defer command.decref(&h.host);
+    return run(directory.asSlice(), command.asSlice(), @intCast(@min(limit, 65536))) catch |err|
+        h.fail(Result, h.str(@errorName(err)));
+}
+
+fn run(directory: []const u8, command: []const u8, limit: usize) !Result {
+    const io = h.io;
+    var arena = std.heap.ArenaAllocator.init(h.A);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try std.Io.Dir.cwd().openDir(io, directory, .{ .follow_symlinks = false });
+    defer root.close(io);
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const absolute = path[0..try root.realPath(io, &path)];
     if (std.mem.indexOfScalar(u8, command, 0) != null) return error.EmbeddedNul;
-    if (std.mem.indexOfScalar(u8, directory, ':') != null) return error.InvalidVolumePath;
-    const volume = try std.fmt.allocPrint(a, "{s}:/workspace:rw", .{directory});
+    if (std.mem.indexOfScalar(u8, absolute, ':') != null) return error.InvalidVolumePath;
+    const volume = try std.fmt.allocPrint(a, "{s}:/workspace:rw", .{absolute});
     const fds = try std.Io.Uring.pipe2(.{ .CLOEXEC = true });
     const reader: std.Io.File = .{
         .handle = fds[0],
@@ -40,7 +57,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, directory: []const u8, command: []c
             else => return e,
         };
         if (n == 0) break;
-        const keep = @min(n, 65536 - out.items.len);
+        const keep = @min(n, limit - out.items.len);
         truncated = truncated or keep < n;
         try out.appendSlice(a, buf[0..keep]);
     }
@@ -52,15 +69,18 @@ pub fn run(a: std.mem.Allocator, io: std.Io, directory: []const u8, command: []c
     var tail = out.items;
     while (tail.len != 0) {
         const len = std.unicode.utf8ByteSequenceLength(tail[0]) catch 0;
-        if (len > 0 and len <= tail.len and
-            std.unicode.utf8ValidateSlice(tail[0..len]))
-        {
-            try utf8.appendSlice(a, tail[0..len]);
-            tail = tail[len..];
-        } else {
-            try utf8.appendSlice(a, "�");
-            tail = tail[1..];
+        const valid = len > 0 and len <= tail.len and std.unicode.utf8ValidateSlice(tail[0..len]);
+        const chunk = if (valid) tail[0..len] else "�";
+        if (chunk.len > limit - utf8.items.len) {
+            truncated = true;
+            break;
         }
+        try utf8.appendSlice(a, chunk);
+        tail = tail[if (valid) len else 1..];
     }
-    return std.fmt.allocPrint(a, "exit status: {d}\n{s}{s}", .{ status, utf8.items, if (truncated) "\n[output truncated]" else "" });
+    return h.ok(Result, @as(@FieldType(@FieldType(Result, "payload"), "ok"), .{
+        .status = status,
+        .output = h.str(utf8.items),
+        .truncated = truncated,
+    }));
 }

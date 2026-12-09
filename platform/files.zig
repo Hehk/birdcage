@@ -1,49 +1,27 @@
 const std = @import("std");
 const h = @import("common.zig");
 const c = @import("native");
-const workspace = @import("codemode/workspace.zig");
+const beneath = @import("file_beneath.zig");
 
-const WorkspaceResult = h.abi.WorkspaceReadResult;
-
-export fn roc_workspace_read(root: h.Str, path: h.Str) WorkspaceResult {
-    defer path.decref(&h.host);
-    return workspaceOp(root, .{ .read = path.asSlice() });
-}
-
-export fn roc_workspace_write(root: h.Str, path: h.Str, content: h.Str) WorkspaceResult {
-    defer path.decref(&h.host);
-    defer content.decref(&h.host);
-    return workspaceOp(root, .{ .write = .{ .path = path.asSlice(), .content = content.asSlice() } });
-}
-
-export fn roc_workspace_edit(root: h.Str, path: h.Str, old: h.Str, new: h.Str) WorkspaceResult {
-    defer path.decref(&h.host);
-    defer old.decref(&h.host);
-    defer new.decref(&h.host);
-    return workspaceOp(root, .{ .edit = .{ .path = path.asSlice(), .oldText = old.asSlice(), .newText = new.asSlice() } });
-}
-
-export fn roc_workspace_bash(root: h.Str, command: h.Str) WorkspaceResult {
-    defer command.decref(&h.host);
-    return workspaceOp(root, .{ .bash = command.asSlice() });
-}
-
-fn workspaceOp(root: h.Str, operation: workspace.Operation) WorkspaceResult {
+export fn roc_file_read_beneath(root: h.Str, path: h.Str, limit: u64) h.abi.FileRead_beneathResult {
+    const Result = h.abi.FileRead_beneathResult;
     defer root.decref(&h.host);
+    defer path.decref(&h.host);
     var arena = std.heap.ArenaAllocator.init(h.A);
     defer arena.deinit();
-    const a = arena.allocator();
-    const bytes = workspace.execute(a, h.io, root.asSlice(), operation) catch |err|
-        return h.fail(WorkspaceResult, h.str(workspace.message(err)));
-    const limit = @import("codemode/wasm.zig").max_tool_bytes;
-    if (bytes.len <= limit) return h.ok(WorkspaceResult, h.str(bytes));
-    if (operation != .bash) return h.fail(WorkspaceResult, h.str("File exceeds the 16 KiB Wasm tool limit"));
-    const suffix = "\n[output truncated]";
-    var end = limit - suffix.len;
-    while ((bytes[end] & 0xc0) == 0x80) end -= 1;
-    const truncated = std.mem.concat(a, u8, &.{ bytes[0..end], suffix }) catch
-        return h.fail(WorkspaceResult, h.str("OutOfMemory"));
-    return h.ok(WorkspaceResult, h.str(truncated));
+    const bytes = beneath.read(arena.allocator(), h.io, root.asSlice(), path.asSlice(), @intCast(limit)) catch |err|
+        return h.fail(Result, h.str(beneath.message(err)));
+    return h.ok(Result, h.str(bytes));
+}
+
+export fn roc_file_replace_beneath(root: h.Str, path: h.Str, content: h.Str) h.abi.FileReplace_beneathResult {
+    const Result = h.abi.FileReplace_beneathResult;
+    defer root.decref(&h.host);
+    defer path.decref(&h.host);
+    defer content.decref(&h.host);
+    beneath.write(h.A, h.io, root.asSlice(), path.asSlice(), content.asSlice()) catch |err|
+        return h.fail(Result, h.str(beneath.message(err)));
+    return h.ok(Result, .{});
 }
 const Unit = h.abi.FileCreate_dir_allResult;
 const dir_flags = c.O_RDONLY | c.O_DIRECTORY | c.O_CLOEXEC;

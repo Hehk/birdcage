@@ -1,6 +1,5 @@
 const std = @import("std");
 const c = @import("native");
-const shell = @import("bash.zig");
 const dir_flags = c.O_DIRECTORY | c.O_RDONLY | c.O_CLOEXEC;
 
 fn checked(n: anytype) !@TypeOf(n) {
@@ -17,43 +16,8 @@ fn cstr(a: std.mem.Allocator, s: []const u8) ![:0]u8 {
     return a.dupeSentinel(u8, s, 0);
 }
 
-pub const Operation = union(enum) {
-    read: []const u8,
-    write: struct { path: []const u8, content: []const u8 },
-    edit: struct { path: []const u8, oldText: []const u8, newText: []const u8 },
-    bash: []const u8,
-};
-
-pub fn execute(a: std.mem.Allocator, io: std.Io, workspace: []const u8, operation: Operation) ![]const u8 {
-    const root = try std.Io.Dir.cwd().openDir(io, workspace, .{ .follow_symlinks = false });
-    defer root.close(io);
-    switch (operation) {
-        .read => |path| return read(a, io, root, path),
-        .write => |w| {
-            try write(a, io, root, w.path, w.content);
-            return std.fmt.allocPrint(a, "Wrote {s}", .{w.path});
-        },
-        .edit => |e| {
-            const content = try read(a, io, root, e.path);
-            if (e.oldText.len == 0) return error.EmptyOldText;
-            const at = std.mem.indexOf(u8, content, e.oldText) orelse return error.NoMatch;
-            if (std.mem.indexOf(u8, content[at + 1 ..], e.oldText) != null) return error.MultipleMatches;
-            try write(a, io, root, e.path, try std.mem.concat(a, u8, &.{ content[0..at], e.newText, content[at + e.oldText.len ..] }));
-            return std.fmt.allocPrint(a, "Edited {s}", .{e.path});
-        },
-        .bash => |command| {
-            var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
-            const n = try root.realPath(io, &path);
-            return shell.run(a, io, path[0..n], command);
-        },
-    }
-}
-
 pub fn message(e: anyerror) []const u8 {
     return switch (e) {
-        error.EmptyOldText => "oldText must not be empty",
-        error.NoMatch => "oldText not found",
-        error.MultipleMatches => "oldText matches more than once",
         error.FileNotFound => "No such file or directory",
         error.AccessDenied => "Permission denied",
         else => @errorName(e),
@@ -93,22 +57,24 @@ fn beneath(
         .handle = @intCast(fd),
     };
 }
-fn read(a: std.mem.Allocator, io: std.Io, root: std.Io.Dir, path: []const u8) ![]const u8 {
+pub fn read(a: std.mem.Allocator, io: std.Io, directory: []const u8, path: []const u8, limit: usize) ![]const u8 {
     try relative(path);
+    const root = try std.Io.Dir.cwd().openDir(io, directory, .{ .follow_symlinks = false });
+    defer root.close(io);
     const flags = c.O_RDONLY | c.O_CLOEXEC | c.O_NONBLOCK;
     const f = try beneath(a, root.handle, path, flags);
     defer f.close(io);
     if ((try f.stat(io)).kind != .file) return error.InvalidPath;
     var buf: [4096]u8 = undefined;
     var r = f.readerStreaming(io, &buf);
-    const bytes = try r.interface.allocRemaining(a, .limited(65536));
+    const bytes = try r.interface.allocRemaining(a, .limited(limit));
     if (!std.unicode.utf8ValidateSlice(bytes)) return error.InvalidUtf8;
     return bytes;
 }
-fn write(
+pub fn write(
     a: std.mem.Allocator,
     io: std.Io,
-    root: std.Io.Dir,
+    directory: []const u8,
     path: []const u8,
     s: []const u8,
 ) !void {
@@ -117,6 +83,8 @@ fn write(
     if (path[path.len - 1] == '/' or std.mem.eql(u8, basename, ".")) {
         return error.InvalidPath;
     }
+    const root = try std.Io.Dir.cwd().openDir(io, directory, .{ .follow_symlinks = false });
+    defer root.close(io);
     const dirname = std.fs.path.dirname(path) orelse ".";
     const parent = try beneath(a, root.handle, dirname, dir_flags);
     defer parent.close(io);

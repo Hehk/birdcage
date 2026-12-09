@@ -1,5 +1,5 @@
 import pf.File
-import pf.Workspace
+import pf.Sandbox
 import CodemodeToolsGen
 import CodemodeEval
 import OpenAI
@@ -36,18 +36,70 @@ run_wasm! = |workspace, identity, body| {
 	outcome = CodemodeEval.run_pinned!(
 		directory,
 		body,
-		|tool| match tool {
-			Read({ path }) => Ok(Workspace.read!(workspace, path))
-			Write({ path, content }) => Ok(Workspace.write!(workspace, path, content))
-			Edit({ path, oldText, newText }) => Ok(Workspace.edit!(workspace, path, oldText, newText))
-			Bash(command) => Ok(Workspace.bash!(workspace, command))
-		},
+		|tool| Ok(dispatch!(workspace, tool)),
 	)?
 	match outcome {
 		Ok(text) => Ok(text)
 		Err(detail) => Ok("Error: ${detail}")
 	}
 }
+
+dispatch! = |workspace, tool| match tool {
+	Read({ path }) => File.read_beneath!(workspace, path, 16384)
+	Write({ path, content }) => {
+		File.replace_beneath!(workspace, path, content)?
+		Ok("Wrote ${path}")
+	}
+	Edit({ path, oldText, newText }) => {
+		contents = File.read_beneath!(workspace, path, 65536)?
+		updated = replace_unique(contents, oldText, newText)?
+		File.replace_beneath!(workspace, path, updated)?
+		Ok("Edited ${path}")
+	}
+	Bash(command) => {
+		# Reserve room for the exit status and truncation marker in the Wasm reply.
+		{ status, output, truncated } = Sandbox.bash!(workspace, command, 16384 - 64)?
+		suffix = if truncated {
+			"\n[output truncated]"
+		} else {
+			""
+		}
+		Ok("exit status: ${status.to_str()}\n${output}${suffix}")
+	}
+}
+
+replace_unique = |contents, old, new| {
+	if old.is_empty() {
+		return Err("oldText must not be empty")
+	}
+	match contents.split_on(old) {
+		[before, after] => {
+			# split_on finds non-overlapping matches. Check for overlaps as well.
+			bytes = old.to_utf8()
+			lead = bytes.get(0) ?? 0
+			width = if lead < 0x80 {
+				1
+			} else if lead < 0xe0 {
+				2
+			} else if lead < 0xf0 {
+				3
+			} else {
+				4
+			}
+			suffix = Str.from_utf8(bytes.drop_first(width)) ?? ""
+			if suffix.concat(after).contains(old) {
+				Err("oldText matches more than once")
+			} else {
+				Ok(before.concat(new).concat(after))
+			}
+		}
+		[_] => Err("oldText not found")
+		_ => Err("oldText matches more than once")
+	}
+}
+
+expect replace_unique("before\n雪\nafter", "雪", "rain") == Ok("before\nrain\nafter")
+expect replace_unique("雪雪雪", "雪雪", "x") == Err("oldText matches more than once")
 
 source = |arguments| {
 	parsed : Try({ source : Str }, _)

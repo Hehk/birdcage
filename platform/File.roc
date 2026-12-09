@@ -8,4 +8,7 @@ File := [].{
 	read_synced_bytes! : Str, U64 => Try(List(U8), Error)
 	create_synced! : Str, List(U8) => Try({}, Error)
 	append_synced! : Str, Str, U64 => Try({}, Error)
+
+	read_beneath! : Str, Str, U64 => Try(Str, Str)
+	replace_beneath! : Str, Str, Str => Try({}, Str)
 }
