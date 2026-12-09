@@ -33,9 +33,9 @@ pub fn main(init: std.process.Init) !void {
         .compile_wasm => {
             try argv.appendSlice(a, &.{ "--size", "134217728", "--tmpfs", "/tmp", "--proc", "/proc", "--dev", "/dev", "--setenv", "HOME", "/tmp", "--chdir", "/tmp" });
             for ([_][2][]const u8{
-                .{ ".tools/roc/roc", "/roc" },                                .{ try executable(init, "zig"), "/zig" },
-                .{ args[3], "/compile" },                                     .{ args[4], "/host.o" },
-                .{ "codemode-platform/wasm/main.roc", "/platform/main.roc" }, .{ "codemode-platform/wasm/Tools.roc", "/platform/Tools.roc" },
+                .{ ".tools/roc/roc", "/roc" },                           .{ try executable(init, "zig"), "/zig" },
+                .{ args[3], "/compile" },                                .{ args[4], "/host.o" },
+                .{ "codemode-platform/main.roc", "/platform/main.roc" }, .{ "codemode-platform/Tools.roc", "/platform/Tools.roc" },
             }) |pair| try argv.appendSlice(a, &.{ "--ro-bind", pair[0], pair[1] });
             try argv.appendSlice(a, &.{ "--remount-ro", "/", "/compile" });
         },

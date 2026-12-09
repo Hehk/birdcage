@@ -118,25 +118,25 @@ fn wasmFixture(b: *std.Build, helpers: CodemodeHelpers, bridge: std.Build.LazyPa
     run.addArtifactArg(helpers.launch);
     run.addArtifactArg(helpers.compile);
     run.addFileArg(bridge);
-    run.addFileInput(b.path("codemode-platform/wasm/main.roc"));
-    run.addFileInput(b.path("codemode-platform/wasm/Tools.roc"));
+    run.addFileInput(b.path("codemode-platform/main.roc"));
+    run.addFileInput(b.path("codemode-platform/Tools.roc"));
     run.addFileInput(b.path(".tools/roc/roc"));
     run.setStdIn(.{ .lazy_path = b.path("tests/read_fixture.roc-body") });
     return run.captureStdOut(.{ .basename = "read_fixture.wasm" });
 }
 
 fn wasmBridge(b: *std.Build) std.Build.LazyPath {
-    const platform = b.path("codemode-platform/wasm/main.roc");
+    const platform = b.path("codemode-platform/main.roc");
     const inputs = [_]std.Build.LazyPath{
         platform,
-        b.path("codemode-platform/wasm/Tools.roc"),
+        b.path("codemode-platform/Tools.roc"),
     };
     const bindings = rocBindings(b, platform, &inputs);
 
     const bridge = b.addObject(.{
         .name = "codemode-wasm-bridge",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("codemode-platform/wasm/bridge.zig"),
+            .root_source_file = b.path("codemode-platform/bridge.zig"),
             .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding }),
             .optimize = .small,
             .imports = &.{.{ .name = "abi", .module = b.createModule(.{ .root_source_file = bindings }) }},

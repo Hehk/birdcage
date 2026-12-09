@@ -15,9 +15,9 @@ main! = |_args| {
 		Path.rename!("build/glue/roc_platform_abi.zig", "build/roc_platform_abi.zig")?
 	}
 
-	tools = Path.read_utf8!("codemode-platform/wasm/Tools.roc")?
+	tools = Path.read_utf8!("codemode-platform/Tools.roc")?
 	literal = Json.to_str(tools).replace_each("$", "\\$")
-	module_source = "# Generated from codemode-platform/wasm/Tools.roc by scripts/build.roc.\nCodemodeToolsGen := [].{\n\ttool : Str\n\ttool = ${literal}\n}\n"
+	module_source = "# Generated from codemode-platform/Tools.roc by scripts/build.roc.\nCodemodeToolsGen := [].{\n\ttool : Str\n\ttool = ${literal}\n}\n"
 	generated = Path.utf8("src/core/CodemodeToolsGen.roc")
 	if !Path.exists!(generated)? or Path.read_utf8!(generated)? != module_source {
 		Path.write_utf8!(generated, module_source)?
