@@ -191,7 +191,8 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 	)
 
 	# Accepting a response and receiving a message compete for the same SQLite writer.
-	accept_block! : Storage, Str, Str, List(BlockItem) => Try([Accepted(List(PendingCall)), Superseded], Error)
+	BlockResult : [Accepted(List(TurnEvent)), Superseded]
+	accept_block! : Storage, Str, Str, List(BlockItem) => Try(BlockResult, Error)
 	accept_block! = |Storage.{ db, .. }, session, turn, items| {
 		transaction!(
 			db,
@@ -199,19 +200,26 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 				if !query!(db, "${pending_messages_sql} LIMIT 1", [session, turn])?.is_empty() {
 					return Ok(Superseded)
 				}
-				var $queue = []
+				var $events = []
 				for item in items {
-					match item {
-						Assistant(text) => append_text!(db, session, turn, "assistant", text)?
-						Answer(text) => append_text!(db, session, turn, "answer", text)?
-						Reasoning(text) => append_text!(db, session, turn, "reasoning", text)?
-						Call(call) => {
-							event_id = insert_call!(db, session, turn, call)?
-							$queue = $queue.append({ name: call.name, call_id: call.call_id, arguments: call.arguments, event_id })
+					event = match item {
+						Assistant(text) => {
+							append_text!(db, session, turn, "assistant", text)?
+							Assistant(text)
 						}
+						Answer(text) => {
+							append_text!(db, session, turn, "answer", text)?
+							Answer(text)
+						}
+						Reasoning(text) => {
+							append_text!(db, session, turn, "reasoning", text)?
+							Reasoning(text)
+						}
+						Call(call) => Call(insert_call!(db, session, turn, call)?, call)
 					}
+					$events = $events.append(event)
 				}
-				Ok(Accepted($queue))
+				Ok(Accepted($events))
 			},
 		)
 	}
