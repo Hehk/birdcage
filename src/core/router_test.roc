@@ -132,7 +132,7 @@ router_failures! = |db| {
 	RouterAgent.run!(
 		db,
 		id,
-		|_| Ok({}),
+		|_| Err("worker queue full"),
 		|input| {
 			outputs = input.keep_if(|item| item.type == "function_call_output")
 			if outputs.is_empty() {
@@ -157,8 +157,8 @@ router_failures! = |db| {
 	)?
 	events = db.session_events!("router", "0", "100").map_err(Storage.error_message)?
 	queued = db.source_inputs!(id).map_err(Storage.error_message)?
-	if queued.map(|q| q.session_id) != ["other"] {
-		return Err("Script trap lost a successful send")
+	if queued.map(|q| q.session_id) != ["other"] or !db.recoverable_sources!().map_err(Storage.error_message)?.contains(id) {
+		return Err("Missed worker wake or script trap lost a successful send")
 	}
 	if !events.any(|e| e.turn_id == id and e.kind == "turn_finished" and e.content == "Job could not run.") {
 		return Err("Guest failure did not reach a final reply")
@@ -231,21 +231,9 @@ immediate_wake! = |db, session| {
 
 summary! = |db, dir, session| {
 	call = { name: "codemode", event_id: "777", call_id: "summary", arguments: Json.to_str({ source: "Tools.send_summary!(\"The menu is ready\")" }) }
-	# Lose the first wake after the durable send. Replay must wake the same source.
-	blocked! = WorkerAgent.live(db, "", session, |_| Err("queue full")).tool
-	if blocked!(call) != Err("queue full") {
-		return Err("Summary did not attempt to wake the router")
-	}
+	blocked! = WorkerAgent.live(db, "", session, |_| Err("router queue full")).tool
+	message = blocked!(call)?
 	reopened = Storage.open!(dir).map_err(Storage.error_message)?
-	events = reopened.session_events!("router", "0", "300").map_err(Storage.error_message)?
-	pending = events.keep_if(|e| e.kind == "worker_summary")
-	message = match pending {
-		[entry] => entry.id
-		_ => return Err("Expected one worker summary")
-	}
-	if !reopened.recoverable_sources!().map_err(Storage.error_message)?.contains(message) {
-		return Err("Summary was not recoverable")
-	}
 	wake! = |id| RouterAgent.run!(
 		reopened,
 		id,
@@ -263,12 +251,15 @@ summary! = |db, dir, session| {
 		},
 	)
 	send! = WorkerAgent.live(reopened, "", session, wake!).tool
-	if send!(call) != Ok(message) or send!(call) != Ok(message) {
-		return Err("Replay lost the summary message ID")
+	if send!(call) != Ok(message) or !reopened.recoverable_sources!().map_err(Storage.error_message)?.contains(message) {
+		return Err("Replay should return the queued ID without waking the router")
 	}
+	# Recovery handles the missed wake. A new send should wake the router immediately.
+	wake!(message)?
+	fresh = send!({ ..call, event_id: "778" })?
 	after = reopened.session_events!("router", "0", "300").map_err(Storage.error_message)?
-	if after.keep_if(|e| e.kind == "worker_summary").len() != 1 or after.keep_if(|e| e.turn_id == message and e.content == "Your menu is ready.").len() != 1 {
-		return Err("Expected one summary and one router reply")
+	if after.keep_if(|e| e.kind == "worker_summary").map(|e| e.id) != [message, fresh] or after.keep_if(|e| e.content == "Your menu is ready.").map(|e| e.turn_id) != [message, fresh] {
+		return Err("Expected one router reply per summary")
 	}
 	Ok({})
 }

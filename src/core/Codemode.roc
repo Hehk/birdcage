@@ -3,6 +3,7 @@ import pf.File
 import pf.Hash
 import pf.Process
 import pf.Sandbox
+import pf.Stderr
 import pf.Wasm
 import "../../codemode-platform/router/main.roc" as router_main : Str
 import "../../codemode-platform/router/Tools.roc" as router_tools : Str
@@ -40,8 +41,8 @@ Codemode := { agent : [Worker(Str, (Str => Try({}, Str))), Router(Str, (Str => T
 	dispatch! = |runtime, request| {
 		Codemode.{ storage, agent } = runtime
 		workspace = session_paths(runtime).workspace
-		source_message = match agent {
-			Router(id, _) => Ok(id)
+		router = match agent {
+			Router(source, wake!) => Ok((source, wake!))
 			Worker(_, _) => Err("Missing router source message")
 		}
 		match request {
@@ -74,17 +75,24 @@ Codemode := { agent : [Worker(Str, (Str => Try({}, Str))), Router(Str, (Str => T
 				storage.read_turns!(id, offset, count).map_ok(bounded_rows).map_err(Storage.error_message)
 			}
 			SendSummary(summary) => match agent {
-				Worker(id, _) => storage.queue_summary!(id, summary).map_err(Storage.error_message)
+				Worker(id, wake!) => {
+					message = storage.queue_summary!(id, summary).map_err(Storage.error_message)?
+					notify!(wake!, message)
+					Ok(message)
+				}
 				Router(_, _) => Err("Only workers can send summaries")
 			}
 			CreateSession(text) => {
-				source = source_message?
+				(source, wake!) = router?
 				id = Uuid.v4!().map_err(|RandomFailure(detail)| detail)?
 				_ = storage.create_worker!(source, id, text).map_err(Storage.error_message)?
+				notify!(wake!, id)
 				Ok(id)
 			}
 			SendToSession(id, text) => {
-				_ = storage.send_input!(source_message?, id, text).map_err(Storage.error_message)?
+				(source, wake!) = router?
+				_ = storage.send_input!(source, id, text).map_err(Storage.error_message)?
+				notify!(wake!, id)
 				Ok(id)
 			}
 		}
@@ -144,6 +152,12 @@ Codemode := { agent : [Worker(Str, (Str => Try({}, Str))), Router(Str, (Str => T
 			}
 		}
 	}
+}
+
+# The message is already durable. A missed wake leaves it queued for recovery.
+notify! = |wake!, id| match wake!(id) {
+	Ok({}) => {}
+	Err(detail) => Stderr.line!("Could not wake ${id}: ${detail}")
 }
 
 session_paths : Codemode -> Session.Paths
@@ -269,24 +283,14 @@ append_file! = |path, line| {
 	File.append_synced!(path, line, journal_limit).map_err(|error| "Append journal: ${error.detail}")
 }
 
-resolve! = |raw, recorded, path, runtime| {
-	request = ToolRequest.decode(raw)?
-	reply = match recorded {
-		Ok(saved) => saved
-		Err(_) => {
-			fresh = runtime.dispatch!(request)
-			append_file!(path, encode_line(fresh))?
-			fresh
-		}
+resolve! = |raw, recorded, path, runtime| match recorded {
+	Ok(saved) => Ok(saved)
+	Err(_) => {
+		request = ToolRequest.decode(raw)?
+		reply = runtime.dispatch!(request)
+		append_file!(path, encode_line(reply))?
+		Ok(reply)
 	}
-	# A wake can be retried without repeating the journaled enqueue.
-	Codemode.{ agent, .. } = runtime
-	match (request, reply, agent) {
-		(SendSummary(_), Ok(id), Worker(_, wake!)) => wake!(id)?
-		(CreateSession(_), Ok(id), Router(_, wake!)) | (SendToSession(_, _), Ok(id), Router(_, wake!)) => wake!(id)?
-		_ => {}
-	}
-	Ok(reply)
 }
 
 recover_history : List(U8) -> Try({ retained : U64, recorded : List(Codemode.Outcome) }, Str)
