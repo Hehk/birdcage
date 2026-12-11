@@ -1,8 +1,11 @@
 import pf.Task
+import pf.Stderr
+import AgentTurn
 import OpenAI
 import Session
 import Storage
 import Codemode
+import CodemodeToolsGen
 
 WorkerAgent := [].{
 	Effects : {
@@ -11,21 +14,22 @@ WorkerAgent := [].{
 		initial_metadata : (Str => Try(Metadata, Str)),
 	}
 
-	live : Str -> Effects
-	live = |openai_api_key| {
-		model: |input| OpenAI.request!(
-			openai_api_key,
-			{
-				model: "gpt-6.2-sol",
-				input,
-				store: False,
-				text: { format: { type: "text" } },
-				include: ["reasoning.encrypted_content"],
-				reasoning: { effort: "medium" },
-				tools: [Codemode.definition],
-			},
-		),
-		tool: Codemode.run!,
+	live : Storage, Str -> Effects
+	live = |storage, openai_api_key| {
+		model: |input| AgentTurn.request!(openai_api_key, CodemodeToolsGen.worker, input),
+		tool: |workspace, event, call| {
+			runtime = Codemode.{ agent: Worker, session: "${workspace}/..", workspace, storage }
+			result = match OpenAI.codemode_source(call.arguments) {
+				Ok(source) => runtime.run!(event, source)?
+				Err(detail) => Err(detail)
+			}
+			Ok(
+				match result {
+					Ok(reply) => reply
+					Err(detail) => "Error: ${detail}"
+				},
+			)
+		},
 		initial_metadata: |opening| generate_metadata!(openai_api_key, opening),
 	}
 
@@ -41,29 +45,60 @@ WorkerAgent := [].{
 			Err(error) => return Err("Could not claim input for session ${id}: ${Storage.error_message(error)}")
 		}
 		start_initial_metadata!(storage, id, claimed, effects)
-		WorkerAgent.resume!(storage, id, claimed, "", effects, format_update!)
+		WorkerAgent.resume!(storage, id, claimed, effects, format_update!)
 	}
 
-	resume! : Storage, Str, Storage.ClaimedInput, Str, Effects, (Completion => Str) => Try({}, Str)
-	resume! = |storage, id, claimed, saved, effects, format_update!| {
-		match Session.continue!(storage, id) {
+	# Reserve a task before claiming. An open turn already has a drainer (or needs recovery).
+	wake! : Storage, Str, Effects, (Completion => Str) => Try({}, Str)
+	wake! = |storage, id, effects, format_update!| {
+		for event_id in storage.next_runnable_input!(id).map_err(Storage.error_message)? {
+			result = Task.after!(
+				|| storage.claim_input!({ session_id: id, event_id }),
+				|claimed| {
+					match drain!(storage, id, claimed, effects, format_update!) {
+						Ok({}) => {}
+						Err(detail) => Stderr.line!("Worker ${id}: ${detail}")
+					}
+				},
+			)
+			match result {
+				Ok(_) | Err(PrepareFailed(InputUnavailable)) => {}
+				Err(PrepareFailed(error)) => return Err(Storage.error_message(error))
+				Err(Rejected(detail)) => return Err("Could not schedule worker ${id}: ${detail}")
+			}
+		}
+		Ok({})
+	}
+
+	resume! : Storage, Str, Storage.ClaimedInput, Effects, (Completion => Str) => Try({}, Str)
+	resume! = |storage, id, claimed, effects, format_update!| {
+		match Session.continue!(storage, id, claimed.turn_id) {
 			Ok(conversation) => {
-				state : State
-				state = if saved.is_empty() {
-					{ input: conversation.messages.map(OpenAI.message_item), calls: [], round: 0, answer: "" }
-				} else {
-					Json.parse(saved).map_err(|_| "Invalid worker checkpoint")?
-				}
-				if saved.is_empty() {
-					storage.start_worker!(claimed.turn_id, Json.to_str(state)).map_err(Storage.error_message)?
-				}
+				events = storage.turn_events!(claimed.turn_id).map_err(Storage.error_message)?
+				state = replay(conversation.messages, events)?
 				match drive!(storage, id, conversation.workspace, claimed, effects, format_update!, state) {
 					Ok({}) => Ok({})
-					Err(WorkerFailed(detail)) => fail_turn!(storage, id, claimed, format_update!, detail)
+					Err(TurnFailed(detail)) => fail_turn!(storage, id, claimed, format_update!, detail)
 					Err(CheckpointFailed(detail)) => Err(detail)
 				}
 			}
 			Err(error) => fail_turn!(storage, id, claimed, format_update!, continue_session_message(id, error))
+		}
+	}
+}
+
+drain! = |storage, id, first, effects, format_update!| {
+	var $claimed = first
+	while True {
+		start_initial_metadata!(storage, id, $claimed, effects)
+		WorkerAgent.resume!(storage, id, $claimed, effects, format_update!)?
+		$claimed = match storage.next_runnable_input!(id).map_err(Storage.error_message)? {
+			[event_id] => match storage.claim_input!({ session_id: id, event_id }) {
+				Ok(claimed) => claimed
+				Err(InputUnavailable) => return Ok({})
+				Err(error) => return Err(Storage.error_message(error))
+			}
+			_ => return Ok({})
 		}
 	}
 }
@@ -160,9 +195,58 @@ continue_session_message = |id, error| match error {
 	CreateWorkspaceFailed(io) => "Could not create workspace for session ${id}: ${io.detail}"
 }
 
-QueuedCall : { name : Str, call_id : Str, arguments : Str, event_id : Str }
+State : AgentTurn.State
 
-State : { input : List(OpenAI.InputItem), calls : List(QueuedCall), round : U64, answer : Str }
+replay = |messages, events| {
+	var $state : State
+	var $state = { input: messages.map(OpenAI.message_item), calls: [], round: 0, answer: "" }
+	for event in events {
+		state = $state
+		$state = match event.kind {
+			"message_received" | "user" => correct(state, [event.content])
+			"reasoning" => {
+				item = Json.parse(event.content).map_err(|_| "Invalid reasoning event")?
+				{ ..state, input: state.input.append(OpenAI.replay_item(Reasoning(item))) }
+			}
+			"assistant" | "answer" => {
+				terminal = event.kind == "answer"
+				{
+					..state,
+					input: state.input.append(OpenAI.message_item({ role: "assistant", content: event.content })),
+					answer: if terminal {
+						state.answer.concat(event.content)
+					} else {
+						""
+					},
+					round: if terminal and state.answer.is_empty() {
+						state.round + 1
+					} else {
+						state.round
+					},
+				}
+			}
+			"tool_call" => {
+				call = { name: event.tool, call_id: event.call_id, arguments: event.arguments }
+				{
+					..state,
+					calls: state.calls.append({ name: event.tool, call_id: event.call_id, arguments: event.arguments, event_id: event.id }),
+					input: state.input.append(OpenAI.replay_item(ToolCall(call))),
+					round: if state.calls.is_empty() {
+						state.round + 1
+					} else {
+						state.round
+					},
+				}
+			}
+			"tool_result" => match state.calls {
+				[call, .. as rest] if call.event_id == event.call_event => AgentTurn.with_output({ ..state, calls: rest }, call, event.content)
+				_ => return Err("Tool result without its pending call")
+			}
+			_ => return Err("Unexpected worker turn event: ${event.kind}")
+		}
+	}
+	Ok($state)
+}
 
 correct : State, List(Str) -> State
 correct = |state, texts| {
@@ -171,7 +255,7 @@ correct = |state, texts| {
 }
 
 refresh! = |storage, id, turn, state| {
-	texts = storage.consume_worker_corrections!(id, turn, |items| Json.to_str(correct(state, items))).map_err(Storage.error_message)?
+	texts = storage.consume_worker_corrections!(id, turn).map_err(Storage.error_message)?
 	Ok(
 		if texts.is_empty() {
 			state
@@ -181,7 +265,7 @@ refresh! = |storage, id, turn, state| {
 	)
 }
 
-drive! : Storage, Str, Str, Storage.ClaimedInput, WorkerAgent.Effects, (WorkerAgent.Completion => Str), State => Try({}, [WorkerFailed(Str), CheckpointFailed(Str)])
+drive! : Storage, Str, Str, Storage.ClaimedInput, WorkerAgent.Effects, (WorkerAgent.Completion => Str), State => Try({}, AgentTurn.Error)
 drive! = |storage, id, workspace, claimed, effects, format_update!, initial| {
 	turn = claimed.turn_id
 	var $next = initial
@@ -191,40 +275,53 @@ drive! = |storage, id, workspace, claimed, effects, format_update!, initial| {
 			[queued, .. as rest] => {
 				call = { name: queued.name, call_id: queued.call_id, arguments: queued.arguments }
 				tool! = effects.tool
-				output = tool!(workspace, queued.event_id, call).map_err(|detail| WorkerFailed(detail))?
-				input = state.input.append(OpenAI.tool_output(call.call_id, output))
-				$next = { ..state, calls: rest, input }
-				storage.finish_call!(id, turn, queued.event_id, call, output, Json.to_str($next)).map_err(|e| CheckpointFailed(Storage.error_message(e)))?
+				event = queued.event_id
+				output = tool!(workspace, event, call).map_err(|detail| CheckpointFailed(detail))?
+				next = AgentTurn.with_output({ ..state, calls: rest }, call, output)
+				storage.finish_call!(id, turn, event, call, output).map_err(|e| CheckpointFailed(Storage.error_message(e)))?
+				$next = next
 			}
 			[] => {
-				boundary = refresh!(storage, id, turn, state).map_err(|detail| CheckpointFailed(detail))?
+				boundary = refresh!(storage, id, turn, state).map_err(|e| CheckpointFailed(e))?
 				if !boundary.answer.is_empty() {
 					update = format_update!({ instruction: claimed.text, outcome: boundary.answer, failed: False })
-					if storage.try_finish_turn!(id, turn, boundary.answer, update).map_err(|error| CheckpointFailed(Storage.error_message(error)))? {
-						break
+					if storage.try_finish_turn!(id, turn, boundary.answer, update).map_err(|e| CheckpointFailed(Storage.error_message(e)))? {
+						return Ok({})
 					}
 					$next = boundary
 				} else {
 					if boundary.round >= 64 {
-						return Err(WorkerFailed("Worker round limit reached"))
+						return Err(TurnFailed("Agent turn round limit reached"))
 					}
 					model! = effects.model
 					response = match model!(boundary.input) {
-						Ok(replies) => accept(boundary, replies)
-						Err(e) => Err(OpenAI.error_message(e))
+						Ok(replies) => AgentTurn.batch(boundary, replies).map_ok(|accepted| (replies, accepted))
+						Err(error) => Err(OpenAI.error_message(error))
 					}
 					match response {
-						Ok(batch) => {
-							accepted = storage.accept_block!(id, turn, batch.items, |calls| Json.to_str({ ..batch.state, calls })).map_err(|e| CheckpointFailed(Storage.error_message(e)))?
+						Ok((replies, batch)) => {
+							text_kind = if batch.calls.is_empty() {
+								"answer"
+							} else {
+								"assistant"
+							}
+							items = replies.map(
+								|reply| match reply {
+									Text(content) => Entry(text_kind, content)
+									Reasoning(item) => Entry("reasoning", Json.to_str(item))
+									ToolCall(call) => Call(call)
+								},
+							)
+							accepted = storage.accept_block!(id, turn, items).map_err(|e| CheckpointFailed(Storage.error_message(e)))?
 							$next = match accepted {
-								Accepted(calls) => { ..batch.state, calls }
+								Accepted(calls) => { ..batch, calls }
 								Superseded => boundary
 							}
 						}
 						Err(detail) => {
 							fresh = refresh!(storage, id, turn, boundary).map_err(|e| CheckpointFailed(e))?
 							if fresh.input.len() == boundary.input.len() {
-								return Err(WorkerFailed(detail))
+								return Err(TurnFailed(detail))
 							}
 							$next = fresh
 						}
@@ -233,44 +330,4 @@ drive! = |storage, id, workspace, claimed, effects, format_update!, initial| {
 			}
 		}
 	}
-	Ok({})
-}
-
-accept : State, List(OpenAI.Reply) -> Try({ state : State, items : List([Text(Str), Call(OpenAI.ToolCall)]) }, Str)
-accept = |state, replies| {
-	var $ids = []
-	var $items = []
-	var $texts = []
-	for item in replies {
-		match item {
-			ToolCall(call) => {
-				if call.name != "codemode" or call.call_id.trim().is_empty() or $ids.contains(call.call_id) {
-					return Err("Invalid worker tool call")
-				}
-				$ids = $ids.append(call.call_id)
-				$items = $items.append(Call(call))
-			}
-			Text(text) => {
-				$texts = $texts.append(text)
-				$items = $items.append(Text(text))
-			}
-			Reasoning(_) => {}
-		}
-	}
-	answer = if $ids.is_empty() {
-		Str.join_with($texts, "")
-	} else {
-		""
-	}
-	if $ids.is_empty() and answer.trim().is_empty() {
-		return Err("Model returned no terminal answer")
-	}
-	Ok({
-		state: { ..state, input: state.input.concat(replies.map(OpenAI.replay_item)), round: state.round + 1, answer },
-		items: if $ids.is_empty() {
-			[]
-		} else {
-			$items
-		},
-	})
 }

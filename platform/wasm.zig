@@ -4,17 +4,27 @@ const runtime = @import("codemode/wasm.zig");
 const Result = h.abi.WasmEvalResult;
 const CompileResult = h.abi.WasmCompileResult;
 
-export fn roc_wasm_compile(source: h.Str) CompileResult {
+export fn roc_wasm_source_hash(source: h.Str) h.Str {
     defer source.decref(&h.host);
-    return compile(source.asSlice()) catch |err| h.fail(CompileResult, h.abi.WasmCompileErr{
+    var hash: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(source.asSlice(), &hash, .{});
+    return h.str(&std.fmt.bytesToHex(hash, .lower));
+}
+
+export fn roc_wasm_compile(agent: h.abi.RouterOrWorker, source: h.Str) CompileResult {
+    defer source.decref(&h.host);
+    return compile(agent, source.asSlice()) catch |err| h.fail(CompileResult, h.abi.WasmCompileErr{
         .tag = .CompilerUnavailable,
         .payload = .{ .compiler_unavailable = h.str(@errorName(err)) },
     });
 }
 
-fn compile(source: []const u8) !CompileResult {
+fn compile(agent: h.abi.RouterOrWorker, source: []const u8) !CompileResult {
     // Bound the stdin write before spawning; the child checks the body again.
-    if (source.len > 16 * 1024) return error.SourceTooLarge;
+    if (source.len > 16 * 1024) return h.fail(CompileResult, h.abi.WasmCompileErr{
+        .tag = .CompilationFailure,
+        .payload = .{ .compilation_failure = h.str("SourceTooLarge") },
+    });
     const linux = std.os.linux;
     const fd = linux.memfd_create("wasm-compiler-diagnostic", linux.MFD.CLOEXEC);
     if (linux.errno(fd) != .SUCCESS) return error.CompilerDiagnosticUnavailable;
@@ -23,7 +33,7 @@ fn compile(source: []const u8) !CompileResult {
     defer diagnostic.close(h.io);
 
     var child = try std.process.spawn(h.io, .{
-        .argv = &.{ "timeout", "--kill-after=2s", "35s", "build/codemode/compile", "build/codemode/wasm-host.o" },
+        .argv = &.{ "timeout", "--kill-after=2s", "35s", "build/codemode/compile", @tagName(agent) },
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .{ .file = diagnostic },
@@ -121,5 +131,9 @@ fn finish(slot: *?Suspended, call: *runtime.Invocation, result: anyerror!runtime
 }
 
 fn failure(err: anyerror) Result {
-    return h.fail(Result, h.str(@errorName(err)));
+    const detail = h.str(@errorName(err));
+    return switch (err) {
+        error.GuestTrapped, error.OutOfFuel, error.CallFailed, error.ResultTooLarge, error.ReplyTooLarge, error.InvalidResult, error.InvalidUtf8 => h.ok(Result, h.abi.DoneOrNext{ .tag = .Done, .payload = .{ .done = h.fail(h.abi.WasmEvalOkDoneResult, detail) } }),
+        else => h.fail(Result, detail),
+    };
 }

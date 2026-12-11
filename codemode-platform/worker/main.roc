@@ -1,4 +1,4 @@
-platform "codemode-platform"
+platform "worker-agent"
 	requires {
 		main! : {} => Try(Str, Str)
 	}

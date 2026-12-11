@@ -1,0 +1,335 @@
+app [main!] { pf: platform "../../platform/main.roc", wire: "../codemode-protocol/main.roc" }
+import pf.Stdout
+import pf.Sqlite
+import pf.Wasm
+import pf.Task
+import Storage
+import RouterAgent
+import WorkerAgent
+
+# Resume an accepted call, then interrupt the final SQL commit.
+recovery! = |db, dir| {
+	message = "Start another session"
+	id = db.append_user_message!(message).map_err(Storage.error_message)?
+	script = "snapshot = Tools.sessions_list!()?\n_ = Tools.create_session!(\"Another\")?\nOk(snapshot)"
+	call = { name: "codemode", call_id: "same", arguments: Json.to_str({ source: script }) }
+	RouterAgent.record!(db, id, Response([ToolCall(call)])).map_err(Storage.error_message)?
+	runtime = RouterAgent.runtime(db, id, |_| Ok({}))
+	original = runtime.run!("${id}-1", script)?
+	inputs = db.source_inputs!(id).map_err(Storage.error_message)?
+	if inputs.len() != 1 {
+		return Err("Create did not queue its input before the router replied")
+	}
+	# Change the read result before reopening; recovery must use the original snapshot.
+	other = db.append_user_message!("Other").map_err(Storage.error_message)?
+	_ = db.create_worker!(other, "other", "Other").map_err(Storage.error_message)?
+	reopened = Storage.open!(dir).map_err(Storage.error_message)?
+	conn = Sqlite.open!("${dir}/sessions.sqlite3").map_err(Str.inspect)?
+	Sqlite.exec!(conn, "CREATE TRIGGER reject_finish BEFORE INSERT ON chat_events WHEN NEW.router_turn_kind='turn_finished' BEGIN SELECT RAISE(ABORT,'stop'); END").map_err(Str.inspect)?
+	failed = RouterAgent.run!(
+		reopened,
+		id,
+		|_| Ok({}),
+		|input| {
+			item = input.last().map_err(|_| InvalidResponse)?
+			if Ok(item.?output ?? "missing") != original {
+				return Err(InvalidResponse)
+			}
+			Ok([Text("Queued after checking.")])
+		},
+	)
+	if failed.is_ok() or reopened.source_inputs!(id).map_err(Storage.error_message)? != inputs {
+		return Err("Router replay or rejected reply changed queued inputs")
+	}
+	Sqlite.exec!(conn, "DROP TRIGGER reject_finish").map_err(Str.inspect)?
+	# Reopen with the older double-tagged responses and results, without asking the model again.
+	Sqlite.exec!(conn, "UPDATE chat_events SET content=json_object(CASE router_turn_kind WHEN 'model_response' THEN 'Response' ELSE 'Result' END,json(content)) WHERE role='model' AND source_chat_event_id=${id}").map_err(Str.inspect)?
+	Sqlite.close!(conn).map_err(Str.inspect)?
+	upgraded = Storage.open!(dir).map_err(Storage.error_message)?
+	RouterAgent.run!(upgraded, id, |_| Ok({}), |_| Err(InvalidResponse))?
+	queued = reopened.source_inputs!(id).map_err(Storage.error_message)?
+	if queued != inputs {
+		return Err("Router recovery lost its read or generated assignment")
+	}
+	events = reopened.session_events!("router", "0", "100").map_err(Storage.error_message)?
+	if !events.any(|e| e.turn_id == id and e.kind == "turn_finished" and e.content == "Queued after checking.") {
+		return Err("Router turn did not finish with its final answer")
+	}
+	if queued.len() != 1 or !reopened.unrouted_content!(id).map_err(Storage.error_message)?.is_empty() {
+		return Err("Committed route still pending")
+	}
+	RouterAgent.run!(reopened, id, |_| Ok({}), |_| Err(InvalidResponse))?
+	if reopened.source_inputs!(id).map_err(Storage.error_message)? != queued {
+		return Err("Duplicate assignment after route commit")
+	}
+	Ok({})
+}
+
+both_agents! = |db| {
+	id = db.append_user_message!("Start two jobs").map_err(Storage.error_message)?
+	RouterAgent.run!(
+		db,
+		id,
+		|_| Ok({}),
+		|input| {
+			outputs = input.keep_if(|item| item.type == "function_call_output")
+			if outputs.is_empty() {
+				calls = ["one", "two"].map(|label| ToolCall({ name: "codemode", call_id: label, arguments: Json.to_str({ source: "Tools.create_session!(\"Same job\")" }) }))
+				return Ok(calls)
+			}
+			if outputs.len() != 2 {
+				return Err(InvalidResponse)
+			}
+			Ok([Text("Two jobs queued.")])
+		},
+	)?
+	queued = db.source_inputs!(id).map_err(Storage.error_message)?
+	match queued {
+		[first, second] if first.session_id != second.session_id => {
+			effects : WorkerAgent.Effects
+			effects = {
+				initial_metadata: |_| Ok({ title: "One", summary: "First job" }),
+				model: |input| {
+					if input.any(|item| (item.?output ?? "") == "ready") {
+						return Ok([Text("Worker finished.")])
+					}
+					Ok([ToolCall({ name: "codemode", arguments: "{}", call_id: "worker" })])
+				},
+				tool: |_, _, _| Ok("ready"),
+			}
+			broken = WorkerAgent.run!(db, first, { ..effects, tool: |_, _, _| Err("journal unavailable") }, |result| result.outcome)
+			if broken != Err("journal unavailable") {
+				return Err("Worker consumed a durability failure")
+			}
+			turn = db.interrupted_turns!().map_err(Storage.error_message)?.keep_if(|t| t.session_id == first.session_id).first().map_err(|_| "Worker lost the interrupted turn")?
+			reopened = Storage.open!(db.sessions_directory()).map_err(Storage.error_message)?
+			WorkerAgent.resume!(reopened, first.session_id, { turn_id: turn.turn_id, text: "one" }, effects, |result| result.outcome)?
+			events = db.session_events!(first.session_id, "0", "100").map_err(Storage.error_message)?
+			if !events.any(|e| e.kind == "turn_finished" and e.content == "Worker finished.") {
+				return Err("Worker did not finish after its tool result")
+			}
+		}
+		_ => return Err("Router lost a call or reused a journal in a two-call round")
+	}
+	question = db.append_user_message!("Which one?").map_err(Storage.error_message)?
+	RouterAgent.run!(db, question, |_| Ok({}), |_| Ok([Text("Which session?")]))?
+	none = db.source_inputs!(question).map_err(Storage.error_message)?
+	events = db.session_events!("router", "0", "100").map_err(Storage.error_message)?
+	if !none.is_empty() or events.keep_if(|e| e.turn_id == question and e.kind == "turn_finished" and e.content == "Which session?").len() != 1 {
+		return Err("Clarification did not finish a router turn")
+	}
+	Ok({})
+}
+
+router_failures! = |db| {
+	id = db.append_user_message!("Try this job").map_err(Storage.error_message)?
+	RouterAgent.run!(
+		db,
+		id,
+		|_| Ok({}),
+		|input| {
+			outputs = input.keep_if(|item| item.type == "function_call_output")
+			if outputs.is_empty() {
+				source = "_ = Tools.send_to_session!(\"other\", \"Keep this\")?\ncrash \"stop\""
+				return Ok([
+					ToolCall({
+						name: "codemode",
+						call_id: "trap",
+						arguments: Json.to_str({ source: source }),
+					}),
+				])
+			}
+			if !outputs.any(|item| (item.?output ?? "").contains("GuestTrapped")) {
+				return Err(InvalidResponse)
+			}
+			Ok([Text("Job could not run.")])
+		},
+	)?
+	events = db.session_events!("router", "0", "100").map_err(Storage.error_message)?
+	queued = db.source_inputs!(id).map_err(Storage.error_message)?
+	if queued.map(|q| q.session_id) != ["other"] {
+		return Err("Script trap lost a successful send")
+	}
+	if !events.any(|e| e.turn_id == id and e.kind == "turn_finished" and e.content == "Job could not run.") {
+		return Err("Guest failure did not reach a final reply")
+	}
+	Ok({})
+}
+
+immediate_wake! = |db, session| {
+	id = db.append_user_message!("Send two messages").map_err(Storage.error_message)?
+	effects : WorkerAgent.Effects
+	effects = {
+		initial_metadata: |_| Ok({ title: "Worker", summary: "Test" }),
+		tool: |_, _, _| Err("Unexpected tool"),
+		model: |input| {
+			text = match input.last() {
+				Ok(last) => last.?content ?? ""
+				Err(_) => ""
+			}
+			if text == "first" {
+				var $wait = 0.U64
+				while (db.source_inputs!(id) ?? []).is_empty() and $wait < 200 {
+					Task.sleep!(5)
+					$wait = $wait + 1
+				}
+			}
+			Ok([Text("finished ${text}")])
+		},
+	}
+	wake! = |target| WorkerAgent.wake!(db, target, effects, |result| result.outcome)
+	RouterAgent.run!(
+		db,
+		id,
+		wake!,
+		|input| {
+			if !input.any(|item| item.type == "function_call_output") {
+				script = "_ = Tools.send_to_session!(\"${session}\", \"first\")?\nTools.send_to_session!(\"${session}\", \"second\")"
+				return Ok([ToolCall({ name: "codemode", call_id: "send", arguments: Json.to_str({ source: script }) })])
+			}
+			var $wait = 0.U64
+			while $wait < 200 {
+				events = db.session_events!(session, "0", "100").map_err(|_| InvalidResponse)?
+				finished = events.keep_if(|e| e.kind == "turn_finished").map(|e| e.content)
+				if finished == ["setup", "finished first", "finished second"] {
+					return Ok([Text("Both finished before this reply")])
+				}
+				Task.sleep!(5)
+				$wait = $wait + 1
+			}
+			Err(InvalidResponse)
+		},
+	)?
+	events = db.session_events!("router", "0", "200").map_err(Storage.error_message)?
+	if !events.any(|e| e.turn_id == id and e.content == "Both finished before this reply") {
+		return Err("Worker did not drain FIFO before the router finished")
+	}
+	Ok({})
+}
+
+response_commit! = |storage, dir, session, turn| {
+	call = { name: "codemode", call_id: "rollback-test", arguments: "{}" }
+	prior = storage.turn_events!(turn).map_err(Storage.error_message)?
+	conn = Sqlite.open!("${dir}/sessions.sqlite3").map_err(Str.inspect)?
+	Sqlite.exec!(conn, "BEGIN IMMEDIATE").map_err(Str.inspect)?
+	if storage.consume_worker_corrections!(session, turn) != Ok([]) {
+		return Err("Empty correction check needed a write lock")
+	}
+	Sqlite.exec!(conn, "ROLLBACK").map_err(Str.inspect)?
+	Sqlite.exec!(conn, "CREATE TRIGGER reject_call BEFORE INSERT ON worker_session_events WHEN NEW.kind='tool_call' BEGIN SELECT RAISE(ABORT,'stop'); END").map_err(Str.inspect)?
+	failed = storage.accept_block!(session, turn, [Entry("assistant", "planning"), Call(call)])
+	if failed.is_ok() or storage.turn_events!(turn).map_err(Storage.error_message)? != prior {
+		return Err("A rejected batch left partial events")
+	}
+	Sqlite.exec!(conn, "DROP TRIGGER reject_call").map_err(Str.inspect)?
+	Sqlite.close!(conn).map_err(Str.inspect)?
+	accepted = storage.accept_block!(session, turn, [Call(call)]).map_err(Storage.error_message)?
+	reopened = Storage.open!(dir).map_err(Storage.error_message)?
+	events = reopened.turn_events!(turn).map_err(Storage.error_message)?
+	match accepted {
+		Accepted([entry]) if events.any(|e| e.id == entry.event_id and e.call_id == call.call_id) => {}
+		_ => return Err("Recovery did not resolve the committed tool call")
+	}
+	Ok({})
+}
+
+main! = |args| {
+	dir = args.last() ?? ""
+	match test!(dir) {
+		Ok({}) => 0
+		Err(detail) => {
+			_ = Stdout.line!(detail)
+			1
+		}
+	}
+}
+
+run! : Storage, Str, U8, Str => Try(Str, Str)
+run! = |db, id, round, source| {
+	runtime = RouterAgent.runtime(db, id, |_| Ok({}))
+	match runtime.run!("${id}-${round.to_str()}", source) {
+		Ok(outcome) => outcome
+		Err(detail) => Err(detail)
+	}
+}
+
+test! : Str => Try({}, Str)
+test! = |dir| {
+	db = Storage.open!(dir).map_err(Storage.error_message)?
+	source = db.append_user_message!("Plan a menu").map_err(Storage.error_message)?
+	_ = run!(db, source, 1, "_ = Tools.create_session!(\"Plan a menu\")?\nOk(\"Starting a menu.\")")?
+	queued = db.source_inputs!(source).map_err(Storage.error_message)?
+	input = queued.first().map_err(|_| "No new session")?
+	listed = run!(db, source, 2, "Tools.sessions_list!()")?
+	if !listed.contains(input.session_id) {
+		return Err("List missed the new session")
+	}
+	search = run!(db, source, 3, "Tools.sessions_search!(\"MENU\")")?
+	if !search.contains(input.session_id) {
+		return Err("Search missed the session: ${search}")
+	}
+	split_source = db.append_user_message!("Dessert and a trip").map_err(Storage.error_message)?
+	script = "_ = Tools.send_to_session!(\"${input.session_id}\", \"Dessert\")?\nTools.create_session!(\"Plan a trip\")"
+	trip_id = run!(db, split_source, 4, script)?
+	if run!(db, split_source, 4, script)? != trip_id {
+		return Err("Replay changed the created session ID")
+	}
+	assignments = db.source_inputs!(split_source).map_err(Storage.error_message)?
+	match assignments {
+		[dessert, trip] if dessert.session_id == input.session_id and trip.session_id == trip_id and trip_id != input.session_id => {}
+		_ => return Err("Missing split assignment")
+	}
+	claimed = db.claim_input!(input).map_err(Storage.error_message)?
+	next = db.append_user_message!("Vegetarian").map_err(Storage.error_message)?
+	_ = run!(db, next, 5, "Tools.correct_session!(\"${input.session_id}\", \"${claimed.turn_id}\", \"Vegetarian\")")?
+	if !db.source_inputs!(next).map_err(Storage.error_message)?.is_empty() {
+		return Err("Correction scheduled a separate turn")
+	}
+	if db.consume_worker_corrections!(input.session_id, claimed.turn_id) != Ok(["Vegetarian"]) {
+		return Err("Missing correction")
+	}
+	if db.try_finish_turn!(input.session_id, claimed.turn_id, "Done", "Menu ready") != Ok(True) {
+		return Err("Could not finish first turn")
+	}
+	dessert = assignments.first().map_err(|_| "Missing dessert input")?
+	active = db.claim_input!(dessert).map_err(Storage.error_message)?
+	_ = response_commit!(db, dir, input.session_id, active.turn_id)?
+	second = run!(db, source, 6, "Tools.sessions_read!(\"${input.session_id}\", 1, 1)")?
+	if !second.contains("Dessert") or second.contains("Vegetarian") {
+		return Err("Wrong turn window: ${second}")
+	}
+	first = run!(db, source, 7, "Tools.sessions_read!(\"${input.session_id}\", 0, 1)")?
+	if !first.contains("Vegetarian") or first.contains("Dessert") {
+		return Err("First turn missing correction or includes next turn")
+	}
+	historical = run!(db, source, 8, "Tools.sessions_search!(\"GETARIA\")")?
+	if !historical.contains(input.session_id) {
+		return Err("Text search missed an earlier turn")
+	}
+	# Use an idle session with no older inputs.
+	fresh_source = db.append_user_message!("Fresh worker").map_err(Storage.error_message)?
+	fresh = run!(db, fresh_source, 1, "Tools.create_session!(\"Setup\")")?
+	seed = db.source_inputs!(fresh_source).map_err(Storage.error_message)?.first().map_err(|_| "Missing seed")?
+	started = db.claim_input!(seed).map_err(Storage.error_message)?
+	_ = db.try_finish_turn!(fresh, started.turn_id, "setup", "setup").map_err(Storage.error_message)?
+	_ = immediate_wake!(db, fresh)?
+	_ = recovery!(db, dir)?
+	_ = both_agents!(db)?
+	_ = router_failures!(db)?
+	changed = run!(db, source, 1, "Ok(\"different source\")")?
+	if changed != "different source" {
+		return Err("Changed source reused the first program's journal")
+	}
+	worker_call = "Tools.read!(\"menu.txt\")"
+	router_call = "Tools.sessions_search!(\"menu\")"
+	if !Wasm.compile!(Worker, worker_call).is_ok() {
+		return Err("Worker platform could not compile its own tool")
+	}
+	for (agent, forbidden) in [(Router, "Tools.sessions_query!(\"SELECT 1\")"), (Worker, router_call), (Router, worker_call)] {
+		match Wasm.compile!(agent, forbidden) {
+			Err(CompilationFailure(_)) => {}
+			_ => return Err("Expected ${Str.inspect(agent)} to reject ${forbidden} at compile time")
+		}
+	}
+	Ok({})
+}

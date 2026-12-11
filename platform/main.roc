@@ -48,6 +48,7 @@ platform "birdcage"
 		"roc_wasm_compile": Wasm.compile!,
 		"roc_wasm_eval": Wasm.eval!,
 		"roc_wasm_resume": Wasm.resume!,
+		"roc_wasm_source_hash": Wasm.source_hash!,
 	}
 	targets: {
 		x64glibc: {

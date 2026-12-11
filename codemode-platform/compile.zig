@@ -24,10 +24,13 @@ pub fn main(init: std.process.Init) !u8 {
     try std.posix.setrlimit(.CORE, .{ .cur = 0, .max = 0 });
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len != 2) return error.InvalidArguments;
-    return compileWasm(init, args[1]);
+    const agent = std.meta.stringToEnum(Agent, args[1]) orelse return error.InvalidAgent;
+    return compileWasm(init, agent);
 }
 
-fn compileWasm(init: std.process.Init, bridge_path: []const u8) !u8 {
+const Agent = enum { router, worker };
+
+fn compileWasm(init: std.process.Init, agent: Agent) !u8 {
     const io = init.io;
     const a = init.arena.allocator();
     const cwd = std.Io.Dir.cwd();
@@ -40,7 +43,7 @@ fn compileWasm(init: std.process.Init, bridge_path: []const u8) !u8 {
         return 2;
     }
     const roc = try cwd.realPathFileAlloc(io, ".tools/roc/roc", a);
-    const bridge = try cwd.realPathFileAlloc(io, bridge_path, a);
+    const bridge = try cwd.realPathFileAlloc(io, "build/codemode/wasm-host.o", a);
     var nonce: [16]u8 = undefined;
     try io.randomSecure(&nonce);
     const scratch = try std.fmt.allocPrint(a, "/tmp/birdcage-compile-{x}", .{@as(u128, @bitCast(nonce))});
@@ -50,7 +53,7 @@ fn compileWasm(init: std.process.Init, bridge_path: []const u8) !u8 {
     defer dir.close(io);
     try dir.createDir(io, "platform", .fromMode(0o700));
     for ([_][]const u8{ "main.roc", "Tools.roc" }) |name| {
-        const input = try std.fs.path.join(a, &.{ "codemode-platform", name });
+        const input = try std.fs.path.join(a, &.{ "codemode-platform", @tagName(agent), name });
         const dest = try std.fs.path.join(a, &.{ "platform", name });
         try cwd.copyFile(input, dir, dest, io, .{});
     }
@@ -60,10 +63,10 @@ fn compileWasm(init: std.process.Init, bridge_path: []const u8) !u8 {
     {
         const app = try dir.createFile(io, "codemode.roc", .{ .exclusive = true });
         defer app.close(io);
-        try app.writeStreamingAll(io, "app [main!] { pf: platform \"platform/main.roc\" }\nimport pf.Tools\nmain! = |_input| {\n");
         var lines = std.mem.splitScalar(u8, source, '\n');
         var buffer: [4096]u8 = undefined;
         var writer = app.writerStreaming(io, &buffer);
+        try writer.interface.writeAll("app [main!] { pf: platform \"platform/main.roc\" }\nimport pf.Tools\nmain! = |_input| {\n");
         while (lines.next()) |line| try writer.interface.print("    {s}\n", .{line});
         try writer.interface.writeAll("}\n");
         try writer.interface.flush();

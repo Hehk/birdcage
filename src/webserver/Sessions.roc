@@ -121,7 +121,6 @@ event_json = |event| {
 	parent_id: NullableText.from_empty(event.parent_id),
 	turn_id: NullableText.from_empty(event.turn_id),
 	source_chat_event_id: NullableText.from_empty(event.source_chat_event_id),
-	source_router_event_id: NullableText.from_empty(event.source_router_event_id),
 	worker_outcome_event_id: NullableText.from_empty(event.worker_outcome_event_id),
 	tool: NullableText.from_empty(event.tool),
 	call_id: NullableText.from_empty(event.call_id),

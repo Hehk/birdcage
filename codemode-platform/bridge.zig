@@ -10,7 +10,7 @@ var output: [max_bytes]u8 = undefined;
 
 extern "birdcage_v1" fn call_tool(src: [*]const u8, len: usize, dst: [*]u8, cap: usize) i32;
 
-const Result = abi.ToolsReadResult;
+const Result = abi.RunResult;
 const version: u8 = 1;
 
 export fn bc_read(path: abi.RocStr) Result {
@@ -36,6 +36,38 @@ export fn bc_bash(command: abi.RocStr) Result {
     return request(.{ .v = version, .tool = "bash", .command = command.asSlice() });
 }
 
+export fn bc_sessions_list() Result {
+    return request(.{ .v = version, .tool = "sessions_list" });
+}
+
+export fn bc_sessions_read(id: abi.RocStr, offset: u32, count: u32) Result {
+    defer id.decref(&host);
+    return request(.{ .v = version, .tool = "sessions_read", .session_id = id.asSlice(), .offset = offset, .count = count });
+}
+
+export fn bc_sessions_search(query: abi.RocStr) Result {
+    defer query.decref(&host);
+    return request(.{ .v = version, .tool = "sessions_search", .query = query.asSlice() });
+}
+
+export fn bc_create_session(text: abi.RocStr) Result {
+    defer text.decref(&host);
+    return request(.{ .v = version, .tool = "create_session", .text = text.asSlice() });
+}
+
+export fn bc_send_to_session(id: abi.RocStr, text: abi.RocStr) Result {
+    defer id.decref(&host);
+    defer text.decref(&host);
+    return request(.{ .v = version, .tool = "send_to_session", .session_id = id.asSlice(), .text = text.asSlice() });
+}
+
+export fn bc_correct_session(id: abi.RocStr, turn: abi.RocStr, text: abi.RocStr) Result {
+    defer id.decref(&host);
+    defer turn.decref(&host);
+    defer text.decref(&host);
+    return request(.{ .v = version, .tool = "correct_session", .session_id = id.asSlice(), .turn_id = turn.asSlice(), .text = text.asSlice() });
+}
+
 fn request(args: anytype) Result {
     var buffer: [max_bytes]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
@@ -44,7 +76,7 @@ fn request(args: anytype) Result {
     return send(writer.buffered());
 }
 
-fn send(bytes: []const u8) abi.ToolsReadResult {
+fn send(bytes: []const u8) Result {
     var reply: [max_bytes]u8 = undefined;
     const count = call_tool(bytes.ptr, bytes.len, &reply, reply.len);
     const ok = count >= 0;
@@ -53,7 +85,7 @@ fn send(bytes: []const u8) abi.ToolsReadResult {
     return toolResult(ok, reply[0..len]);
 }
 
-fn toolResult(ok: bool, bytes: []const u8) abi.ToolsReadResult {
+fn toolResult(ok: bool, bytes: []const u8) Result {
     const text = abi.RocStr.fromSlice(bytes, &host);
     return .{ .payload = std.mem.asBytes(&text).*, .tag = if (ok) .Ok else .Err };
 }

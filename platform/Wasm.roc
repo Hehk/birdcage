@@ -2,9 +2,13 @@ Wasm := [].{
 	Resume : U64
 	Step : [Next({ request : Str, resume : Resume }), Done(Try(Str, Str))]
 
-	## Compile a codemode main! body in the compiler sandbox.
+	Agent : [Router, Worker]
+
+	source_hash! : Str => Str
+
+	## Compile a codemode main! body against the selected agent platform.
 	CompileError : [CompilationFailure(Str), CompilerUnavailable(Str)]
-	compile! : Str => Try(List(U8), CompileError)
+	compile! : Agent, Str => Try(List(U8), CompileError)
 
 	## Run to the first tool request or to completion.
 	eval! : List(U8) => Try(Step, Str)

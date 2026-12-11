@@ -16,12 +16,12 @@ Session := [].{
 		Storage.open!(directory).map_err(|error| OpenStorageFailed(error))
 	}
 
-	continue! : Storage, Str => Try(Conversation, [InvalidSessionId, ReadSessionFailed(Storage.Error), CreateWorkspaceFailed(File.Error)])
-	continue! = |storage, id| {
+	continue! : Storage, Str, Str => Try(Conversation, [InvalidSessionId, ReadSessionFailed(Storage.Error), CreateWorkspaceFailed(File.Error)])
+	continue! = |storage, id, turn| {
 		if !is_session_id(id) {
 			return Err(InvalidSessionId)
 		}
-		history = storage.load_messages!(id).map_err(|error| ReadSessionFailed(error))?
+		history = storage.prior_messages!(id, turn).map_err(|error| ReadSessionFailed(error))?
 		workspace = ensure_workspace!(storage.sessions_directory(), id).map_err(|error| CreateWorkspaceFailed(error))?
 		Ok({ workspace, messages: history })
 	}

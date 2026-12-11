@@ -41,6 +41,11 @@ pub fn build(b: *std.Build) void {
     const install = b.addInstallFileWithDir(server, .prefix, name);
     b.getInstallStep().dependOn(&install.step);
     addWasmTests(b, wasm_api, wasm_lib);
+
+    const router_test = linkWithHost(b, pkg_config, wasm_lib, host, b.path("build/librouter-test.a"), "router-test");
+    const run_router = b.addSystemCommand(&.{ "bash", "-ec", "dir=$(mktemp -d); trap 'rm -rf \"$dir\"' EXIT; \"$1\" \"$dir\"", "router-test" });
+    run_router.addFileArg(router_test);
+    b.step("test-router", "Exercise router tools against a temporary database").dependOn(&run_router.step);
 }
 
 fn linkWithHost(b: *std.Build, pkg_config: []const u8, wasm_lib: []const u8, host: *std.Build.Step.Compile, app: std.Build.LazyPath, name: []const u8) std.Build.LazyPath {
@@ -90,10 +95,11 @@ fn rocBindings(b: *std.Build, platform: std.Build.LazyPath, inputs: []const std.
 }
 
 fn wasmBridge(b: *std.Build) std.Build.LazyPath {
-    const platform = b.path("codemode-platform/main.roc");
+    // Both platforms have the same entrypoint and wire ABI; one bridge serves both.
+    const platform = b.path("codemode-platform/worker/main.roc");
     const inputs = [_]std.Build.LazyPath{
         platform,
-        b.path("codemode-platform/Tools.roc"),
+        b.path("codemode-platform/worker/Tools.roc"),
     };
     const bindings = rocBindings(b, platform, &inputs);
 
