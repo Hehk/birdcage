@@ -3,26 +3,33 @@ import pf.File
 import pf.Hash
 import pf.Process
 import pf.Sandbox
+import pf.Stderr
 import pf.Wasm
 import "../../codemode-platform/router/main.roc" as router_main : Str
 import "../../codemode-platform/router/Tools.roc" as router_tools : Str
 import "../../codemode-platform/worker/main.roc" as worker_main : Str
 import "../../codemode-platform/worker/Tools.roc" as worker_tools : Str
 import wire.ToolRequest
+import Session
 import Storage
 import Uuid
 
-Codemode := { agent : [Worker(Str, (Str => Try({}, Str))), Router(Str, (Str => Try({}, Str)))], session : Str, workspace : Str, storage : Storage }.{
+Codemode := { agent : [Worker(Str, (Str => Try({}, Str))), Router(Str, (Str => Try({}, Str)))], storage : Storage }.{
 	Outcome : Try(Str, Str)
 	RunError : [CompilationFailure(Str), RunFailure(Str)]
 	Agent : [Router, Worker]
 	CompileError : [CompilationFailure(Str), CompilerUnavailable(Str)]
 
+	validate_source : Str -> Try(Str, Str)
+	validate_source = |source| if source.to_utf8().len() > 16 * 1024 or source.trim().is_empty() {
+		Err("expected a nonempty main! body of at most 16 KiB")
+	} else {
+		Ok(source)
+	}
+
 	compile! : Agent, Str => Try(List(U8), CompileError)
 	compile! = |agent, source| {
-		if source.to_utf8().len() > 16 * 1024 or source.trim().is_empty() {
-			return Err(CompilationFailure("Expected a nonempty main! body of at most 16 KiB"))
-		}
+		_ = validate_source(source).map_err(|detail| CompilationFailure(detail))?
 		deadline = Process.monotonic_ms!() + 35000
 		dir = File.temp_dir!("/tmp/birdcage-compile-").map_err(io_error)?
 		result = build!(agent, source, dir, deadline)
@@ -31,9 +38,11 @@ Codemode := { agent : [Worker(Str, (Str => Try({}, Str))), Router(Str, (Str => T
 	}
 
 	dispatch! : Codemode, ToolRequest.Request => Try(Str, Str)
-	dispatch! = |Codemode.{ workspace, storage, agent, .. }, request| {
-		source_message = match agent {
-			Router(id, _) => Ok(id)
+	dispatch! = |runtime, request| {
+		Codemode.{ storage, agent } = runtime
+		workspace = session_paths(runtime).workspace
+		router = match agent {
+			Router(source, wake!) => Ok((source, wake!))
 			Worker(_, _) => Err("Missing router source message")
 		}
 		match request {
@@ -66,17 +75,24 @@ Codemode := { agent : [Worker(Str, (Str => Try({}, Str))), Router(Str, (Str => T
 				storage.read_turns!(id, offset, count).map_ok(bounded_rows).map_err(Storage.error_message)
 			}
 			SendSummary(summary) => match agent {
-				Worker(id, _) => storage.queue_summary!(id, summary).map_err(Storage.error_message)
+				Worker(id, wake!) => {
+					message = storage.queue_summary!(id, summary).map_err(Storage.error_message)?
+					notify!(wake!, message)
+					Ok(message)
+				}
 				Router(_, _) => Err("Only workers can send summaries")
 			}
 			CreateSession(text) => {
-				source = source_message?
+				(source, wake!) = router?
 				id = Uuid.v4!().map_err(|RandomFailure(detail)| detail)?
 				_ = storage.create_worker!(source, id, text).map_err(Storage.error_message)?
+				notify!(wake!, id)
 				Ok(id)
 			}
 			SendToSession(id, text) => {
-				_ = storage.send_input!(source_message?, id, text).map_err(Storage.error_message)?
+				(source, wake!) = router?
+				_ = storage.send_input!(source, id, text).map_err(Storage.error_message)?
+				notify!(wake!, id)
 				Ok(id)
 			}
 		}
@@ -85,12 +101,12 @@ Codemode := { agent : [Worker(Str, (Str => Try({}, Str))), Router(Str, (Str => T
 	# Replay a synced outcome; retry an effect if it has no synced outcome.
 	run! : Codemode, Str, Str => Try(Outcome, Str)
 	run! = |runtime, event_id, source| {
-		Codemode.{ agent, session, .. } = runtime
+		Codemode.{ agent, .. } = runtime
 		if !event_id.split_on("-").all(|part| (U64.from_str(part) ?? 0) > 0) {
 			return Err("Invalid codemode event ID")
 		}
 		hash = Hash.sha256!(source.to_utf8())
-		directory = "${session}/codemode/${event_id}-${hash}"
+		directory = "${session_paths(runtime).codemode}/${event_id}-${hash}"
 		File.create_dir_all_synced!(directory).map_err(|e| "Create codemode directory: ${e.detail}")?
 		journal = "${directory}/codemode.jsonl"
 		artifact = "${directory}/codemode.wasm"
@@ -136,6 +152,18 @@ Codemode := { agent : [Worker(Str, (Str => Try({}, Str))), Router(Str, (Str => T
 			}
 		}
 	}
+}
+
+# The message is already durable. A missed wake leaves it queued for recovery.
+notify! = |wake!, id| match wake!(id) {
+	Ok({}) => {}
+	Err(detail) => Stderr.line!("Could not wake ${id}: ${detail}")
+}
+
+session_paths : Codemode -> Session.Paths
+session_paths = |Codemode.{ agent, storage }| match agent {
+	Router(_, _) => Session.paths(storage, Storage.router_session.id)
+	Worker(id, _) => Session.paths(storage, id)
 }
 
 load_journal! = |path| {
@@ -255,24 +283,14 @@ append_file! = |path, line| {
 	File.append_synced!(path, line, journal_limit).map_err(|error| "Append journal: ${error.detail}")
 }
 
-resolve! = |raw, recorded, path, runtime| {
-	request = ToolRequest.decode(raw)?
-	reply = match recorded {
-		Ok(saved) => saved
-		Err(_) => {
-			fresh = runtime.dispatch!(request)
-			append_file!(path, encode_line(fresh))?
-			fresh
-		}
+resolve! = |raw, recorded, path, runtime| match recorded {
+	Ok(saved) => Ok(saved)
+	Err(_) => {
+		request = ToolRequest.decode(raw)?
+		reply = runtime.dispatch!(request)
+		append_file!(path, encode_line(reply))?
+		Ok(reply)
 	}
-	# A wake can be retried without repeating the journaled enqueue.
-	Codemode.{ agent, .. } = runtime
-	match (request, reply, agent) {
-		(SendSummary(_), Ok(id), Worker(_, wake!)) => wake!(id)?
-		(CreateSession(_), Ok(id), Router(_, wake!)) | (SendToSession(_, _), Ok(id), Router(_, wake!)) => wake!(id)?
-		_ => {}
-	}
-	Ok(reply)
 }
 
 recover_history : List(U8) -> Try({ retained : U64, recorded : List(Codemode.Outcome) }, Str)

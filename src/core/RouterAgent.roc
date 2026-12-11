@@ -10,16 +10,12 @@ RouterAgent := [].{
 	record! : Storage, Str, Event => Try({}, Storage.Error)
 	record! = |storage, id, event| {
 		match event {
-			Response(replies) => storage.append_router_event!(id, "model_response", Json.to_str(replies))
-			Result(result) => storage.append_router_event!(id, "tool_result", Json.to_str(result))
+			Response(replies) => storage.append_router_event!(id, ModelResponse(Json.to_str(replies)))
+			Result(result) => storage.append_router_event!(id, ToolResult(Json.to_str(result)))
 		}
 	}
 
-	runtime = |storage, source_chat_event_id, wake!| {
-		session = "${Storage.sessions_directory(storage)}/${Storage.router_session.id}"
-		workspace = "${session}/workspace"
-		Codemode.{ agent: Router(source_chat_event_id, wake!), session, workspace, storage }
-	}
+	runtime = |storage, source_chat_event_id, wake!| Codemode.{ agent: Router(source_chat_event_id, wake!), storage }
 	live = |key| |input| AgentTurn.request!(key, router_tools, input)
 
 	run! : Storage, Str, (Str => Try({}, Str)), (List(OpenAI.InputItem) => Try(List(OpenAI.Reply), OpenAI.Error)) => Try({}, Str)
@@ -51,11 +47,10 @@ drive! : Storage, Str, { role : Str, content : Str }, Codemode, (List(OpenAI.Inp
 drive! = |storage, id, message, runtime, model!| {
 	var $log : List(RouterAgent.Event)
 	var $log = []
-	for { kind, content } in storage.router_log!(id).map_err(|e| LeaveTurnOpen(Storage.error_message(e)))? {
-		event = match kind {
-			"model_response" => Response(Json.parse(content).map_err(|_| LeaveTurnOpen("Invalid router response"))?)
-			"tool_result" => Result(Json.parse(content).map_err(|_| LeaveTurnOpen("Invalid router result"))?)
-			_ => return Err(LeaveTurnOpen("Unknown router event: ${kind}"))
+	for entry in storage.router_log!(id).map_err(|e| LeaveTurnOpen(Storage.error_message(e)))? {
+		event = match entry {
+			ModelResponse(content) => Response(Json.parse(content).map_err(|_| LeaveTurnOpen("Invalid router response"))?)
+			ToolResult(content) => Result(Json.parse(content).map_err(|_| LeaveTurnOpen("Invalid router result"))?)
 		}
 		$log = $log.append(event)
 	}
@@ -73,14 +68,7 @@ drive! = |storage, id, message, runtime, model!| {
 						saved
 					}
 					[] => {
-						result = match OpenAI.codemode_source(call.arguments) {
-							Ok(source) => runtime.run!(call.event_id, source).map_err(|detail| LeaveTurnOpen(detail))?
-							Err(detail) => Err(detail)
-						}
-						output = match result {
-							Ok(text) => text
-							Err(detail) => "Error: ${detail}"
-						}
+						output = AgentTurn.run_tool!(runtime, call).map_err(|detail| LeaveTurnOpen(detail))?
 						fresh = { call_id: call.call_id, output }
 						RouterAgent.record!(storage, id, Result(fresh)).map_err(|e| LeaveTurnOpen(Storage.error_message(e)))?
 						fresh

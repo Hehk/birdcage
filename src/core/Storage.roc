@@ -6,7 +6,7 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 	sessions_directory : Storage -> Str
 	sessions_directory = |Storage.{ directory, .. }| directory
 
-	Error : [DatabaseFailed(Sqlite.Error), EmptyInstruction, NotFound, SourceNotFound, InputUnavailable, UnexpectedRow, MigrationFailed(Str)]
+	Error : [DatabaseFailed(Sqlite.Error), EmptyInstruction, NotFound, SourceNotFound, InputUnavailable, UnexpectedRow, UnknownEvent(Str), MigrationFailed(Str)]
 	Message : { role : Str, content : Str }
 	SessionInfo : { id : Str, kind : Str, title : Str, auto_title : Str, created_at : Str, updated_at : Str, deleted_at : Str, summary : Str }
 	SessionCursor : { activity : Str, id : Str }
@@ -41,18 +41,29 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 		}
 	}
 
+	RouterEvent : [ModelResponse(Str), ToolResult(Str)]
+	router_log! : Storage, Str => Try(List(RouterEvent), Error)
 	router_log! = |Storage.{ db, .. }, source| query_rows!(
 		db,
 		"SELECT router_turn_kind, content FROM chat_events WHERE source_chat_event_id=?1 AND role='model' ORDER BY id",
 		[source],
 		|stmt| {
-			kind = column!(stmt, 0)?
-			content = column!(stmt, 1)?
-			Ok({ kind, content })
+			match column!(stmt, 0)? {
+				"model_response" => Ok(ModelResponse(column!(stmt, 1)?))
+				"tool_result" => Ok(ToolResult(column!(stmt, 1)?))
+				kind => Err(UnknownEvent(kind))
+			}
 		},
 	)
 
-	append_router_event! = |Storage.{ db, .. }, source, kind, content| execute!(db, "INSERT INTO chat_events(role, content, source_chat_event_id, router_turn_kind, created_at) VALUES ('model', ?1, ?2, ?3, ${utc_now_sql})", [content, source, kind])
+	append_router_event! : Storage, Str, RouterEvent => Try({}, Error)
+	append_router_event! = |Storage.{ db, .. }, source, event| {
+		(kind, content) = match event {
+			ModelResponse(text) => ("model_response", text)
+			ToolResult(text) => ("tool_result", text)
+		}
+		execute!(db, "INSERT INTO chat_events(role, content, source_chat_event_id, router_turn_kind, created_at) VALUES ('model', ?1, ?2, ?3, ${utc_now_sql})", [content, source, kind])
+	}
 
 	QueuedInput : { session_id : Str, event_id : Str }
 	ClaimedInput : { turn_id : Str, text : Str }
@@ -144,26 +155,43 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 
 	opening_for_turn! = |Storage.{ db, .. }, session, turn| insert_id!(db, "SELECT content FROM worker_session_events WHERE session_id=?1 AND turn_id=?2 AND parent_id=?2 AND kind='message_received' ORDER BY event_id LIMIT 1", [session, turn])
 
+	ToolCall : { name : Str, call_id : Str, arguments : Str }
+	PendingCall : { name : Str, call_id : Str, arguments : Str, event_id : Str }
+	BlockItem : [Assistant(Str), Answer(Str), Reasoning(Str), Call(ToolCall)]
+	TurnEvent : [Message(Str), Assistant(Str), Answer(Str), Reasoning(Str), Call(Str, ToolCall), ToolResult({ call_event_id : Str, output : Str }), Finished(Str)]
+
 	# A message can arrive before the tool result it follows. Replay by parent, not insertion time.
+	turn_events! : Storage, Str => Try(List(TurnEvent), Error)
 	turn_events! = |Storage.{ db, .. }, turn| query_rows!(
 		db,
 		"WITH RECURSIVE chain(id, depth) AS (SELECT event_id,0 FROM worker_session_events WHERE event_id=?1 UNION ALL SELECT e.event_id,c.depth+1 FROM chain c JOIN worker_session_events e ON e.parent_id=c.id WHERE e.turn_id=?1) SELECT e.event_id,e.kind,coalesce(e.content,''),coalesce(e.tool,''),coalesce(e.call_id,''),coalesce(e.arguments,''),coalesce(e.tool_call_event_id,'') FROM chain c JOIN worker_session_events e ON e.event_id=c.id WHERE c.depth>0 ORDER BY c.depth,e.event_id",
 		[turn],
 		|stmt| {
-			id = column!(stmt, 0)?
-			kind = column!(stmt, 1)?
-			content = column!(stmt, 2)?
-			tool = column!(stmt, 3)?
-			call_id = column!(stmt, 4)?
-			arguments = column!(stmt, 5)?
-			call_event = column!(stmt, 6)?
-			Ok({ id, kind, content, tool, call_id, arguments, call_event })
+			match column!(stmt, 1)? {
+				"message_received" | "user" => Ok(Message(column!(stmt, 2)?))
+				"assistant" => Ok(Assistant(column!(stmt, 2)?))
+				"answer" => Ok(Answer(column!(stmt, 2)?))
+				"turn_finished" => Ok(Finished(column!(stmt, 2)?))
+				"reasoning" => Ok(Reasoning(column!(stmt, 2)?))
+				"tool_call" => {
+					id = column!(stmt, 0)?
+					name = column!(stmt, 3)?
+					call_id = column!(stmt, 4)?
+					arguments = column!(stmt, 5)?
+					Ok(Call(id, { name, call_id, arguments }))
+				}
+				"tool_result" => {
+					call_event_id = column!(stmt, 6)?
+					output = column!(stmt, 2)?
+					Ok(ToolResult({ call_event_id, output }))
+				}
+				kind => Err(UnknownEvent(kind))
+			}
 		},
 	)
 
 	# Accepting a response and receiving a message compete for the same SQLite writer.
-	BlockItem : [Entry(Str, Str), Call({ name : Str, call_id : Str, arguments : Str })]
-	accept_block! : Storage, Str, Str, List(BlockItem) => Try([Accepted(List({ name : Str, call_id : Str, arguments : Str, event_id : Str })), Superseded], Error)
+	accept_block! : Storage, Str, Str, List(BlockItem) => Try([Accepted(List(PendingCall)), Superseded], Error)
 	accept_block! = |Storage.{ db, .. }, session, turn, items| {
 		transaction!(
 			db,
@@ -174,7 +202,9 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 				var $queue = []
 				for item in items {
 					match item {
-						Entry(kind, content) => append_text!(db, session, turn, kind, content)?
+						Assistant(text) => append_text!(db, session, turn, "assistant", text)?
+						Answer(text) => append_text!(db, session, turn, "answer", text)?
+						Reasoning(text) => append_text!(db, session, turn, "reasoning", text)?
 						Call(call) => {
 							event_id = insert_call!(db, session, turn, call)?
 							$queue = $queue.append({ name: call.name, call_id: call.call_id, arguments: call.arguments, event_id })
@@ -186,7 +216,9 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 		)
 	}
 
-	finish_call! = |Storage.{ db, .. }, session, turn, event, call, output| {
+	finish_call! : Storage, Str, Str, PendingCall, Str => Try({}, Error)
+	finish_call! = |Storage.{ db, .. }, session, turn, call, output| {
+		event = call.event_id
 		transaction!(
 			db,
 			|| {
@@ -349,6 +381,7 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 		SourceNotFound => "Source chat message not found"
 		InputUnavailable => "Worker input is missing or already consumed"
 		UnexpectedRow => "Unexpected SQLite row"
+		UnknownEvent(kind) => "Unexpected turn event: ${kind}"
 		MigrationFailed(detail) => detail
 		DatabaseFailed(InvalidConnection) => "Invalid SQLite connection"
 		DatabaseFailed(InvalidStatement) => "Invalid SQLite statement"

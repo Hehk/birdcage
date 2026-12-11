@@ -10,26 +10,14 @@ import "../../codemode-platform/worker/Tools.roc" as worker_tools : Str
 WorkerAgent := [].{
 	Effects : {
 		model : (List(OpenAI.InputItem) => Try(List(OpenAI.Reply), OpenAI.Error)),
-		tool : (Str, Str, OpenAI.ToolCall => Try(Str, Str)),
+		tool : (AgentTurn.Call => Try(Str, Str)),
 		initial_metadata : (Str => Try(Metadata, Str)),
 	}
 
 	live : Storage, Str, Str, (Str => Try({}, Str)) -> Effects
 	live = |storage, openai_api_key, session_id, wake_router!| {
 		model: |input| AgentTurn.request!(openai_api_key, worker_tools, input),
-		tool: |workspace, event, call| {
-			runtime = Codemode.{ agent: Worker(session_id, wake_router!), session: "${workspace}/..", workspace, storage }
-			result = match OpenAI.codemode_source(call.arguments) {
-				Ok(source) => runtime.run!(event, source)?
-				Err(detail) => Err(detail)
-			}
-			Ok(
-				match result {
-					Ok(reply) => reply
-					Err(detail) => "Error: ${detail}"
-				},
-			)
-		},
+		tool: |call| AgentTurn.run_tool!(Codemode.{ agent: Worker(session_id, wake_router!), storage }, call),
 		initial_metadata: |opening| generate_metadata!(openai_api_key, opening),
 	}
 
@@ -60,10 +48,10 @@ WorkerAgent := [].{
 	resume! : Storage, Str, Storage.ClaimedInput, Effects => Try({}, Str)
 	resume! = |storage, id, claimed, effects| {
 		match Session.continue!(storage, id, claimed.turn_id) {
-			Ok(conversation) => {
+			Ok(messages) => {
 				events = storage.turn_events!(claimed.turn_id).map_err(Storage.error_message)?
-				state = replay(conversation.messages, events)?
-				match drive!(storage, id, conversation.workspace, claimed, effects, state) {
+				state = replay(messages, events)?
+				match drive!(storage, id, claimed, effects, state) {
 					Ok({}) => Ok({})
 					Err(TurnFailed(detail)) => fail_turn!(storage, id, claimed, detail)
 					Err(LeaveTurnOpen(detail)) => Err(detail)
@@ -179,52 +167,44 @@ continue_session_message = |id, error| match error {
 
 State : AgentTurn.State
 
+replay : List(Storage.Message), List(Storage.TurnEvent) -> Try(State, Str)
 replay = |messages, events| {
 	var $state : State
 	var $state = { input: messages.map(OpenAI.message_item), calls: [], round: 0, answer: "" }
 	for event in events {
 		state = $state
-		$state = match event.kind {
-			"message_received" | "user" => with_messages(state, [event.content])
-			"reasoning" => {
-				item = Json.parse(event.content).map_err(|_| "Invalid reasoning event")?
+		$state = match event {
+			Message(text) => with_messages(state, [text])
+			Reasoning(json) => {
+				item = Json.parse(json).map_err(|_| "Invalid reasoning event")?
 				{ ..state, input: state.input.append(OpenAI.replay_item(Reasoning(item))) }
 			}
-			"assistant" | "answer" => {
-				terminal = event.kind == "answer"
-				{
-					..state,
-					input: state.input.append(OpenAI.message_item({ role: "assistant", content: event.content })),
-					answer: if terminal {
-						state.answer.concat(event.content)
-					} else {
-						""
-					},
-					round: if terminal and state.answer.is_empty() {
-						state.round + 1
-					} else {
-						state.round
-					},
-				}
+			Assistant(text) => { ..state, input: state.input.append(OpenAI.replay_item(Text(text))), answer: "" }
+			Answer(text) => {
+				..state,
+				input: state.input.append(OpenAI.replay_item(Text(text))),
+				answer: state.answer.concat(text),
+				round: if state.answer.is_empty() {
+					state.round + 1
+				} else {
+					state.round
+				},
 			}
-			"tool_call" => {
-				call = { name: event.tool, call_id: event.call_id, arguments: event.arguments }
-				{
-					..state,
-					calls: state.calls.append({ name: event.tool, call_id: event.call_id, arguments: event.arguments, event_id: event.id }),
-					input: state.input.append(OpenAI.replay_item(ToolCall(call))),
-					round: if state.calls.is_empty() {
-						state.round + 1
-					} else {
-						state.round
-					},
-				}
+			Call(event_id, call) => {
+				..state,
+				calls: state.calls.append({ name: call.name, call_id: call.call_id, arguments: call.arguments, event_id }),
+				input: state.input.append(OpenAI.replay_item(ToolCall(call))),
+				round: if state.calls.is_empty() {
+					state.round + 1
+				} else {
+					state.round
+				},
 			}
-			"tool_result" => match state.calls {
-				[call, .. as rest] if call.event_id == event.call_event => AgentTurn.with_output({ ..state, calls: rest }, call, event.content)
+			Finished(_) => return Err("Cannot resume a finished worker turn")
+			ToolResult({ call_event_id, output }) => match state.calls {
+				[call, .. as rest] if call.event_id == call_event_id => AgentTurn.with_output({ ..state, calls: rest }, call, output)
 				_ => return Err("Tool result without its pending call")
 			}
-			_ => return Err("Unexpected worker turn event: ${event.kind}")
 		}
 	}
 	Ok($state)
@@ -247,20 +227,18 @@ refresh! = |storage, id, turn, state| {
 	)
 }
 
-drive! : Storage, Str, Str, Storage.ClaimedInput, WorkerAgent.Effects, State => Try({}, AgentTurn.Error)
-drive! = |storage, id, workspace, claimed, effects, initial| {
+drive! : Storage, Str, Storage.ClaimedInput, WorkerAgent.Effects, State => Try({}, AgentTurn.Error)
+drive! = |storage, id, claimed, effects, initial| {
 	turn = claimed.turn_id
 	var $next = initial
 	while True {
 		state = $next
 		match state.calls {
-			[queued, .. as rest] => {
-				call = { name: queued.name, call_id: queued.call_id, arguments: queued.arguments }
+			[call, .. as rest] => {
 				tool! = effects.tool
-				event = queued.event_id
-				output = tool!(workspace, event, call).map_err(|detail| LeaveTurnOpen(detail))?
+				output = tool!(call).map_err(|detail| LeaveTurnOpen(detail))?
 				next = AgentTurn.with_output({ ..state, calls: rest }, call, output)
-				storage.finish_call!(id, turn, event, call, output).map_err(|e| LeaveTurnOpen(Storage.error_message(e)))?
+				storage.finish_call!(id, turn, call, output).map_err(|e| LeaveTurnOpen(Storage.error_message(e)))?
 				$next = next
 			}
 			[] => {
@@ -281,15 +259,14 @@ drive! = |storage, id, workspace, claimed, effects, initial| {
 					}
 					match response {
 						Ok((replies, batch)) => {
-							text_kind = if batch.calls.is_empty() {
-								"answer"
-							} else {
-								"assistant"
-							}
 							items = replies.map(
 								|reply| match reply {
-									Text(content) => Entry(text_kind, content)
-									Reasoning(item) => Entry("reasoning", Json.to_str(item))
+									Text(content) => if batch.calls.is_empty() {
+										Answer(content)
+									} else {
+										Assistant(content)
+									}
+									Reasoning(item) => Reasoning(Json.to_str(item))
 									ToolCall(call) => Call(call)
 								},
 							)
