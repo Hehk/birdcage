@@ -386,12 +386,24 @@ test! = |dir| {
 	}
 	worker_call = "Tools.read!(\"menu.txt\")"
 	router_call = "Tools.sessions_search!(\"menu\")"
-	if !Wasm.compile!(Worker, worker_call).is_ok() {
-		return Err("Worker platform could not compile its own tool")
+	padding = " ".repeat(16384 - worker_call.to_utf8().len())
+	at_limit = "${worker_call}${padding}"
+	if !Wasm.compile!(Worker, at_limit).is_ok() {
+		return Err("Worker could not compile a valid 16 KiB program")
+	}
+	for invalid in [" \t\n", "${at_limit} "] {
+		match Wasm.compile!(Worker, invalid) {
+			Err(CompilationFailure(_)) => {}
+			_ => return Err("Expected empty or oversized source to fail compilation")
+		}
 	}
 	for (agent, forbidden) in [(Router, "Tools.sessions_query!(\"SELECT 1\")"), (Worker, router_call), (Router, worker_call), (Router, "Tools.send_summary!(\"done\")"), (Router, "Tools.correct_session!(\"id\", \"turn\", \"text\")")] {
 		match Wasm.compile!(agent, forbidden) {
-			Err(CompilationFailure(_)) => {}
+			Err(CompilationFailure(detail)) => {
+				if !detail.contains(forbidden) {
+					return Err("Missing compiler diagnostic: ${detail}")
+				}
+			}
 			_ => return Err("Expected ${Str.inspect(agent)} to reject ${forbidden} at compile time")
 		}
 	}

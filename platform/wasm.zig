@@ -2,71 +2,12 @@ const std = @import("std");
 const h = @import("common.zig");
 const runtime = @import("codemode/wasm.zig");
 const Result = h.abi.WasmEvalResult;
-const CompileResult = h.abi.WasmCompileResult;
 
 export fn roc_wasm_source_hash(source: h.Str) h.Str {
     defer source.decref(&h.host);
     var hash: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(source.asSlice(), &hash, .{});
     return h.str(&std.fmt.bytesToHex(hash, .lower));
-}
-
-export fn roc_wasm_compile(agent: h.abi.RouterOrWorker, source: h.Str) CompileResult {
-    defer source.decref(&h.host);
-    return compile(agent, source.asSlice()) catch |err| h.fail(CompileResult, h.abi.WasmCompileErr{
-        .tag = .CompilerUnavailable,
-        .payload = .{ .compiler_unavailable = h.str(@errorName(err)) },
-    });
-}
-
-fn compile(agent: h.abi.RouterOrWorker, source: []const u8) !CompileResult {
-    // Bound the stdin write before spawning; the child checks the body again.
-    if (source.len > 16 * 1024) return h.fail(CompileResult, h.abi.WasmCompileErr{
-        .tag = .CompilationFailure,
-        .payload = .{ .compilation_failure = h.str("SourceTooLarge") },
-    });
-    const linux = std.os.linux;
-    const fd = linux.memfd_create("wasm-compiler-diagnostic", linux.MFD.CLOEXEC);
-    if (linux.errno(fd) != .SUCCESS) return error.CompilerDiagnosticUnavailable;
-    // Separate file-backed stderr avoids a pipe deadlock on large diagnostics.
-    const diagnostic: std.Io.File = .{ .handle = @intCast(fd), .flags = .{ .nonblocking = false } };
-    defer diagnostic.close(h.io);
-
-    var child = try std.process.spawn(h.io, .{
-        .argv = &.{ "timeout", "--kill-after=2s", "35s", "build/codemode/compile", @tagName(agent) },
-        .stdin = .pipe,
-        .stdout = .pipe,
-        .stderr = .{ .file = diagnostic },
-    });
-    defer child.kill(h.io);
-    try child.stdin.?.writeStreamingAll(h.io, source);
-    child.stdin.?.close(h.io);
-    child.stdin = null;
-    var buffer: [4096]u8 = undefined;
-    var reader = child.stdout.?.readerStreaming(h.io, &buffer);
-    const bytes = try reader.interface.allocRemaining(h.A, .limited(runtime.max_bundle + 1));
-    defer h.A.free(bytes);
-    switch (try child.wait(h.io)) {
-        .exited => |code| switch (code) {
-            0 => {
-                if (!std.mem.startsWith(u8, bytes, "\x00asm\x01\x00\x00\x00")) return error.InvalidCompilerOutput;
-                const bundle = h.Bytes.allocate(bytes.len, &h.host);
-                @memcpy(bundle.elements_ptr.?[0..bytes.len], bytes);
-                return h.ok(CompileResult, bundle);
-            },
-            2 => {
-                const len = try diagnostic.readPositionalAll(h.io, &buffer, 0);
-                const msg = buffer[0..len];
-                const detail = h.str(if (len != 0 and std.unicode.utf8ValidateSlice(msg)) msg else "Roc compilation failed");
-                return h.fail(CompileResult, h.abi.WasmCompileErr{
-                    .tag = .CompilationFailure,
-                    .payload = .{ .compilation_failure = detail },
-                });
-            },
-            else => return error.IsolatedBuildFailed,
-        },
-        else => return error.IsolatedBuildInterrupted,
-    }
 }
 
 const Suspended = struct { token: u64, call: *runtime.Invocation };

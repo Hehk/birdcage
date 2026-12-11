@@ -15,7 +15,6 @@ pub fn build(b: *std.Build) void {
     const abi = b.createModule(.{
         .root_source_file = b.path("build/roc_platform_abi.zig"),
     });
-    addCodemodeCompiler(b);
     const wasm_bridge = wasmBridge(b);
     b.getInstallStep().dependOn(&b.addInstallFileWithDir(wasm_bridge, .prefix, "codemode/wasm-host.o").step);
     const wasm_lib = requiredEnv(b, "WASMTIME_LIB");
@@ -113,19 +112,6 @@ fn wasmBridge(b: *std.Build) std.Build.LazyPath {
         }),
     });
     return bridge.getEmittedBin();
-}
-
-fn addCodemodeCompiler(b: *std.Build) void {
-    const compiler = b.addExecutable(.{
-        .name = "compile",
-        .linkage = .static,
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("codemode-platform/compile.zig"),
-            .target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .musl }),
-            .optimize = .small,
-        }),
-    });
-    b.getInstallStep().dependOn(&b.addInstallFileWithDir(compiler.getEmittedBin(), .prefix, "codemode/compile").step);
 }
 
 fn requiredEnv(b: *std.Build, name: []const u8) []const u8 {

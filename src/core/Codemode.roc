@@ -73,7 +73,7 @@ Codemode := { agent : [Worker(Str, (Str => Try({}, Str))), Router(Str, (Str => T
 		File.create_dir_all_synced!(directory).map_err(|e| "Create codemode directory: ${e.detail}")?
 		journal = "${directory}/codemode.jsonl"
 		artifact = "${directory}/codemode.wasm"
-		bundle = match File.read_synced_bytes!(artifact, 1024 * 1024) {
+		bundle = match File.read_synced_bytes!(artifact, Wasm.bundle_limit) {
 			Ok(saved) => saved
 			Err({ kind: NotFound, .. }) => match pin!(
 				match agent {
