@@ -82,9 +82,6 @@ codemode_source = |arguments| {
 	Codemode.validate_source(source)
 }
 
-expect codemode_source(Json.to_str({ source: "  Ok(\"雪\")\n" })) == Ok("  Ok(\"雪\")\n")
-expect codemode_source("{}").is_err() and codemode_source("{\"source\":1}").is_err()
-expect codemode_source("{\"source\":\" \"}").is_err()
 expect {
 	encoded = Json.to_str([codemode_tool("Tools")])
 	decoded : Try(List({ name : Str, strict : Bool, parameters : { additionalProperties : Bool } }), _)

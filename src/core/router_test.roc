@@ -11,7 +11,8 @@ import WorkerAgent
 recovery! = |db, dir| {
 	message = "Start another session"
 	id = db.append_user_message!(message).map_err(Storage.error_message)?
-	script = "snapshot = Tools.sessions_list!()?\n_ = Tools.create_session!(\"Another\")?\nOk(snapshot)"
+	# Trimming the model's source would change the journal key on replay.
+	script = "snapshot = Tools.sessions_list!()?\n_ = Tools.create_session!(\"Another\")?\nOk(snapshot)\n"
 	call = { name: "codemode", call_id: "same", arguments: Json.to_str({ source: script }) }
 	RouterAgent.record!(db, id, Response([ToolCall(call)])).map_err(Storage.error_message)?
 	runtime = RouterAgent.runtime(db, id, |_| Ok({}))
