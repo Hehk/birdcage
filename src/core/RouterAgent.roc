@@ -1,6 +1,6 @@
 import AgentTurn
 import Codemode
-import CodemodeToolsGen
+import "../../codemode-platform/router/Tools.roc" as router_tools : Str
 import OpenAI
 import Storage
 
@@ -20,7 +20,7 @@ RouterAgent := [].{
 		workspace = "${session}/workspace"
 		Codemode.{ agent: Router(source_chat_event_id, wake!), session, workspace, storage }
 	}
-	live = |key| |input| AgentTurn.request!(key, CodemodeToolsGen.router, input)
+	live = |key| |input| AgentTurn.request!(key, router_tools, input)
 
 	run! : Storage, Str, (Str => Try({}, Str)), (List(OpenAI.InputItem) => Try(List(OpenAI.Reply), OpenAI.Error)) => Try({}, Str)
 	run! = |storage, id, wake!, model!| {

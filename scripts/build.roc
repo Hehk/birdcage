@@ -15,17 +15,7 @@ main! = |_args| {
 		Path.rename!("build/glue/roc_platform_abi.zig", "build/roc_platform_abi.zig")?
 	}
 
-	worker_tools = Path.read_utf8!("codemode-platform/worker/Tools.roc")?
-	worker_literal = Json.to_str(worker_tools).replace_each("$", "\\$")
-	router_tools = Path.read_utf8!("codemode-platform/router/Tools.roc")?
-	router_literal = Json.to_str(router_tools).replace_each("$", "\\$")
-	module_source = "# Generated from codemode-platform by scripts/build.roc.\nCodemodeToolsGen := [].{\n\tworker : Str\n\tworker = ${worker_literal}\n\trouter : Str\n\trouter = ${router_literal}\n}\n"
-	generated = Path.utf8("src/core/CodemodeToolsGen.roc")
-	if !Path.exists!(generated)? or Path.read_utf8!(generated)? != module_source {
-		Path.write_utf8!(generated, module_source)?
-	}
-
-	inputs = common.concat(platform_sources).concat(sources!("src")?)
+	inputs = common.concat(platform_sources).concat(sources!("src")?).concat(sources!("codemode-platform")?)
 	if stale!("build/libserver.a", inputs)? {
 		Stdout.line!("Compiling webserver")?
 		Cmd.call!(".tools/roc/roc", ["build", "--opt=dev", "--target=x64glibc", "--output=build/libserver.next.a", "src/webserver/main.roc"])?

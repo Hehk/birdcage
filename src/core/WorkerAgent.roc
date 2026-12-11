@@ -5,7 +5,7 @@ import OpenAI
 import Session
 import Storage
 import Codemode
-import CodemodeToolsGen
+import "../../codemode-platform/worker/Tools.roc" as worker_tools : Str
 
 WorkerAgent := [].{
 	Effects : {
@@ -16,7 +16,7 @@ WorkerAgent := [].{
 
 	live : Storage, Str, Str, (Str => Try({}, Str)) -> Effects
 	live = |storage, openai_api_key, session_id, wake_router!| {
-		model: |input| AgentTurn.request!(openai_api_key, CodemodeToolsGen.worker, input),
+		model: |input| AgentTurn.request!(openai_api_key, worker_tools, input),
 		tool: |workspace, event, call| {
 			runtime = Codemode.{ agent: Worker(session_id, wake_router!), session: "${workspace}/..", workspace, storage }
 			result = match OpenAI.codemode_source(call.arguments) {
