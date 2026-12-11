@@ -1,7 +1,7 @@
 import pf.Http
 
 OpenAI := [].{
-	Error : [TransportError(Str), HttpError(U16, Str), InvalidUnicode, InvalidResponse, ResponseNotCompleted({ status : Str, reason : Str }), MissingContent, MissingText, Refused, InvalidToolCall]
+	Error : [TransportError(Http.SendError), HttpError(U16, Str), InvalidUnicode, InvalidResponse, ResponseNotCompleted({ status : Str, reason : Str }), MissingContent, MissingText, Refused, InvalidToolCall]
 	SummaryPart : { type : Str, text : Str }
 	Output : { type : Str, content ?: List({ type : Str, text ?: Str }), call_id ?: Str, name ?: Str, arguments ?: Str, id ?: Str, summary ?: List(SummaryPart), encrypted_content ?: Str }
 	ToolCall : { call_id : Str, name : Str, arguments : Str }
@@ -114,7 +114,7 @@ OpenAI := [].{
 	}
 	error_message : Error -> Str
 	error_message = |error| match error {
-		TransportError(detail) => "OpenAI request failed: ${detail}"
+		TransportError(detail) => "OpenAI request failed: ${Str.inspect(detail)}"
 		HttpError(status, detail) => "OpenAI HTTP ${Str.inspect(status)}: ${detail}"
 		InvalidUnicode => "OpenAI returned invalid UTF-8"
 		InvalidResponse => "OpenAI returned an invalid response"

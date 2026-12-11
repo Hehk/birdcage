@@ -11,6 +11,6 @@ Process := [].{
 
 	## Run without a shell or stdin. Only the supplied environment is passed on.
 	## Output is the bounded prefix of combined stdout and stderr.
-	run! : List(Str), Options => Try({ status : U8, output : List(U8) }, Str)
+	run! : List(Str), Options => Try({ status : U8, output : List(U8) }, [InvalidArguments(Str), SpawnFailed(Str), WaitFailed(Str), ResourceLimitFailed, ChildSignaled, OutputFailed(Str)])
 	monotonic_ms! : () => U64
 }

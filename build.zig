@@ -99,6 +99,7 @@ fn wasmBridge(b: *std.Build) std.Build.LazyPath {
     const inputs = [_]std.Build.LazyPath{
         platform,
         b.path("codemode-platform/worker/Tools.roc"),
+        b.path("codemode-platform/worker/Wire.roc"),
     };
     const bindings = rocBindings(b, platform, &inputs);
 

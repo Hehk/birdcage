@@ -9,7 +9,14 @@ export fn roc_file_read_beneath(root: h.Str, path: h.Str, limit: u64) h.abi.File
     var arena = std.heap.ArenaAllocator.init(h.A);
     defer arena.deinit();
     const bytes = readBeneath(arena.allocator(), h.io, root.asSlice(), path.asSlice(), @intCast(limit)) catch |err|
-        return h.fail(Result, h.str(beneathMessage(err)));
+        return h.fail(Result, switch (err) {
+            error.FileNotFound => .{ .tag = .NotFound, .payload = undefined },
+            error.AccessDenied, error.PermissionDenied => .{ .tag = .PermissionDenied, .payload = undefined },
+            error.InvalidPath, error.EmbeddedNul => .{ .tag = .InvalidPath, .payload = undefined },
+            error.InvalidUtf8 => .{ .tag = .InvalidUtf8, .payload = undefined },
+            error.StreamTooLong => .{ .tag = .FileTooBig, .payload = undefined },
+            else => .{ .tag = .ReadFailed, .payload = .{ .read_failed = h.str(@errorName(err)) } },
+        });
     return h.ok(Result, h.str(bytes));
 }
 
@@ -19,7 +26,12 @@ export fn roc_file_replace_beneath(root: h.Str, path: h.Str, content: h.Str) h.a
     defer path.decref(&h.host);
     defer content.decref(&h.host);
     replaceBeneath(h.A, h.io, root.asSlice(), path.asSlice(), content.asSlice()) catch |err|
-        return h.fail(Result, h.str(beneathMessage(err)));
+        return h.fail(Result, switch (err) {
+            error.FileNotFound => .{ .tag = .ParentNotFound, .payload = undefined },
+            error.AccessDenied, error.PermissionDenied => .{ .tag = .PermissionDenied, .payload = undefined },
+            error.InvalidPath, error.EmbeddedNul => .{ .tag = .InvalidPath, .payload = undefined },
+            else => .{ .tag = .WriteFailed, .payload = .{ .write_failed = h.str(@errorName(err)) } },
+        });
     return h.ok(Result, .{});
 }
 const Unit = h.abi.FileCreate_dir_allResult;
@@ -32,24 +44,33 @@ fn checked(err: *c_int, n: anytype) !@TypeOf(n) {
     }
     return n;
 }
+fn kindOrIo(comptime Kind: type, comptime tag: anytype) Kind {
+    return if (@hasField(Kind, @tagName(tag))) tag else .io_failure;
+}
 fn failed(comptime T: type, err: *c_int, e: anyerror) T {
     const code = if (e == error.Syscall) err.* else 0;
-    const kind: @FieldType(h.abi.FileCreate_dir_allErr, "kind") = switch (code) {
-        c.ENOENT => .not_found,
-        c.EACCES, c.EPERM => .permission_denied,
-        c.EEXIST => .already_exists,
-        c.EWOULDBLOCK => .would_block,
-        c.EINVAL => .invalid_input,
-        c.ENOMEM => .out_of_memory,
-        else => switch (e) {
-            error.EmbeddedNul => .invalid_input,
-            error.PathAlreadyExists => .already_exists,
-            error.InvalidUtf8, error.NotRegularFile => .invalid_data,
-            error.FileTooBig, error.StreamTooLong => .file_too_big,
-            else => .other,
-        },
+    const Kind = @FieldType(h.Error(T), "kind");
+    const reason = switch (code) {
+        c.ENOENT => error.FileNotFound,
+        c.EACCES, c.EPERM => error.AccessDenied,
+        c.EEXIST => error.PathAlreadyExists,
+        c.EINVAL => error.BadPathName,
+        c.EWOULDBLOCK => error.WouldBlock,
+        else => e,
     };
-    return h.fail(T, @as(@FieldType(@FieldType(T, "payload"), "err"), .{
+    const kind: Kind = switch (reason) {
+        error.AccessDenied, error.PermissionDenied => .permission_denied,
+        error.FileNotFound => kindOrIo(Kind, .not_found),
+        error.PathAlreadyExists => kindOrIo(Kind, .already_exists),
+        error.WouldBlock => kindOrIo(Kind, .already_locked),
+        error.BadPathName, error.EmbeddedNul => kindOrIo(Kind, .invalid_input),
+        error.InvalidUtf8 => kindOrIo(Kind, .invalid_utf8),
+        error.InvalidLength => kindOrIo(Kind, .invalid_length),
+        error.NotRegularFile => kindOrIo(Kind, .not_regular_file),
+        error.FileTooBig, error.StreamTooLong => kindOrIo(Kind, .file_too_big),
+        else => .io_failure,
+    };
+    return h.fail(T, .{
         .kind = kind,
         .os_code = if (code != 0)
             .{ .tag = .OsCode, .payload = .{ .os_code = code } }
@@ -59,7 +80,7 @@ fn failed(comptime T: type, err: *c_int, e: anyerror) T {
             std.mem.span(c.strerror(code))
         else
             @errorName(e)),
-    }));
+    });
 }
 fn open(
     err: *c_int,
@@ -103,11 +124,12 @@ export fn roc_file_temp_dir(prefix: h.Str) h.abi.FileTemp_dirResult {
     return h.ok(Result, h.str(path));
 }
 
-export fn roc_file_remove_tree(path: h.Str) Unit {
+export fn roc_file_remove_tree(path: h.Str) h.abi.FileRemove_treeResult {
+    const Result = h.abi.FileRemove_treeResult;
     defer path.decref(&h.host);
     var err: c_int = 0;
-    std.Io.Dir.cwd().deleteTree(h.io, path.asSlice()) catch |e| return failed(Unit, &err, e);
-    return h.ok(Unit, .{});
+    std.Io.Dir.cwd().deleteTree(h.io, path.asSlice()) catch |e| return failed(Result, &err, e);
+    return h.ok(Result, .{});
 }
 
 export fn roc_file_real_path(path: h.Str) h.abi.FileReal_pathResult {
@@ -120,12 +142,13 @@ export fn roc_file_real_path(path: h.Str) h.abi.FileReal_pathResult {
     return h.ok(Result, h.str(resolved));
 }
 
-export fn roc_file_write(path: h.Str, bytes: h.Bytes) Unit {
+export fn roc_file_write(path: h.Str, bytes: h.Bytes) h.abi.FileWriteResult {
+    const Result = h.abi.FileWriteResult;
     defer path.decref(&h.host);
     defer bytes.decref(&h.host);
     var err: c_int = 0;
-    std.Io.Dir.cwd().writeFile(h.io, .{ .sub_path = path.asSlice(), .data = bytes.items() }) catch |e| return failed(Unit, &err, e);
-    return h.ok(Unit, .{});
+    std.Io.Dir.cwd().writeFile(h.io, .{ .sub_path = path.asSlice(), .data = bytes.items() }) catch |e| return failed(Result, &err, e);
+    return h.ok(Result, .{});
 }
 
 export fn roc_file_create_dir_all(p: h.Str) Unit {
@@ -141,19 +164,20 @@ fn createDirAll(p: h.Str, synced: bool) Unit {
     mkdirs(err, p.asSlice(), synced) catch |e| return failed(Unit, err, e);
     return h.ok(Unit, .{});
 }
-export fn roc_file_lock_until_exit(p: h.Str) Unit {
+export fn roc_file_lock_until_exit(p: h.Str) h.abi.FileLock_until_exitResult {
+    const Result = h.abi.FileLock_until_exitResult;
     var errno_value: c_int = 0;
     const err = &errno_value;
     defer p.decref(&h.host);
     const flags = c.O_CREAT | c.O_RDWR | c.O_NOFOLLOW;
     const f = open(err, p.asSlice(), flags, 0o600) catch |e|
-        return failed(Unit, err, e);
+        return failed(Result, err, e);
     _ = checked(err, c.flock(f.handle, c.LOCK_EX | c.LOCK_NB)) catch |e| {
         f.close(h.io);
-        return failed(Unit, err, e);
+        return failed(Result, err, e);
     };
     // Keep the descriptor open until exit. Never unlink the lock file.
-    return h.ok(Unit, .{});
+    return h.ok(Result, .{});
 }
 
 const synced_file_flags = c.O_NOFOLLOW | c.O_NONBLOCK;
@@ -188,12 +212,13 @@ fn readRegular(err: *c_int, path: []const u8, max_bytes: u64, sync: bool) ![]u8 
     return bytes;
 }
 
-export fn roc_file_create_synced(path: h.Str, bytes: h.Bytes) Unit {
+export fn roc_file_create_synced(path: h.Str, bytes: h.Bytes) h.abi.FileCreate_syncedResult {
+    const Result = h.abi.FileCreate_syncedResult;
     defer path.decref(&h.host);
     defer bytes.decref(&h.host);
     var errno_value: c_int = 0;
-    createSynced(&errno_value, path.asSlice(), bytes.items()) catch |e| return failed(Unit, &errno_value, e);
-    return h.ok(Unit, .{});
+    createSynced(&errno_value, path.asSlice(), bytes.items()) catch |e| return failed(Result, &errno_value, e);
+    return h.ok(Result, .{});
 }
 
 fn createSynced(err: *c_int, path: []const u8, bytes: []const u8) !void {
@@ -208,12 +233,13 @@ fn createSynced(err: *c_int, path: []const u8, bytes: []const u8) !void {
     try dir.sync(h.io);
 }
 
-export fn roc_file_append_synced(path: h.Str, text: h.Str, max_bytes: u64) Unit {
+export fn roc_file_append_synced(path: h.Str, text: h.Str, max_bytes: u64) h.abi.FileAppend_syncedResult {
+    const Result = h.abi.FileAppend_syncedResult;
     defer path.decref(&h.host);
     defer text.decref(&h.host);
     var errno_value: c_int = 0;
-    appendSynced(&errno_value, path.asSlice(), text.asSlice(), max_bytes) catch |e| return failed(Unit, &errno_value, e);
-    return h.ok(Unit, .{});
+    appendSynced(&errno_value, path.asSlice(), text.asSlice(), max_bytes) catch |e| return failed(Result, &errno_value, e);
+    return h.ok(Result, .{});
 }
 
 fn appendSynced(err: *c_int, path: []const u8, bytes: []const u8, max_bytes: u64) !void {
@@ -227,11 +253,12 @@ fn appendSynced(err: *c_int, path: []const u8, bytes: []const u8, max_bytes: u64
     try syncFileAndParent(err, file, path);
 }
 
-export fn roc_file_shrink_synced(path: h.Str, length: u64) Unit {
+export fn roc_file_shrink_synced(path: h.Str, length: u64) h.abi.FileShrink_syncedResult {
+    const Result = h.abi.FileShrink_syncedResult;
     defer path.decref(&h.host);
     var errno_value: c_int = 0;
-    shrinkSynced(&errno_value, path.asSlice(), length) catch |e| return failed(Unit, &errno_value, e);
-    return h.ok(Unit, .{});
+    shrinkSynced(&errno_value, path.asSlice(), length) catch |e| return failed(Result, &errno_value, e);
+    return h.ok(Result, .{});
 }
 
 fn shrinkSynced(err: *c_int, path: []const u8, length: u64) !void {
@@ -259,7 +286,8 @@ fn checkedBeneath(n: anytype) !@TypeOf(n) {
     if (n < 0) return switch (c.__errno_location().*) {
         c.ENOENT => error.FileNotFound,
         c.EACCES, c.EPERM => error.AccessDenied,
-        else => error.InvalidPath,
+        c.ELOOP, c.EXDEV, c.ENOTDIR, c.ENAMETOOLONG => error.InvalidPath,
+        else => error.FileSystem,
     };
     return n;
 }
@@ -267,14 +295,6 @@ fn checkedBeneath(n: anytype) !@TypeOf(n) {
 fn cstr(a: std.mem.Allocator, s: []const u8) ![:0]u8 {
     if (std.mem.indexOfScalar(u8, s, 0) != null) return error.EmbeddedNul;
     return a.dupeSentinel(u8, s, 0);
-}
-
-fn beneathMessage(e: anyerror) []const u8 {
-    return switch (e) {
-        error.FileNotFound => "No such file or directory",
-        error.AccessDenied => "Permission denied",
-        else => @errorName(e),
-    };
 }
 
 fn relative(p: []const u8) !void {

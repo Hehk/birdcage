@@ -11,7 +11,7 @@ var output: [max_bytes]u8 = undefined;
 extern "birdcage_v1" fn call_tool(src: [*]const u8, len: usize, dst: [*]u8, cap: usize) i32;
 
 const Result = abi.RunResult;
-const version: u8 = 1;
+const version: u8 = 2;
 
 export fn bc_read(path: abi.RocStr) Result {
     defer path.decref(&host);
@@ -70,7 +70,7 @@ fn request(args: anytype) Result {
     var buffer: [max_bytes]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
     std.json.Stringify.value(args, .{}, &writer) catch
-        return toolResult(false, "Tool request too large");
+        return toolResult(false, "\"RequestTooLarge\"");
     return send(writer.buffered());
 }
 

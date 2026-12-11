@@ -1,16 +1,16 @@
 platform "worker-agent"
 	requires {
-		main! : {} => Try(Str, Str)
+		main! : {} => Try(Str, _)
 	}
 	exposes [Tools]
 	packages {}
 	provides { "roc_script": run! }
 	hosted {
-		"bc_bash": Tools.bash!,
-		"bc_edit": Tools.edit!,
-		"bc_read": Tools.read!,
-		"bc_send_summary": Tools.send_summary!,
-		"bc_write": Tools.write!,
+		"bc_bash": Wire.bash!,
+		"bc_edit": Wire.edit!,
+		"bc_read": Wire.read!,
+		"bc_send_summary": Wire.send_summary!,
+		"bc_write": Wire.write!,
 	}
 	targets: {
 		wasm32: {
@@ -20,6 +20,7 @@ platform "worker-agent"
 	}
 
 import Tools
+import Wire
 
 run! : {} => Try(Str, Str)
-run! = main!
+run! = |input| main!(input).map_err(Str.inspect)

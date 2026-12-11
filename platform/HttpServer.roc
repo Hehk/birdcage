@@ -6,7 +6,7 @@ HttpServer := [].{
 	Response : HttpListener.Response
 	Handler : Request => Response
 
-	listen! : Str, Handler => Try({}, Str)
+	listen! : Str, Handler => Try({}, HttpListener.ListenError)
 	listen! = |address, handler!| HttpListener.listen!(address, Box.box(handler!))
 
 	text : Str -> Response

@@ -1,8 +1,9 @@
 Task := [].{
-	run_boxed! : Box(() => {}) => Try({}, Str)
-	run! : (() => {}) => Try({}, Str)
+	ScheduleError : [QueueFull, OutOfMemory, ConcurrencyUnavailable]
+	run_boxed! : Box(() => {}) => Try({}, ScheduleError)
+	run! : (() => {}) => Try({}, ScheduleError)
 	run! = |callback| Task.run_boxed!(Box.box(callback))
-	reserve! : () => Try(U64, Str)
+	reserve! : () => Try(U64, ScheduleError)
 	start! : U64, Box(() => {}) => {}
 	after! = |prepare!, work!| {
 		slot = Task.reserve!().map_err(|detail| Rejected(detail))?

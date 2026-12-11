@@ -12,7 +12,7 @@ Core := [].{
 
 			CreateStorageDirectoryFailed(io) => "Could not create session storage directory: ${io.detail}"
 			LockStorageFailed({ directory, error: lock_error }) => match lock_error.kind {
-				WouldBlock => "Another Birdcage server owns the state directory: ${directory}"
+				AlreadyLocked => "Another Birdcage server owns the state directory: ${directory}"
 				_ => "Could not lock state directory ${directory}: ${lock_error.detail}"
 			}
 			OpenStorageFailed(storage) => "Could not open session storage: ${Storage.error_message(storage)}"
@@ -90,7 +90,7 @@ Core := [].{
 }
 
 worker_effects : Storage, Str, Str -> WorkerAgent.Effects
-worker_effects = |storage, key, session| WorkerAgent.live(storage, key, session, |id| Task.run!(|| Core.process_message!(storage, key, id)))
+worker_effects = |storage, key, session| WorkerAgent.live(storage, key, session, |id| Task.run!(|| Core.process_message!(storage, key, id)).map_err(Str.inspect))
 
 route! : Storage, Str, Str => Try({}, Str)
 route! = |storage, openai_api_key, id| {

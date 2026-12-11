@@ -39,7 +39,7 @@ WorkerAgent := [].{
 			match result {
 				Ok(_) | Err(PrepareFailed(InputUnavailable)) => {}
 				Err(PrepareFailed(error)) => return Err(Storage.error_message(error))
-				Err(Rejected(detail)) => return Err("Could not schedule worker ${id}: ${detail}")
+				Err(Rejected(detail)) => return Err("Could not schedule worker ${id}: ${Str.inspect(detail)}")
 			}
 		}
 		Ok({})
