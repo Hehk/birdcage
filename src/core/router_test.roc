@@ -95,9 +95,9 @@ both_agents! = |db| {
 					}
 					Ok([ToolCall({ name: "codemode", arguments: "{}", call_id: "worker" })])
 				},
-				tool: |_, _, _| Ok("ready"),
+				tool: |_| Ok("ready"),
 			}
-			WorkerAgent.wake!(db, first.session_id, { ..effects, tool: |_, _, _| Err("journal unavailable") })?
+			WorkerAgent.wake!(db, first.session_id, { ..effects, tool: |_| Err("journal unavailable") })?
 			var $wait = 0.U64
 			while !db.session_events!(first.session_id, "0", "100").map_err(Storage.error_message)?.any(|e| e.kind == "tool_call") {
 				if $wait >= 200 {
@@ -142,7 +142,11 @@ router_failures! = |db| {
 						call_id: "trap",
 						arguments: Json.to_str({ source: source }),
 					}),
+					ToolCall({ name: "codemode", call_id: "bad-arguments", arguments: "{}" }),
 				])
+			}
+			if !outputs.any(|item| item.?output == Ok("Error: expected {source: string}")) {
+				return Err(InvalidResponse)
 			}
 			if !outputs.any(|item| (item.?output ?? "").contains("GuestTrapped")) {
 				return Err(InvalidResponse)
@@ -166,7 +170,7 @@ immediate_wake! = |db, session| {
 	effects : WorkerAgent.Effects
 	effects = {
 		initial_metadata: |_| Ok({ title: "Worker", summary: "Test" }),
-		tool: |_, _, _| {
+		tool: |_| {
 			var $wait = 0.U64
 			while (db.source_inputs!(id) ?? []).len() < 2 and $wait < 400 {
 				Task.sleep!(5)
@@ -225,11 +229,10 @@ immediate_wake! = |db, session| {
 }
 
 summary! = |db, dir, session| {
-	workspace = "${dir}/${session}/workspace"
-	call = { name: "codemode", call_id: "summary", arguments: Json.to_str({ source: "Tools.send_summary!(\"The menu is ready\")" }) }
+	call = { name: "codemode", event_id: "777", call_id: "summary", arguments: Json.to_str({ source: "Tools.send_summary!(\"The menu is ready\")" }) }
 	# Lose the first wake after the durable send. Replay must wake the same source.
 	blocked! = WorkerAgent.live(db, "", session, |_| Err("queue full")).tool
-	if blocked!(workspace, "777", call) != Err("queue full") {
+	if blocked!(call) != Err("queue full") {
 		return Err("Summary did not attempt to wake the router")
 	}
 	reopened = Storage.open!(dir).map_err(Storage.error_message)?
@@ -259,7 +262,7 @@ summary! = |db, dir, session| {
 		},
 	)
 	send! = WorkerAgent.live(reopened, "", session, wake!).tool
-	if send!(workspace, "777", call) != Ok(message) or send!(workspace, "777", call) != Ok(message) {
+	if send!(call) != Ok(message) or send!(call) != Ok(message) {
 		return Err("Replay lost the summary message ID")
 	}
 	after = reopened.session_events!("router", "0", "300").map_err(Storage.error_message)?
@@ -269,7 +272,8 @@ summary! = |db, dir, session| {
 	Ok({})
 }
 
-response_commit! = |storage, dir, session, turn| {
+response_commit! = |storage, dir, session, claimed| {
+	turn = claimed.turn_id
 	call = { name: "codemode", call_id: "rollback-test", arguments: "{}" }
 	prior = storage.turn_events!(turn).map_err(Storage.error_message)?
 	conn = Sqlite.open!("${dir}/sessions.sqlite3").map_err(Str.inspect)?
@@ -279,18 +283,38 @@ response_commit! = |storage, dir, session, turn| {
 	}
 	Sqlite.exec!(conn, "ROLLBACK").map_err(Str.inspect)?
 	Sqlite.exec!(conn, "CREATE TRIGGER reject_call BEFORE INSERT ON worker_session_events WHEN NEW.kind='tool_call' BEGIN SELECT RAISE(ABORT,'stop'); END").map_err(Str.inspect)?
-	failed = storage.accept_block!(session, turn, [Entry("assistant", "planning"), Call(call)])
+	failed = storage.accept_block!(session, turn, [Assistant("planning"), Call(call)])
 	if failed.is_ok() or storage.turn_events!(turn).map_err(Storage.error_message)? != prior {
 		return Err("A rejected batch left partial events")
 	}
 	Sqlite.exec!(conn, "DROP TRIGGER reject_call").map_err(Str.inspect)?
-	Sqlite.close!(conn).map_err(Str.inspect)?
-	accepted = storage.accept_block!(session, turn, [Call(call)]).map_err(Storage.error_message)?
+	reasoning = Reasoning("{\"id\":\"r1\",\"encrypted_content\":\"opaque\",\"summary\":[]}")
+	match storage.accept_block!(session, turn, [reasoning, Assistant("planning"), Call(call)]).map_err(Storage.error_message)? {
+		Accepted([entry]) => storage.finish_call!(session, turn, entry, "ready").map_err(Storage.error_message)?
+		_ => return Err("Expected an accepted tool call")
+	}
+	# Lose the final commit after the model's answer is durable.
+	Sqlite.exec!(conn, "CREATE TRIGGER reject_finish BEFORE INSERT ON worker_session_events WHEN NEW.kind='turn_finished' BEGIN SELECT RAISE(ABORT,'stop'); END").map_err(Str.inspect)?
+	effects : WorkerAgent.Effects
+	effects = {
+		initial_metadata: |_| Err("Unexpected metadata request"),
+		tool: |_| Err("Repeated a completed tool"),
+		model: |input| match input {
+			[.., message, thought, text, request, result] if message.?content == Ok(claimed.text) and thought.?encrypted_content == Ok("opaque") and text.?content == Ok("planning") and request.?call_id == Ok(call.call_id) and result.?output == Ok("ready") => Ok([Text("All "), Text("done.")])
+			_ => Err(InvalidResponse)
+		},
+	}
 	reopened = Storage.open!(dir).map_err(Storage.error_message)?
-	events = reopened.turn_events!(turn).map_err(Storage.error_message)?
-	match accepted {
-		Accepted([entry]) if events.any(|e| e.id == entry.event_id and e.call_id == call.call_id) => {}
-		_ => return Err("Recovery did not resolve the committed tool call")
+	if WorkerAgent.resume!(reopened, session, claimed, effects).is_ok() {
+		return Err("Worker ignored the failed final commit")
+	}
+	Sqlite.exec!(conn, "DROP TRIGGER reject_finish").map_err(Str.inspect)?
+	Sqlite.close!(conn).map_err(Str.inspect)?
+	restarted = Storage.open!(dir).map_err(Storage.error_message)?
+	WorkerAgent.resume!(restarted, session, claimed, { ..effects, model: |_| Err(InvalidResponse) })?
+	events = restarted.session_events!(session, "0", "100").map_err(Storage.error_message)?
+	if !events.any(|e| e.turn_id == turn and e.kind == "turn_finished" and e.content == "All done.") {
+		return Err("Worker did not recover its committed answer")
 	}
 	Ok({})
 }
@@ -356,7 +380,7 @@ test! = |dir| {
 	tea = db.append_session_message!(input.session_id, "Tea").map_err(Storage.error_message)?
 	queued_tea = db.source_inputs!(tea).map_err(Storage.error_message)?.first().map_err(|_| "Missing tea input")?
 	active = db.claim_input!(queued_tea).map_err(Storage.error_message)?
-	_ = response_commit!(db, dir, input.session_id, active.turn_id)?
+	_ = response_commit!(db, dir, input.session_id, active)?
 	second = run!(db, source, 6, "Tools.sessions_read!(\"${input.session_id}\", 1, 1)")?
 	if !second.contains("Tea") or second.contains("Vegetarian") {
 		return Err("Wrong turn window: ${second}")

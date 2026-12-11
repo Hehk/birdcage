@@ -33,27 +33,6 @@ OpenAI := [].{
 		Reasoning({ id, encrypted_content, summary }) => { type: "reasoning", id, encrypted_content, summary }
 	}
 
-	CodemodeTool : { type : Str, name : Str, strict : Bool, description : Str, parameters : { type : Str, properties : { source : { type : Str } }, required : List(Str), additionalProperties : Bool } }
-	codemode_tool : Str -> CodemodeTool
-	codemode_tool = |api| {
-		type: "function",
-		name: "codemode",
-		strict: True,
-		description: "Write only the body of Roc main! in source. Birdcage supplies the app, platform, imports and braces. No Markdown fences. Your platform\n\n```roc\n${api}```",
-		parameters: { type: "object", properties: { source: { type: "string" } }, required: ["source"], additionalProperties: False },
-	}
-
-	codemode_source : Str -> Try(Str, Str)
-	codemode_source = |arguments| {
-		parsed : Try({ source : Str }, _)
-		parsed = Json.parse(arguments)
-		{ source } = parsed.map_err(|_| "Error: expected {source: string}")?
-		if source.trim().is_empty() or source.to_utf8().len() > 16384 {
-			return Err("Error: expected a nonempty main! body of at most 16 KiB")
-		}
-		Ok(source)
-	}
-
 	tool_output : Str, Str -> InputItem
 	tool_output = |call_id, output| { type: "function_call_output", call_id, output }
 
@@ -224,15 +203,6 @@ expect OpenAI.decode(401, "{\"error\":{\"message\":\"Invalid API key\",\"type\":
 expect OpenAI.decode(502, "Bad Gateway".to_utf8()) == Err(HttpError(502, "Unexpected error response"))
 
 expect OpenAI.decode(200, "not json".to_utf8()) == Err(InvalidResponse)
-
-expect OpenAI.codemode_source(Json.to_str({ source: "  Ok(\"雪\")\n" })) == Ok("  Ok(\"雪\")\n")
-expect OpenAI.codemode_source("{}").is_err() and OpenAI.codemode_source("{\"source\":\" \"}").is_err()
-expect {
-	encoded = Json.to_str([OpenAI.codemode_tool("Tools")])
-	decoded : Try(List({ name : Str, strict : Bool, parameters : { additionalProperties : Bool } }), _)
-	decoded = Json.parse(encoded)
-	decoded == Ok([{ name: "codemode", strict: True, parameters: { additionalProperties: False } }])
-}
 
 expect OpenAI.decode(200, [255]) == Err(InvalidUnicode)
 

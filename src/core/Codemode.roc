@@ -9,20 +9,26 @@ import "../../codemode-platform/router/Tools.roc" as router_tools : Str
 import "../../codemode-platform/worker/main.roc" as worker_main : Str
 import "../../codemode-platform/worker/Tools.roc" as worker_tools : Str
 import wire.ToolRequest
+import Session
 import Storage
 import Uuid
 
-Codemode := { agent : [Worker(Str, (Str => Try({}, Str))), Router(Str, (Str => Try({}, Str)))], session : Str, workspace : Str, storage : Storage }.{
+Codemode := { agent : [Worker(Str, (Str => Try({}, Str))), Router(Str, (Str => Try({}, Str)))], storage : Storage }.{
 	Outcome : Try(Str, Str)
 	RunError : [CompilationFailure(Str), RunFailure(Str)]
 	Agent : [Router, Worker]
 	CompileError : [CompilationFailure(Str), CompilerUnavailable(Str)]
 
+	validate_source : Str -> Try(Str, Str)
+	validate_source = |source| if source.to_utf8().len() > 16 * 1024 or source.trim().is_empty() {
+		Err("expected a nonempty main! body of at most 16 KiB")
+	} else {
+		Ok(source)
+	}
+
 	compile! : Agent, Str => Try(List(U8), CompileError)
 	compile! = |agent, source| {
-		if source.to_utf8().len() > 16 * 1024 or source.trim().is_empty() {
-			return Err(CompilationFailure("Expected a nonempty main! body of at most 16 KiB"))
-		}
+		_ = validate_source(source).map_err(|detail| CompilationFailure(detail))?
 		deadline = Process.monotonic_ms!() + 35000
 		dir = File.temp_dir!("/tmp/birdcage-compile-").map_err(io_error)?
 		result = build!(agent, source, dir, deadline)
@@ -31,7 +37,9 @@ Codemode := { agent : [Worker(Str, (Str => Try({}, Str))), Router(Str, (Str => T
 	}
 
 	dispatch! : Codemode, ToolRequest.Request => Try(Str, Str)
-	dispatch! = |Codemode.{ workspace, storage, agent, .. }, request| {
+	dispatch! = |runtime, request| {
+		Codemode.{ storage, agent } = runtime
+		workspace = session_paths(runtime).workspace
 		source_message = match agent {
 			Router(id, _) => Ok(id)
 			Worker(_, _) => Err("Missing router source message")
@@ -85,12 +93,12 @@ Codemode := { agent : [Worker(Str, (Str => Try({}, Str))), Router(Str, (Str => T
 	# Replay a synced outcome; retry an effect if it has no synced outcome.
 	run! : Codemode, Str, Str => Try(Outcome, Str)
 	run! = |runtime, event_id, source| {
-		Codemode.{ agent, session, .. } = runtime
+		Codemode.{ agent, .. } = runtime
 		if !event_id.split_on("-").all(|part| (U64.from_str(part) ?? 0) > 0) {
 			return Err("Invalid codemode event ID")
 		}
 		hash = Hash.sha256!(source.to_utf8())
-		directory = "${session}/codemode/${event_id}-${hash}"
+		directory = "${session_paths(runtime).codemode}/${event_id}-${hash}"
 		File.create_dir_all_synced!(directory).map_err(|e| "Create codemode directory: ${e.detail}")?
 		journal = "${directory}/codemode.jsonl"
 		artifact = "${directory}/codemode.wasm"
@@ -136,6 +144,12 @@ Codemode := { agent : [Worker(Str, (Str => Try({}, Str))), Router(Str, (Str => T
 			}
 		}
 	}
+}
+
+session_paths : Codemode -> Session.Paths
+session_paths = |Codemode.{ agent, storage }| match agent {
+	Router(_, _) => Session.paths(storage, Storage.router_session.id)
+	Worker(id, _) => Session.paths(storage, id)
 }
 
 load_journal! = |path| {
