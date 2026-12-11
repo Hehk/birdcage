@@ -170,7 +170,7 @@ State : AgentTurn.State
 replay : List(Storage.Message), List(Storage.TurnEvent) -> Try(State, Str)
 replay = |messages, events| {
 	var $state : State
-	var $state = { input: messages.map(OpenAI.message_item), calls: [], round: 0, answer: "" }
+	var $state = { input: messages.map(OpenAI.message_item), calls: [], round: 0, answer: Pending }
 	for event in events {
 		state = $state
 		$state = match event {
@@ -179,16 +179,13 @@ replay = |messages, events| {
 				item = Json.parse(json).map_err(|_| "Invalid reasoning event")?
 				{ ..state, input: state.input.append(OpenAI.replay_item(Reasoning(item))) }
 			}
-			Assistant(text) => { ..state, input: state.input.append(OpenAI.replay_item(Text(text))), answer: "" }
+			Assistant(text) => { ..state, input: state.input.append(OpenAI.replay_item(Text(text))), answer: Pending }
 			Answer(text) => {
-				..state,
-				input: state.input.append(OpenAI.replay_item(Text(text))),
-				answer: state.answer.concat(text),
-				round: if state.answer.is_empty() {
-					state.round + 1
-				} else {
-					state.round
-				},
+				input = state.input.append(OpenAI.replay_item(Text(text)))
+				match state.answer {
+					Pending => { ..state, input, answer: Answer(text), round: state.round + 1 }
+					Answer(prior) => { ..state, input, answer: Answer(prior.concat(text)) }
+				}
 			}
 			Call(event_id, call) => {
 				..state,
@@ -213,7 +210,7 @@ replay = |messages, events| {
 with_messages : State, List(Str) -> State
 with_messages = |state, texts| {
 	messages = texts.map(|content| OpenAI.message_item({ role: "user", content }))
-	{ ..state, input: state.input.concat(messages), answer: "" }
+	{ ..state, input: state.input.concat(messages), answer: Pending }
 }
 
 refresh! = |storage, id, turn, state| {
@@ -243,49 +240,69 @@ drive! = |storage, id, claimed, effects, initial| {
 			}
 			[] => {
 				boundary = refresh!(storage, id, turn, state).map_err(|e| LeaveTurnOpen(e))?
-				if !boundary.answer.is_empty() {
-					if storage.try_finish_turn!(id, turn, boundary.answer).map_err(|e| LeaveTurnOpen(Storage.error_message(e)))? {
-						return Ok({})
-					}
-					$next = boundary
-				} else {
-					if boundary.round >= 64 {
-						return Err(TurnFailed("Agent turn round limit reached"))
-					}
-					model! = effects.model
-					response = match model!(boundary.input) {
-						Ok(replies) => AgentTurn.batch(boundary, replies).map_ok(|accepted| (replies, accepted))
-						Err(error) => Err(OpenAI.error_message(error))
-					}
-					match response {
-						Ok((replies, batch)) => {
-							items = replies.map(
-								|reply| match reply {
-									Text(content) => if batch.calls.is_empty() {
-										Answer(content)
-									} else {
-										Assistant(content)
-									}
-									Reasoning(item) => Reasoning(Json.to_str(item))
-									ToolCall(call) => Call(call)
-								},
-							)
-							accepted = storage.accept_block!(id, turn, items).map_err(|e| LeaveTurnOpen(Storage.error_message(e)))?
-							$next = match accepted {
-								Accepted(calls) => { ..batch, calls }
-								Superseded => boundary
-							}
+				match boundary.answer {
+					Answer(text) => {
+						if storage.try_finish_turn!(id, turn, text).map_err(|e| LeaveTurnOpen(Storage.error_message(e)))? {
+							return Ok({})
 						}
-						Err(detail) => {
-							fresh = refresh!(storage, id, turn, boundary).map_err(|e| LeaveTurnOpen(e))?
-							if fresh.input.len() == boundary.input.len() {
-								return Err(TurnFailed(detail))
+						$next = boundary
+					}
+					Pending => {
+						if boundary.round >= 64 {
+							return Err(TurnFailed("Agent turn round limit reached"))
+						}
+						model! = effects.model
+						response = match model!(boundary.input) {
+							Ok(replies) => worker_batch(boundary, replies)
+							Err(error) => Err(OpenAI.error_message(error))
+						}
+						match response {
+							Ok((items, batch)) => {
+								accepted = storage.accept_block!(id, turn, items).map_err(|e| LeaveTurnOpen(Storage.error_message(e)))?
+								$next = match accepted {
+									Accepted(calls) => { ..batch, calls }
+									Superseded => boundary
+								}
 							}
-							$next = fresh
+							Err(detail) => {
+								fresh = refresh!(storage, id, turn, boundary).map_err(|e| LeaveTurnOpen(e))?
+								if fresh.input.len() == boundary.input.len() {
+									return Err(TurnFailed(detail))
+								}
+								$next = fresh
+							}
 						}
 					}
 				}
 			}
 		}
 	}
+}
+
+worker_batch : State, List(OpenAI.Reply) -> Try((List(Storage.BlockItem), State), Str)
+worker_batch = |state, replies| {
+	# A completed response can omit text entirely. Replay still needs a terminal event.
+	parts = if replies.all(
+		|reply| match reply {
+			Reasoning(_) => True
+			_ => False
+		},
+	) {
+		replies.append(Text(""))
+	} else {
+		replies
+	}
+	batch = AgentTurn.batch(state, parts)?
+	items = parts.map(
+		|reply| match reply {
+			Text(content) => if batch.calls.is_empty() {
+				Answer(content)
+			} else {
+				Assistant(content)
+			}
+			Reasoning(item) => Reasoning(Json.to_str(item))
+			ToolCall(call) => Call(call)
+		},
+	)
+	Ok((items, batch))
 }

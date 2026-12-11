@@ -3,7 +3,7 @@ import OpenAI
 
 AgentTurn := [].{
 	Call : { name : Str, call_id : Str, arguments : Str, event_id : Str }
-	State : { input : List(OpenAI.InputItem), calls : List(Call), round : U64, answer : Str }
+	State : { input : List(OpenAI.InputItem), calls : List(Call), round : U64, answer : [Pending, Answer(Str)] }
 	Error : [TurnFailed(Str), LeaveTurnOpen(Str)]
 
 	request! = |key, tools, input| OpenAI.request!(
@@ -52,12 +52,9 @@ AgentTurn := [].{
 			}
 		}
 		answer = if $calls.is_empty() {
-			Str.join_with($texts, "")
+			Answer(Str.join_with($texts, ""))
 		} else {
-			""
-		}
-		if $calls.is_empty() and answer.trim().is_empty() {
-			return Err("Model returned no terminal answer")
+			Pending
 		}
 		Ok({ ..state, input: state.input.concat(replies.map(OpenAI.replay_item)), round: state.round + 1, calls: $calls, answer })
 	}
