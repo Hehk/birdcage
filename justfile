@@ -12,6 +12,10 @@ webserver: build
 dev: build
     @XDG_STATE_HOME="$PWD/.dev" build/birdcage-server
 
+[positional-arguments]
+migration +args: setup
+    @.tools/roc/roc scripts/migration.roc "$@"
+
 test: build
     @.tools/roc/roc scripts/test.roc
 

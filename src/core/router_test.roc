@@ -23,7 +23,7 @@ recovery! = |db, dir| {
 	# Change the read result before reopening; recovery must use the original snapshot.
 	other = db.append_user_message!("Other").map_err(Storage.error_message)?
 	_ = db.create_worker!(other, "other", "Other").map_err(Storage.error_message)?
-	reopened = Storage.open!(dir).map_err(Storage.error_message)?
+	reopened = Storage.open!(dir, Latest).map_err(Storage.error_message)?
 	conn = Sqlite.open!("${dir}/sessions.sqlite3").map_err(Str.inspect)?
 	Sqlite.exec!(conn, "CREATE TRIGGER reject_finish BEFORE INSERT ON chat_events WHEN NEW.router_turn_kind='turn_finished' BEGIN SELECT RAISE(ABORT,'stop'); END").map_err(Str.inspect)?
 	failed = RouterAgent.run!(
@@ -42,11 +42,9 @@ recovery! = |db, dir| {
 		return Err("Router replay or rejected reply changed queued inputs")
 	}
 	Sqlite.exec!(conn, "DROP TRIGGER reject_finish").map_err(Str.inspect)?
-	# Reopen with the older double-tagged responses and results, without asking the model again.
-	Sqlite.exec!(conn, "UPDATE chat_events SET content=json_object(CASE router_turn_kind WHEN 'model_response' THEN 'Response' ELSE 'Result' END,json(content)) WHERE role='model' AND source_chat_event_id=${id}").map_err(Str.inspect)?
 	Sqlite.close!(conn).map_err(Str.inspect)?
-	upgraded = Storage.open!(dir).map_err(Storage.error_message)?
-	RouterAgent.run!(upgraded, id, |_| Ok({}), |_| Err(InvalidResponse))?
+	restarted = Storage.open!(dir, Latest).map_err(Storage.error_message)?
+	RouterAgent.run!(restarted, id, |_| Ok({}), |_| Err(InvalidResponse))?
 	queued = reopened.source_inputs!(id).map_err(Storage.error_message)?
 	if queued != inputs {
 		return Err("Router recovery lost its read or generated assignment")
@@ -107,7 +105,7 @@ both_agents! = |db| {
 				$wait = $wait + 1
 			}
 			turn = db.interrupted_turns!().map_err(Storage.error_message)?.keep_if(|t| t.session_id == first.session_id).first().map_err(|_| "Worker lost the interrupted turn")?
-			reopened = Storage.open!(db.sessions_directory()).map_err(Storage.error_message)?
+			reopened = Storage.open!(db.sessions_directory(), Latest).map_err(Storage.error_message)?
 			WorkerAgent.resume!(reopened, first.session_id, { turn_id: turn.turn_id, text: "one" }, effects)?
 			events = db.session_events!(first.session_id, "0", "100").map_err(Storage.error_message)?
 			if !events.any(|e| e.kind == "turn_finished" and e.content == "Worker finished.") {
@@ -232,7 +230,7 @@ summary! = |db, dir, session| {
 	if blocked!(workspace, "777", call) != Err("queue full") {
 		return Err("Summary did not attempt to wake the router")
 	}
-	reopened = Storage.open!(dir).map_err(Storage.error_message)?
+	reopened = Storage.open!(dir, Latest).map_err(Storage.error_message)?
 	events = reopened.session_events!("router", "0", "300").map_err(Storage.error_message)?
 	pending = events.keep_if(|e| e.kind == "worker_summary")
 	message = match pending {
@@ -286,7 +284,7 @@ response_commit! = |storage, dir, session, turn| {
 	Sqlite.exec!(conn, "DROP TRIGGER reject_call").map_err(Str.inspect)?
 	Sqlite.close!(conn).map_err(Str.inspect)?
 	accepted = storage.accept_block!(session, turn, [Call(call)]).map_err(Storage.error_message)?
-	reopened = Storage.open!(dir).map_err(Storage.error_message)?
+	reopened = Storage.open!(dir, Latest).map_err(Storage.error_message)?
 	events = reopened.turn_events!(turn).map_err(Storage.error_message)?
 	match accepted {
 		Accepted([entry]) if events.any(|e| e.id == entry.event_id and e.call_id == call.call_id) => {}
@@ -317,7 +315,7 @@ run! = |db, id, round, source| {
 
 test! : Str => Try({}, Str)
 test! = |dir| {
-	db = Storage.open!(dir).map_err(Storage.error_message)?
+	db = Storage.open!(dir, Latest).map_err(Storage.error_message)?
 	source = db.append_user_message!("Plan a menu").map_err(Storage.error_message)?
 	_ = run!(db, source, 1, "_ = Tools.create_session!(\"Plan a menu\")?\nOk(\"Starting a menu.\")")?
 	queued = db.source_inputs!(source).map_err(Storage.error_message)?

@@ -1,13 +1,14 @@
 import pf.Task
 import pf.Stderr
+import Migrations
 import RouterAgent
 import Session
 import Storage
 import WorkerAgent
 
 Core := [].{
-	open_storage! : Str => Try(Storage, Str)
-	open_storage! = |sessions_directory| Session.open_storage!(sessions_directory).map_err(
+	open_storage! : Str, Migrations.Target => Try(Storage, Str)
+	open_storage! = |sessions_directory, target| Session.open_storage!(sessions_directory, target).map_err(
 		|error| match error {
 
 			CreateStorageDirectoryFailed(io) => "Could not create session storage directory: ${io.detail}"
@@ -18,6 +19,11 @@ Core := [].{
 			OpenStorageFailed(storage) => "Could not open session storage: ${Storage.error_message(storage)}"
 		},
 	)
+
+	migrate! = |directory, target| {
+		storage = open_storage!(directory, target)?
+		storage.close!().map_err(Storage.error_message)
+	}
 
 	SessionInfo : Storage.SessionInfo
 	SessionCursor : Storage.SessionCursor

@@ -1,10 +1,12 @@
 import pf.Sqlite
+import Migrations
+import MigrationRegistry
 
 Storage := { db : Sqlite.Connection, directory : Str }.{
 	sessions_directory : Storage -> Str
 	sessions_directory = |Storage.{ directory, .. }| directory
 
-	Error : [DatabaseFailed(Sqlite.Error), EmptyInstruction, NotFound, SourceNotFound, InputUnavailable, UnexpectedRow, InvalidMigration]
+	Error : [DatabaseFailed(Sqlite.Error), EmptyInstruction, NotFound, SourceNotFound, InputUnavailable, UnexpectedRow, MigrationFailed(Str)]
 	Message : { role : Str, content : Str }
 	SessionInfo : { id : Str, kind : Str, title : Str, auto_title : Str, created_at : Str, updated_at : Str, deleted_at : Str, summary : Str }
 	SessionCursor : { activity : Str, id : Str }
@@ -25,10 +27,12 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 	ChatMessage : { role : Str, content : Str, session_id ?: Str }
 	Candidate : { id : Str, title : Str, summary : Str, opening : Str, latest_outcome : Str, active_instruction : Str }
 
-	open! : Str => Try(Storage, Error)
-	open! = |directory| {
+	close! = |Storage.{ db, .. }| Sqlite.close!(db).map_err(|error| DatabaseFailed(error))
+
+	open! : Str, Migrations.Target => Try(Storage, Error)
+	open! = |directory, target| {
 		db = Sqlite.open!("${directory}/sessions.sqlite3").map_err(|error| DatabaseFailed(error))?
-		match initialize!(db) {
+		match initialize!(db, target) {
 			Ok({}) => Ok(Storage.{ db, directory })
 			Err(error) => {
 				_ = Sqlite.close!(db)
@@ -345,7 +349,7 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 		SourceNotFound => "Source chat message not found"
 		InputUnavailable => "Worker input is missing or already consumed"
 		UnexpectedRow => "Unexpected SQLite row"
-		InvalidMigration => "Could not migrate existing session data"
+		MigrationFailed(detail) => detail
 		DatabaseFailed(InvalidConnection) => "Invalid SQLite connection"
 		DatabaseFailed(InvalidStatement) => "Invalid SQLite statement"
 		DatabaseFailed(SqliteError({ code, detail })) => "SQLite ${Str.inspect(code)}: ${detail}"
@@ -577,298 +581,67 @@ routing_candidates_sql = Str.join_with(
 	"\n",
 )
 
-initialize! : Sqlite.Connection => Try({}, Storage.Error)
-initialize! = |db| {
+initialize! : Sqlite.Connection, Migrations.Target => Try({}, Storage.Error)
+initialize! = |db, target| {
+	ledger = query!(db, "SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'schema_migrations'", [])?
+	applied = if !ledger.is_empty() {
+		rows = query_rows!(
+			db,
+			"SELECT number, name FROM schema_migrations ORDER BY number",
+			[],
+			|stmt| {
+				number = column!(stmt, 0)?
+				name = column!(stmt, 1)?
+				Ok({ number, name })
+			},
+		)?
+		if rows.is_empty() {
+			return Err(MigrationFailed("Migration ledger is missing its baseline"))
+		}
+		rows
+	} else if query!(db, "SELECT name FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' LIMIT 1", [])?.is_empty() {
+		[]
+	} else {
+		return Err(MigrationFailed("Unsupported unversioned database. Stop the server, move the entire sessions directory aside, and start with a fresh directory."))
+	}
+	changes = Migrations.plan(MigrationRegistry.entries, applied, target).map_err(|why| MigrationFailed(why))?
 	Sqlite.enable_wal!(db).map_err(|error| DatabaseFailed(error))?
-	# Table rebuilds must not invalidate incoming references mid-migration.
-	Sqlite.exec!(db, "PRAGMA foreign_keys = OFF;").map_err(|error| DatabaseFailed(error))?
-	transaction!(
-		db,
-		|| {
-			legacy = query!(db, "SELECT name FROM sqlite_schema WHERE type = 'table' AND name IN ('sessions', 'session_events')", [])?
-			# TODO: This migration bit ai wrote is cursed, refactor it to a real migration system
-
-			if !legacy.is_empty() {
-				Sqlite.exec!(db, "ALTER TABLE sessions RENAME TO worker_sessions; ALTER TABLE session_events RENAME TO worker_session_events;").map_err(|error| DatabaseFailed(error))?
-			}
-			legacy_chat = query!(db, "SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'chat_messages'", [])?
-			if !legacy_chat.is_empty() {
-				Sqlite.exec!(db, "ALTER TABLE chat_messages RENAME TO chat_events").map_err(|error| DatabaseFailed(error))?
-			}
-			Sqlite.exec!(db, schema).map_err(|error| DatabaseFailed(error))?
-			legacy_payload = query!(db, "SELECT name FROM pragma_table_info('worker_session_events') WHERE name = 'payload'", [])?
-			if !legacy_payload.is_empty() {
-				migrate_event_columns!(db)?
-			}
-			turn_column = query!(db, "SELECT name FROM pragma_table_info('worker_session_events') WHERE name = 'turn_id'", [])?
-			if turn_column.is_empty() {
-				Sqlite.exec!(db, "ALTER TABLE worker_session_events ADD COLUMN turn_id INTEGER REFERENCES worker_session_events(event_id)").map_err(|error| DatabaseFailed(error))?
-			}
-			old_outcomes = query!(db, "SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'worker_outcomes'", [])?
-			if !old_outcomes.is_empty() {
-				check_references!(db)?
-				Sqlite.exec!(db, migrate_outcomes).map_err(|error| DatabaseFailed(error))?
-			}
-			source_column = query!(db, "SELECT name FROM pragma_table_info('worker_session_events') WHERE name = 'source_chat_event_id'", [])?
-			if source_column.is_empty() {
-				Sqlite.exec!(db, "ALTER TABLE worker_session_events ADD COLUMN source_chat_event_id INTEGER REFERENCES chat_events(id)").map_err(|error| DatabaseFailed(error))?
-			}
-			routed_column = query!(db, "SELECT name FROM pragma_table_info('chat_events') WHERE name = 'routed'", [])?
-			if routed_column.is_empty() {
-				Sqlite.exec!(db, "ALTER TABLE chat_events ADD COLUMN routed INTEGER NOT NULL DEFAULT 0 CHECK (routed IN (0, 1))").map_err(|error| DatabaseFailed(error))?
-			}
-			old_routes = query!(db, "SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'router_events'", [])?
-			if !old_routes.is_empty() {
-				check_references!(db)?
-				Sqlite.exec!(db, "UPDATE chat_events SET routed = 1 WHERE id IN (SELECT source_chat_message_id FROM router_events)").map_err(|error| DatabaseFailed(error))?
-				old_route_column = query!(db, "SELECT name FROM pragma_table_info('worker_session_events') WHERE name = 'router_event_id'", [])?
-				if !old_route_column.is_empty() {
-					Sqlite.exec!(db, "UPDATE worker_session_events SET source_chat_event_id = (SELECT source_chat_message_id FROM router_events WHERE id = router_event_id) WHERE router_event_id IS NOT NULL; ALTER TABLE worker_session_events DROP COLUMN router_event_id;").map_err(|error| DatabaseFailed(error))?
-				}
-				Sqlite.exec!(db, "DROP TABLE router_events").map_err(|error| DatabaseFailed(error))?
-				check_references!(db)?
-			}
-			old_turns = query!(db, "SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'worker_turns'", [])?
-			if !old_turns.is_empty() {
-				Sqlite.exec!(db, migrate_turns).map_err(|error| DatabaseFailed(error))?
-				check_references!(db)?
-			}
-			metadata_columns = query!(db, "SELECT name FROM pragma_table_info('worker_sessions')", [])?
-			if !metadata_columns.contains("auto_title") {
-				if metadata_columns.contains("title") {
-					execute!(db, "ALTER TABLE worker_sessions RENAME COLUMN title TO auto_title", [])?
-				} else {
-					execute!(db, "ALTER TABLE worker_sessions ADD COLUMN auto_title TEXT NOT NULL DEFAULT ''", [])?
-				}
-				execute!(db, "ALTER TABLE worker_sessions ADD COLUMN title TEXT", [])?
-			}
-			if !metadata_columns.contains("summary") {
-				execute!(db, "ALTER TABLE worker_sessions ADD COLUMN summary TEXT NOT NULL DEFAULT ''", [])?
-			}
-			if !metadata_columns.contains("deleted_at") {
-				execute!(db, "ALTER TABLE worker_sessions ADD COLUMN deleted_at TEXT", [])?
-			}
-			chat_columns = query!(db, "SELECT name FROM pragma_table_info('chat_events')", [])?
-			if !chat_columns.contains("source_chat_event_id") {
-				execute!(db, "ALTER TABLE chat_events ADD COLUMN source_chat_event_id INTEGER REFERENCES chat_events(id)", [])?
-			}
-			if chat_columns.contains("parent_id") {
-				execute!(db, "ALTER TABLE chat_events DROP COLUMN parent_id", [])?
-			}
-			if !chat_columns.contains("router_turn_kind") {
-				execute!(db, "ALTER TABLE chat_events ADD COLUMN router_turn_kind TEXT", [])?
-				execute!(db, "UPDATE chat_events SET router_turn_kind='turn_finished' WHERE role='assistant' AND source_chat_event_id IS NOT NULL AND worker_outcome_event_id IS NULL", [])?
-				execute!(db, "UPDATE chat_events SET router_turn_kind='turn_started' WHERE role='user' AND (routed=0 OR id IN (SELECT source_chat_event_id FROM chat_events WHERE router_turn_kind='turn_finished'))", [])?
-			}
-			# Older router rows also tagged the JSON payload. Keep interrupted turns replayable.
-			execute!(db, "UPDATE chat_events SET content=json_extract(content,'$.Response') WHERE role='model' AND router_turn_kind='model_response' AND json_type(content,'$.Response')='array'", [])?
-			execute!(db, "UPDATE chat_events SET content=json_extract(content,'$.Result') WHERE role='model' AND router_turn_kind='tool_result' AND json_type(content,'$.Result')='object'", [])?
-			worker_columns = query!(db, "SELECT name FROM pragma_table_info('worker_session_events')", [])?
-			if worker_columns.contains("checkpoint_file") {
-				execute!(db, "ALTER TABLE worker_session_events DROP COLUMN checkpoint_file", [])?
-			}
-			execute!(db, "DROP TABLE IF EXISTS worker_codemode_wasm", [])?
-			if !worker_columns.contains("tool_call_event_id") {
-				execute!(db, "ALTER TABLE worker_session_events ADD COLUMN tool_call_event_id INTEGER REFERENCES worker_session_events(event_id)", [])?
-			}
-			if !worker_columns.contains("parent_id") {
-				execute!(db, "ALTER TABLE worker_session_events ADD COLUMN parent_id INTEGER REFERENCES worker_session_events(event_id)", [])?
-			}
-			if worker_columns.contains("source_router_event_id") {
-				execute!(db, "ALTER TABLE worker_session_events DROP COLUMN source_router_event_id", [])?
-			}
-			migrate_input_parents!(db, worker_columns)?
-			migrate_timestamps!(db)?
-			Sqlite.exec!(db, event_indexes).map_err(|error| DatabaseFailed(error))
-		},
-	)?
 	Sqlite.exec!(db, "PRAGMA foreign_keys = ON").map_err(|error| DatabaseFailed(error))?
-	Ok({})
-}
-
-migrate_timestamps! : Sqlite.Connection => Try({}, Storage.Error)
-migrate_timestamps! = |db| {
-	# Use one migration time for all unknown dates, without overwriting recorded ones.
-	migrated_at = insert_id!(db, "SELECT ${utc_now_sql}", [])?
-	require_timestamp!(db, "worker_sessions", "created_at", migrated_at)?
-	require_timestamp!(db, "worker_sessions", "updated_at", migrated_at)?
-	require_timestamp!(db, "worker_session_events", "created_at", migrated_at)?
-	require_timestamp!(db, "chat_events", "created_at", migrated_at)
-}
-
-require_timestamp! : Sqlite.Connection, Str, Str, Str => Try({}, Storage.Error)
-require_timestamp! = |db, table, column, migrated_at| {
-	match query!(db, "SELECT \"notnull\" FROM pragma_table_info(?1) WHERE name = ?2", [table, column])? {
-		["1"] => return Ok({})
-		["0"] => {}
-		[] => execute!(db, "ALTER TABLE ${table} ADD COLUMN ${column} TEXT", [])?
-		_ => return Err(InvalidMigration)
-	}
-	execute!(db, "UPDATE ${table} SET ${column} = ?1 WHERE ${column} IS NULL", [migrated_at])?
-	execute!(db, "ALTER TABLE ${table} ALTER COLUMN ${column} SET NOT NULL", [])
-}
-
-migrate_input_parents! : Sqlite.Connection, List(Str) => Try({}, Storage.Error)
-migrate_input_parents! = |db, columns| {
-	has_queue_flag = columns.contains("enqueued")
-	has_target = columns.contains("target_turn_id")
-	if has_queue_flag or has_target or !columns.contains("parent_id") {
-		pending = if has_queue_flag {
-			"enqueued = 1"
-		} else {
-			"turn_id IS NULL"
+	for change in changes {
+		rebuild = match change.action {
+			Rebuild(_) => True
+			_ => False
 		}
-		# Anchor consumed legacy inputs to their known turn, not a guessed predecessor.
-		execute!(db, "UPDATE worker_session_events SET parent_id = turn_id WHERE kind = 'message_received' AND parent_id IS NULL AND turn_id IS NOT NULL AND NOT (${pending})", [])?
-		if has_target {
-			execute!(db, "UPDATE worker_session_events SET turn_id = target_turn_id WHERE kind = 'message_received' AND (${pending}) AND target_turn_id IS NOT NULL", [])?
+		if rebuild {
+			Sqlite.exec!(db, "PRAGMA foreign_keys = OFF").map_err(|error| DatabaseFailed(error))?
 		}
-		execute!(db, "DROP INDEX IF EXISTS worker_pending_corrections", [])?
-		if has_queue_flag {
-			execute!(db, "ALTER TABLE worker_session_events DROP COLUMN enqueued", [])?
-		}
-		if has_target {
-			execute!(db, "ALTER TABLE worker_session_events DROP COLUMN target_turn_id", [])?
+		transaction!(db, || apply_change!(db, change)).map_err(|error| MigrationFailed("Migration ${Str.inspect(change.number)} ${change.name} (${Str.inspect(change.direction)}): ${Storage.error_message(error)}"))?
+		if rebuild {
+			Sqlite.exec!(db, "PRAGMA foreign_keys = ON").map_err(|error| DatabaseFailed(error))?
 		}
 	}
 	Ok({})
 }
 
-check_references! : Sqlite.Connection => Try({}, Storage.Error)
-check_references! = |db| {
-	violations = query!(db, "SELECT 'violation' FROM pragma_foreign_key_check LIMIT 1", [])?
+apply_change! : Sqlite.Connection, Migrations.Change => Try({}, Storage.Error)
+apply_change! = |db, change| {
+	result = match change.action {
+		Sql(sql) | Rebuild(sql) => Sqlite.exec!(db, sql)
+		Run(run!) => run!(db)
+	}
+	result.map_err(|error| DatabaseFailed(error))?
+	params = [Str.inspect(change.number), change.name]
+	match change.direction {
+		Up => execute!(db, "INSERT INTO schema_migrations (number, name) VALUES (?1, ?2)", params)?
+		Down => execute!(db, "DELETE FROM schema_migrations WHERE number = ?1 AND name = ?2", params)?
+	}
+	violations = query!(db, "PRAGMA foreign_key_check", [])?
 	if violations.is_empty() {
 		Ok({})
 	} else {
-		Err(InvalidMigration)
+		Err(MigrationFailed("Foreign key check failed for ${violations.first() ?? ""}"))
 	}
 }
-
-migrate_outcomes : Str
-migrate_outcomes = Str.join_with(
-	[
-		"INSERT INTO worker_session_events (session_id, kind, turn_id, content)",
-		"  SELECT turn.session_id, 'turn_finished', outcome.turn_id, outcome.answer",
-		"  FROM worker_outcomes AS outcome JOIN worker_turns AS turn ON turn.id = outcome.turn_id ORDER BY outcome.id;",
-		chat_table_sql("chat_events_next"),
-		"INSERT INTO chat_events_next (id, role, content, worker_outcome_event_id)",
-		"  SELECT chat.id, chat.role, chat.content, event.event_id FROM chat_events AS chat",
-		"  LEFT JOIN worker_outcomes AS outcome ON outcome.id = chat.worker_outcome_id",
-		"  LEFT JOIN worker_session_events AS event ON event.turn_id = outcome.turn_id AND event.kind = 'turn_finished';",
-		"DROP TABLE chat_events;",
-		"ALTER TABLE chat_events_next RENAME TO chat_events;",
-		"DROP TABLE worker_outcomes;",
-	],
-	"\n",
-)
-
-chat_table_sql : Str -> Str
-chat_table_sql = |table| "CREATE TABLE IF NOT EXISTS ${table} (id INTEGER PRIMARY KEY, role TEXT NOT NULL, content TEXT NOT NULL, worker_outcome_event_id INTEGER UNIQUE REFERENCES worker_session_events(event_id), routed INTEGER NOT NULL DEFAULT 0 CHECK (routed IN (0, 1))) STRICT;"
-
-LegacyEvent : { type ?: Str, role ?: Str, content ?: Str, output ?: Str, name ?: Str, call_id ?: Str, arguments ?: Str }
-
-migrate_event_columns! : Sqlite.Connection => Try({}, Storage.Error)
-migrate_event_columns! = |db| {
-	for definition in ["kind TEXT NOT NULL DEFAULT 'user'", "content TEXT", "tool TEXT", "call_id TEXT", "arguments TEXT"] {
-		Sqlite.exec!(db, "ALTER TABLE worker_session_events ADD COLUMN ${definition}").map_err(|error| DatabaseFailed(error))?
-	}
-	rows = query_rows!(
-		db,
-		"SELECT event_id, payload FROM worker_session_events",
-		[],
-		|statement| {
-			id = column!(statement, 0)?
-			payload = column!(statement, 1)?
-			Ok({ id, payload })
-		},
-	)?
-	for { id, payload } in rows {
-		parsed : Try(LegacyEvent, _)
-		parsed = Json.parse(payload)
-		event = parsed.map_err(|_| InvalidMigration)?
-		match event.?type {
-			Ok("tool_call") => {
-				tool = event.?name.map_err(|_| InvalidMigration)?
-				call_id = event.?call_id.map_err(|_| InvalidMigration)?
-				arguments = event.?arguments.map_err(|_| InvalidMigration)?
-				execute!(db, "UPDATE worker_session_events SET kind = 'tool_call', tool = ?2, call_id = ?3, arguments = ?4 WHERE event_id = ?1", [id, tool, call_id, arguments])?
-			}
-			Ok("tool_result") => {
-				tool = event.?name.map_err(|_| InvalidMigration)?
-				call_id = event.?call_id.map_err(|_| InvalidMigration)?
-				content = event.?output.map_err(|_| InvalidMigration)?
-				execute!(db, "UPDATE worker_session_events SET kind = 'tool_result', tool = ?2, call_id = ?3, content = ?4 WHERE event_id = ?1", [id, tool, call_id, content])?
-			}
-			kind_result => {
-				kind = match kind_result {
-					Ok("message_received") => "message_received"
-					Err(_) => event.?role.map_err(|_| InvalidMigration)?
-					_ => return Err(InvalidMigration)
-				}
-				content = event.?content.map_err(|_| InvalidMigration)?
-				execute!(db, "UPDATE worker_session_events SET kind = ?2, content = ?3 WHERE event_id = ?1", [id, kind, content])?
-			}
-		}
-	}
-	Sqlite.exec!(db, "ALTER TABLE worker_session_events DROP COLUMN payload").map_err(|error| DatabaseFailed(error))
-}
-
-migrate_turns : Str
-migrate_turns = Str.join_with(
-	[
-		event_table_sql("worker_session_events_next"),
-		"INSERT INTO worker_session_events_next (event_id, session_id, kind, content, tool, call_id, arguments, source_chat_event_id, turn_id)",
-		"  SELECT event.event_id, event.session_id, event.kind, event.content, event.tool, event.call_id, event.arguments, event.source_chat_event_id, coalesce(consumed.turn_id, event.turn_id)",
-		"  FROM worker_session_events AS event LEFT JOIN worker_turn_inputs AS consumed ON consumed.input_event_id = event.event_id;",
-		# Temporarily keep the old turn ID on each new start event to remap its links.
-		"INSERT INTO worker_session_events_next (session_id, kind, turn_id) SELECT session_id, 'turn_started', id FROM worker_turns ORDER BY id;",
-		"UPDATE worker_session_events_next AS event SET turn_id = started.event_id FROM worker_session_events_next AS started",
-		"  WHERE event.kind != 'turn_started' AND started.kind = 'turn_started' AND event.turn_id = started.turn_id;",
-		"UPDATE worker_session_events_next SET turn_id = NULL WHERE kind = 'turn_started';",
-		"DROP TABLE worker_turn_inputs;",
-		"DROP TABLE worker_session_events;",
-		"ALTER TABLE worker_session_events_next RENAME TO worker_session_events;",
-		"DROP TABLE worker_turns;",
-	],
-	"\n",
-)
-
-event_table_sql : Str -> Str
-event_table_sql = |table| Str.join_with(
-	[
-		"CREATE TABLE IF NOT EXISTS ${table} (",
-		"  event_id INTEGER PRIMARY KEY,",
-		"  session_id TEXT NOT NULL REFERENCES worker_sessions(id),",
-		"  kind TEXT NOT NULL, content TEXT, tool TEXT, call_id TEXT, arguments TEXT,",
-		"  source_chat_event_id INTEGER REFERENCES chat_events(id),",
-		"  turn_id INTEGER REFERENCES worker_session_events(event_id)",
-		") STRICT;",
-	],
-	"\n",
-)
-
-event_indexes : Str
-event_indexes = Str.join_with(
-	[
-		"CREATE INDEX IF NOT EXISTS session_event_order ON worker_session_events(session_id, event_id);",
-		"DROP INDEX IF EXISTS worker_pending_corrections;",
-		"CREATE INDEX IF NOT EXISTS worker_inbox ON worker_session_events(session_id, event_id) WHERE kind='message_received' AND parent_id IS NULL;",
-		"CREATE INDEX IF NOT EXISTS worker_event_parent ON worker_session_events(parent_id) WHERE parent_id IS NOT NULL;",
-		"CREATE INDEX IF NOT EXISTS worker_turn_events ON worker_session_events(turn_id) WHERE turn_id IS NOT NULL;",
-		"CREATE UNIQUE INDEX IF NOT EXISTS worker_terminal_event ON worker_session_events(turn_id) WHERE kind = 'turn_finished';",
-	],
-	"\n",
-)
-
-schema : Str
-schema = Str.join_with(
-	[
-		"CREATE TABLE IF NOT EXISTS worker_sessions (id TEXT PRIMARY KEY NOT NULL) STRICT;",
-		event_table_sql("worker_session_events"),
-		chat_table_sql("chat_events"),
-	],
-	"\n",
-)
 
 # BEGIN may yield while waiting for a writer lock. Once it succeeds, the body must use only non-yielding SQLite effects.
 transaction! : Sqlite.Connection, (() => Try(a, Storage.Error)) => Try(a, Storage.Error)

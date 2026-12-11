@@ -15,7 +15,8 @@ main! = |_args| {
 		Path.rename!("build/glue/roc_platform_abi.zig", "build/roc_platform_abi.zig")?
 	}
 
-	inputs = common.concat(platform_sources).concat(sources!("src")?).concat(sources!("codemode-platform")?)
+	Cmd.call!(".tools/roc/roc", ["scripts/migration.roc", "generate"])?
+	inputs = common.concat(platform_sources).concat(sources!("src")?).concat(sources!("codemode-platform")?).concat(sources!("migrations")?)
 	if stale!("build/libserver.a", inputs)? {
 		Stdout.line!("Compiling webserver")?
 		Cmd.call!(".tools/roc/roc", ["build", "--opt=dev", "--target=x64glibc", "--output=build/libserver.next.a", "src/webserver/main.roc"])?
@@ -44,7 +45,7 @@ sources! = |directory| {
 		if !name.starts_with(".") {
 			if Path.is_dir!(path)? {
 				$sources = $sources.concat(sources!(path)?)
-			} else if name.ends_with(".roc") {
+			} else if name.ends_with(".roc") or name.ends_with(".sql") {
 				$sources = $sources.append(path)
 			}
 		}

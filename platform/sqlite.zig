@@ -145,7 +145,7 @@ export fn roc_sqlite_step(id: u64) abi.SqliteStepResult {
     return switch (rc) {
         c.SQLITE_ROW => h.ok(T, .row),
         c.SQLITE_DONE => h.ok(T, .done),
-        else => status(T, rc),
+        else => failure(T, rc, std.mem.span(c.sqlite3_errmsg(c.sqlite3_db_handle(stmt.ptr)))),
     };
 }
 export fn roc_sqlite_column_text(
