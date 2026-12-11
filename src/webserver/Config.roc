@@ -1,9 +1,11 @@
 import pf.Env
 
 Config := { listen : Str, token : Str, openai_api_key : Str, sessions_directory : Str }.{
+	directory! = || resolve_directory(Env.var!("XDG_STATE_HOME"), Env.var!("HOME"))
+
 	load! : () => Try(Config, Str)
 	load! = || {
-		sessions_directory = resolve_directory(Env.var!("XDG_STATE_HOME"), Env.var!("HOME"))?
+		sessions_directory = directory!()?
 		listen = setting!("BIRDCAGE_LISTEN", "127.0.0.1:3000")?
 		openai_api_key = configured_credential("OPENAI_API_KEY", setting!("OPENAI_API_KEY", "")?)?
 		token = configured_credential("BIRDCAGE_API_TOKEN", setting!("BIRDCAGE_API_TOKEN", "")?)?
