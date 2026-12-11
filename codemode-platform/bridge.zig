@@ -66,13 +66,6 @@ export fn bc_send_to_session(id: abi.RocStr, text: abi.RocStr) Result {
     return request(.{ .v = version, .tool = "send_to_session", .session_id = id.asSlice(), .text = text.asSlice() });
 }
 
-export fn bc_correct_session(id: abi.RocStr, turn: abi.RocStr, text: abi.RocStr) Result {
-    defer id.decref(&host);
-    defer turn.decref(&host);
-    defer text.decref(&host);
-    return request(.{ .v = version, .tool = "correct_session", .session_id = id.asSlice(), .turn_id = turn.asSlice(), .text = text.asSlice() });
-}
-
 fn request(args: anytype) Result {
     var buffer: [max_bytes]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);

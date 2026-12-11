@@ -55,14 +55,7 @@ Codemode := { agent : [Worker(Str, (Str => Try({}, Str))), Router(Str, (Str => T
 				Ok(id)
 			}
 			SendToSession(id, text) => {
-				_ = storage.send_input!(source_message?, id, "", text).map_err(Storage.error_message)?
-				Ok(id)
-			}
-			CorrectSession(id, turn, text) => {
-				if turn.trim().is_empty() {
-					return Err("Expected an active turn ID")
-				}
-				_ = storage.send_input!(source_message?, id, turn, text).map_err(Storage.error_message)?
+				_ = storage.send_input!(source_message?, id, text).map_err(Storage.error_message)?
 				Ok(id)
 			}
 		}

@@ -14,9 +14,6 @@ Tools := [].{
 	## Start a worker with this instruction. Returns its new session ID.
 	create_session! : Str => Try(Str, Str)
 
-	## Queue an instruction now (session ID, instruction). Returns the session ID.
+	## Send a message (session ID, text). Wakes an idle worker; an active worker reads it before its next model call. Returns the session ID.
 	send_to_session! : Str, Str => Try(Str, Str)
-
-	## Correct the active turn found by sessions_list! or sessions_search! (session ID, active turn ID, instruction).
-	correct_session! : Str, Str, Str => Try(Str, Str)
 }

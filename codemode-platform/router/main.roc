@@ -6,7 +6,6 @@ platform "router-agent"
 	packages {}
 	provides { "roc_script": run! }
 	hosted {
-		"bc_correct_session": Tools.correct_session!,
 		"bc_create_session": Tools.create_session!,
 		"bc_send_to_session": Tools.send_to_session!,
 		"bc_sessions_list": Tools.sessions_list!,

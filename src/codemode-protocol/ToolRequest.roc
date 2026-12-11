@@ -1,9 +1,9 @@
 ToolRequest := [].{
-	Request : [Read({ path : Str }), Write({ path : Str, content : Str }), Edit({ path : Str, oldText : Str, newText : Str }), Bash(Str), SendSummary(Str), SessionsList, SessionsSearch(Str), SessionsRead(Str, U32, U32), CreateSession(Str), SendToSession(Str, Str), CorrectSession(Str, Str, Str)]
+	Request : [Read({ path : Str }), Write({ path : Str, content : Str }), Edit({ path : Str, oldText : Str, newText : Str }), Bash(Str), SendSummary(Str), SessionsList, SessionsSearch(Str), SessionsRead(Str, U32, U32), CreateSession(Str), SendToSession(Str, Str)]
 
 	decode : Str -> Try(Request, Str)
 	decode = |json| {
-		parsed : Try({ v : U8, tool : Str, path ?: Str, content ?: Str, oldText ?: Str, newText ?: Str, command ?: Str, query ?: Str, offset ?: U32, count ?: U32, session_id ?: Str, turn_id ?: Str, text ?: Str }, _)
+		parsed : Try({ v : U8, tool : Str, path ?: Str, content ?: Str, oldText ?: Str, newText ?: Str, command ?: Str, query ?: Str, offset ?: U32, count ?: U32, session_id ?: Str, text ?: Str }, _)
 		parsed = Json.parse(json)
 		request = parsed.map_err(|_| "Invalid tool request")?
 		if request.v != 1 {
@@ -19,8 +19,8 @@ ToolRequest := [].{
 			"sessions_search" => Ok(SessionsSearch(required(request.?query)?))
 			"sessions_read" => Ok(SessionsRead(required(request.?session_id)?, required(request.?offset)?, required(request.?count)?))
 			"create_session" => Ok(CreateSession(required(request.?text)?))
-			"send_to_session" => Ok(SendToSession(required(request.?session_id)?, required(request.?text)?))
-			"correct_session" => Ok(CorrectSession(required(request.?session_id)?, required(request.?turn_id)?, required(request.?text)?))
+			# Pinned programs may still use the old spelling.
+			"send_to_session" | "correct_session" => Ok(SendToSession(required(request.?session_id)?, required(request.?text)?))
 			_ => Err("Unknown tool")
 		}
 	}

@@ -166,20 +166,20 @@ immediate_wake! = |db, session| {
 	effects : WorkerAgent.Effects
 	effects = {
 		initial_metadata: |_| Ok({ title: "Worker", summary: "Test" }),
-		tool: |_, _, _| Err("Unexpected tool"),
+		tool: |_, _, _| {
+			var $wait = 0.U64
+			while (db.source_inputs!(id) ?? []).len() < 2 and $wait < 400 {
+				Task.sleep!(5)
+				$wait = $wait + 1
+			}
+			Ok("tool finished")
+		},
 		model: |input| {
-			text = match input.last() {
-				Ok(last) => last.?content ?? ""
-				Err(_) => ""
+			match input {
+				[.., result, second, third] if result.?output == Ok("tool finished") and second.?content == Ok("second") and third.?content == Ok("third") => Ok([Text("handled all three")])
+				[.., first] if first.?content == Ok("first") => Ok([ToolCall({ name: "codemode", call_id: "pause", arguments: "{}" })])
+				_ => Err(InvalidResponse)
 			}
-			if text == "first" {
-				var $wait = 0.U64
-				while (db.source_inputs!(id) ?? []).is_empty() and $wait < 200 {
-					Task.sleep!(5)
-					$wait = $wait + 1
-				}
-			}
-			Ok([Text("finished ${text}")])
 		},
 	}
 	wake! = |target| WorkerAgent.wake!(db, target, effects)
@@ -188,16 +188,25 @@ immediate_wake! = |db, session| {
 		id,
 		wake!,
 		|input| {
-			if !input.any(|item| item.type == "function_call_output") {
-				script = "_ = Tools.send_to_session!(\"${session}\", \"first\")?\nTools.send_to_session!(\"${session}\", \"second\")"
-				return Ok([ToolCall({ name: "codemode", call_id: "send", arguments: Json.to_str({ source: script }) })])
+			outputs = input.keep_if(|item| item.type == "function_call_output")
+			if outputs.is_empty() {
+				return Ok([ToolCall({ name: "codemode", call_id: "start", arguments: Json.to_str({ source: "Tools.send_to_session!(\"${session}\", \"first\")" }) })])
+			}
+			if outputs.len() == 1 {
+				var $wait = 0.U64
+				while !(db.session_events!(session, "0", "100") ?? []).any(|e| e.kind == "tool_call") and $wait < 200 {
+					Task.sleep!(5)
+					$wait = $wait + 1
+				}
+				script = "_ = Tools.send_to_session!(\"${session}\", \"second\")?\nTools.send_to_session!(\"${session}\", \"third\")"
+				return Ok([ToolCall({ name: "codemode", call_id: "follow", arguments: Json.to_str({ source: script }) })])
 			}
 			var $wait = 0.U64
 			while $wait < 200 {
 				events = db.session_events!(session, "0", "100").map_err(|_| InvalidResponse)?
 				finished = events.keep_if(|e| e.kind == "turn_finished").map(|e| e.content)
-				if finished == ["setup", "finished first", "finished second"] {
-					return Ok([Text("Both finished before this reply")])
+				if finished == ["setup", "handled all three"] {
+					return Ok([Text("Worker handled all three in one turn")])
 				}
 				Task.sleep!(5)
 				$wait = $wait + 1
@@ -209,7 +218,7 @@ immediate_wake! = |db, session| {
 	if events.any(|e| e.kind == "worker_update" or e.kind == "worker_summary") {
 		return Err("Worker completion sent an unsolicited update")
 	}
-	if !events.any(|e| e.turn_id == id and e.content == "Both finished before this reply") {
+	if !events.any(|e| e.turn_id == id and e.content == "Worker handled all three in one turn") {
 		return Err("Worker did not drain FIFO before the router finished")
 	}
 	Ok({})
@@ -265,7 +274,7 @@ response_commit! = |storage, dir, session, turn| {
 	prior = storage.turn_events!(turn).map_err(Storage.error_message)?
 	conn = Sqlite.open!("${dir}/sessions.sqlite3").map_err(Str.inspect)?
 	Sqlite.exec!(conn, "BEGIN IMMEDIATE").map_err(Str.inspect)?
-	if storage.consume_worker_corrections!(session, turn) != Ok([]) {
+	if storage.consume_messages!(session, turn) != Ok([]) {
 		return Err("Empty correction check needed a write lock")
 	}
 	Sqlite.exec!(conn, "ROLLBACK").map_err(Str.inspect)?
@@ -334,25 +343,26 @@ test! = |dir| {
 	}
 	claimed = db.claim_input!(input).map_err(Storage.error_message)?
 	next = db.append_user_message!("Vegetarian").map_err(Storage.error_message)?
-	_ = run!(db, next, 5, "Tools.correct_session!(\"${input.session_id}\", \"${claimed.turn_id}\", \"Vegetarian\")")?
-	if !db.source_inputs!(next).map_err(Storage.error_message)?.is_empty() {
-		return Err("Correction scheduled a separate turn")
+	_ = run!(db, next, 5, "Tools.send_to_session!(\"${input.session_id}\", \"Vegetarian\")")?
+	if db.try_finish_turn!(input.session_id, claimed.turn_id, "Too early") != Ok(False) {
+		return Err("Finished with unread messages")
 	}
-	if db.consume_worker_corrections!(input.session_id, claimed.turn_id) != Ok(["Vegetarian"]) {
-		return Err("Missing correction")
+	if db.consume_messages!(input.session_id, claimed.turn_id) != Ok(["Dessert", "Vegetarian"]) {
+		return Err("Missing or unordered session messages")
 	}
 	if db.try_finish_turn!(input.session_id, claimed.turn_id, "Done") != Ok(True) {
 		return Err("Could not finish first turn")
 	}
-	dessert = assignments.first().map_err(|_| "Missing dessert input")?
-	active = db.claim_input!(dessert).map_err(Storage.error_message)?
+	tea = db.append_session_message!(input.session_id, "Tea").map_err(Storage.error_message)?
+	queued_tea = db.source_inputs!(tea).map_err(Storage.error_message)?.first().map_err(|_| "Missing tea input")?
+	active = db.claim_input!(queued_tea).map_err(Storage.error_message)?
 	_ = response_commit!(db, dir, input.session_id, active.turn_id)?
 	second = run!(db, source, 6, "Tools.sessions_read!(\"${input.session_id}\", 1, 1)")?
-	if !second.contains("Dessert") or second.contains("Vegetarian") {
+	if !second.contains("Tea") or second.contains("Vegetarian") {
 		return Err("Wrong turn window: ${second}")
 	}
 	first = run!(db, source, 7, "Tools.sessions_read!(\"${input.session_id}\", 0, 1)")?
-	if !first.contains("Vegetarian") or first.contains("Dessert") {
+	if !first.contains("Vegetarian") or !first.contains("Dessert") or first.contains("Tea") {
 		return Err("First turn missing correction or includes next turn")
 	}
 	historical = run!(db, source, 8, "Tools.sessions_search!(\"GETARIA\")")?
@@ -379,7 +389,7 @@ test! = |dir| {
 	if !Wasm.compile!(Worker, worker_call).is_ok() {
 		return Err("Worker platform could not compile its own tool")
 	}
-	for (agent, forbidden) in [(Router, "Tools.sessions_query!(\"SELECT 1\")"), (Worker, router_call), (Router, worker_call), (Router, "Tools.send_summary!(\"done\")")] {
+	for (agent, forbidden) in [(Router, "Tools.sessions_query!(\"SELECT 1\")"), (Worker, router_call), (Router, worker_call), (Router, "Tools.send_summary!(\"done\")"), (Router, "Tools.correct_session!(\"id\", \"turn\", \"text\")")] {
 		match Wasm.compile!(agent, forbidden) {
 			Err(CompilationFailure(_)) => {}
 			_ => return Err("Expected ${Str.inspect(agent)} to reject ${forbidden} at compile time")

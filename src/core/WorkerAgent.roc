@@ -185,7 +185,7 @@ replay = |messages, events| {
 	for event in events {
 		state = $state
 		$state = match event.kind {
-			"message_received" | "user" => correct(state, [event.content])
+			"message_received" | "user" => with_messages(state, [event.content])
 			"reasoning" => {
 				item = Json.parse(event.content).map_err(|_| "Invalid reasoning event")?
 				{ ..state, input: state.input.append(OpenAI.replay_item(Reasoning(item))) }
@@ -230,19 +230,19 @@ replay = |messages, events| {
 	Ok($state)
 }
 
-correct : State, List(Str) -> State
-correct = |state, texts| {
+with_messages : State, List(Str) -> State
+with_messages = |state, texts| {
 	messages = texts.map(|content| OpenAI.message_item({ role: "user", content }))
 	{ ..state, input: state.input.concat(messages), answer: "" }
 }
 
 refresh! = |storage, id, turn, state| {
-	texts = storage.consume_worker_corrections!(id, turn).map_err(Storage.error_message)?
+	texts = storage.consume_messages!(id, turn).map_err(Storage.error_message)?
 	Ok(
 		if texts.is_empty() {
 			state
 		} else {
-			correct(state, texts)
+			with_messages(state, texts)
 		},
 	)
 }

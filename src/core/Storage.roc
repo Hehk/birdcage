@@ -23,7 +23,7 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 		created_at : Str,
 	}
 	ChatMessage : { role : Str, content : Str, session_id ?: Str }
-	Candidate : { id : Str, title : Str, summary : Str, opening : Str, latest_outcome : Str, active_instruction : Str, active_turn_id : Str }
+	Candidate : { id : Str, title : Str, summary : Str, opening : Str, latest_outcome : Str, active_instruction : Str }
 
 	open! : Str => Try(Storage, Error)
 	open! = |directory| {
@@ -61,7 +61,7 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 		db,
 		|| {
 			source = insert_id!(db, "INSERT INTO chat_events (role, content, routed, created_at) VALUES ('user', ?1, 1, ${utc_now_sql}) RETURNING CAST(id AS TEXT)", [message])?
-			_ = insert_input!(db, session, message, source, "")?
+			_ = insert_input!(db, session, message, source)?
 			Ok(source)
 		},
 	)
@@ -114,19 +114,11 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 		db,
 		|| {
 			execute!(db, "INSERT INTO worker_sessions (id, created_at, updated_at) VALUES (?1, ${utc_now_sql}, ${utc_now_sql})", [session])?
-			insert_input!(db, session, text, source, "")
+			insert_input!(db, session, text, source)
 		},
 	)
 
-	send_input! = |Storage.{ db, .. }, source, session, turn, text| transaction!(
-		db,
-		|| {
-			if !turn.is_empty() and query!(db, "${open_turns_sql} SELECT 1 FROM open_turns WHERE session_id = ?1 AND event_id = ?2", [session, turn])?.is_empty() {
-				return Err(NotFound)
-			}
-			insert_input!(db, session, text, source, turn)
-		},
-	)
+	send_input! = |Storage.{ db, .. }, source, session, text| transaction!(db, || insert_input!(db, session, text, source))
 
 	finish_route! = |Storage.{ db, .. }, source, reply| transaction!(
 		db,
@@ -148,7 +140,7 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 
 	opening_for_turn! = |Storage.{ db, .. }, session, turn| insert_id!(db, "SELECT content FROM worker_session_events WHERE session_id=?1 AND turn_id=?2 AND parent_id=?2 AND kind='message_received' ORDER BY event_id LIMIT 1", [session, turn])
 
-	# A correction can arrive before the tool result it follows. Replay by parent, not insertion time.
+	# A message can arrive before the tool result it follows. Replay by parent, not insertion time.
 	turn_events! = |Storage.{ db, .. }, turn| query_rows!(
 		db,
 		"WITH RECURSIVE chain(id, depth) AS (SELECT event_id,0 FROM worker_session_events WHERE event_id=?1 UNION ALL SELECT e.event_id,c.depth+1 FROM chain c JOIN worker_session_events e ON e.parent_id=c.id WHERE e.turn_id=?1) SELECT e.event_id,e.kind,coalesce(e.content,''),coalesce(e.tool,''),coalesce(e.call_id,''),coalesce(e.arguments,''),coalesce(e.tool_call_event_id,'') FROM chain c JOIN worker_session_events e ON e.event_id=c.id WHERE c.depth>0 ORDER BY c.depth,e.event_id",
@@ -165,14 +157,14 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 		},
 	)
 
-	# Accepting a response and receiving a correction compete for the same SQLite writer.
+	# Accepting a response and receiving a message compete for the same SQLite writer.
 	BlockItem : [Entry(Str, Str), Call({ name : Str, call_id : Str, arguments : Str })]
 	accept_block! : Storage, Str, Str, List(BlockItem) => Try([Accepted(List({ name : Str, call_id : Str, arguments : Str, event_id : Str })), Superseded], Error)
 	accept_block! = |Storage.{ db, .. }, session, turn, items| {
 		transaction!(
 			db,
 			|| {
-				if !query!(db, pending_corrections_sql, [session, turn])?.is_empty() {
+				if !query!(db, "${pending_messages_sql} LIMIT 1", [session, turn])?.is_empty() {
 					return Ok(Superseded)
 				}
 				var $queue = []
@@ -201,11 +193,11 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 		)
 	}
 
-	consume_worker_corrections! = |Storage.{ db, .. }, session, turn| {
-		if query!(db, pending_corrections_sql, [session, turn])?.is_empty() {
+	consume_messages! = |Storage.{ db, .. }, session, turn| {
+		if query!(db, "${pending_messages_sql} LIMIT 1", [session, turn])?.is_empty() {
 			return Ok([])
 		}
-		transaction!(db, || take_pending_corrections!(db, session, turn))
+		transaction!(db, || take_pending_messages!(db, session, turn))
 	}
 
 	needs_initial_metadata! : Storage, Str, Str => Try(Bool, Error)
@@ -228,7 +220,7 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 	try_finish_turn! = |Storage.{ db, .. }, session, turn, answer| transaction!(
 		db,
 		|| {
-			pending = query!(db, pending_corrections_sql, [session, turn])?
+			pending = query!(db, "${pending_messages_sql} LIMIT 1", [session, turn])?
 			if pending.is_empty() {
 				append_text!(db, session, turn, "assistant", answer)?
 				finish_worker_turn!(db, turn, answer)?
@@ -323,10 +315,9 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 			opening = column!(statement, 1)?
 			latest_outcome = column!(statement, 2)?
 			active_instruction = column!(statement, 3)?
-			active_turn_id = column!(statement, 4)?
-			title = column!(statement, 5)?
-			summary = column!(statement, 6)?
-			Ok({ id, title, summary, opening, latest_outcome, active_instruction, active_turn_id })
+			title = column!(statement, 4)?
+			summary = column!(statement, 5)?
+			Ok({ id, title, summary, opening, latest_outcome, active_instruction })
 		},
 	)
 
@@ -439,8 +430,8 @@ read_audit_event! = |statement| {
 insert_user_message! : Sqlite.Connection, Str => Try(Str, Storage.Error)
 insert_user_message! = |db, message| insert_id!(db, "INSERT INTO chat_events (role, content, router_turn_kind, created_at) VALUES ('user', ?1, 'turn_started', ${utc_now_sql}) RETURNING CAST(id AS TEXT)", [message])
 
-insert_input! : Sqlite.Connection, Str, Str, Str, Str => Try(Str, Storage.Error)
-insert_input! = |db, session, text, source, target_turn| {
+insert_input! : Sqlite.Connection, Str, Str, Str => Try(Str, Storage.Error)
+insert_input! = |db, session, text, source| {
 	if text.trim().is_empty() {
 		return Err(EmptyInstruction)
 	}
@@ -448,18 +439,18 @@ insert_input! = |db, session, text, source, target_turn| {
 	if active.is_empty() {
 		return Err(NotFound)
 	}
-	insert_id!(db, "INSERT INTO worker_session_events (session_id, kind, content, source_chat_event_id, turn_id, created_at) VALUES (?1, 'message_received', ?2, ?3, nullif(?4, ''), ${utc_now_sql}) RETURNING CAST(event_id AS TEXT)", [session, text, source, target_turn])
+	insert_id!(db, "INSERT INTO worker_session_events (session_id, kind, content, source_chat_event_id, created_at) VALUES (?1, 'message_received', ?2, ?3, ${utc_now_sql}) RETURNING CAST(event_id AS TEXT)", [session, text, source])
 }
 
-pending_corrections_sql : Str
-pending_corrections_sql = "SELECT content FROM worker_session_events WHERE session_id = ?1 AND turn_id = ?2 AND kind = 'message_received' AND parent_id IS NULL ORDER BY event_id"
+pending_messages_sql : Str
+pending_messages_sql = "SELECT event_id FROM worker_session_events WHERE session_id=?1 AND (turn_id IS NULL OR turn_id=?2) AND kind='message_received' AND parent_id IS NULL ORDER BY event_id"
 
-take_pending_corrections! = |db, session, turn| {
-	ids = query!(db, "SELECT event_id FROM worker_session_events WHERE session_id = ?1 AND turn_id = ?2 AND kind = 'message_received' AND parent_id IS NULL ORDER BY event_id", [session, turn])?
+take_pending_messages! = |db, session, turn| {
+	ids = query!(db, pending_messages_sql, [session, turn])?
 	var $parent = turn_tail!(db, turn)?
 	var $texts = []
 	for id in ids {
-		text = insert_id!(db, "UPDATE worker_session_events SET parent_id = ?2 WHERE event_id = ?1 RETURNING content", [id, $parent])?
+		text = insert_id!(db, "UPDATE worker_session_events SET parent_id=?2, turn_id=?3 WHERE event_id=?1 RETURNING content", [id, $parent, turn])?
 		$parent = id
 		$texts = $texts.append(text)
 	}
@@ -558,7 +549,7 @@ routing_candidates_sql = Str.join_with(
 		open_turns_sql,
 		"SELECT session.id, substr(coalesce(first.content, ''), 1, 320),",
 		"  substr(coalesce(outcome.content, last.content, ''), 1, 320),",
-		"  substr(coalesce(active_input.content, ''), 1, 320), coalesce(CAST(active.event_id AS TEXT), ''),",
+		"  substr(coalesce(active_input.content, ''), 1, 320),",
 		"  substr(coalesce(session.title, session.auto_title), 1, 120), substr(session.summary, 1, 320)",
 		"FROM worker_sessions AS session",
 		"LEFT JOIN open_turns AS active ON active.event_id = (",
@@ -860,7 +851,8 @@ event_indexes : Str
 event_indexes = Str.join_with(
 	[
 		"CREATE INDEX IF NOT EXISTS session_event_order ON worker_session_events(session_id, event_id);",
-		"CREATE INDEX IF NOT EXISTS worker_pending_corrections ON worker_session_events(session_id, turn_id, event_id) WHERE kind = 'message_received' AND parent_id IS NULL AND turn_id IS NOT NULL;",
+		"DROP INDEX IF EXISTS worker_pending_corrections;",
+		"CREATE INDEX IF NOT EXISTS worker_inbox ON worker_session_events(session_id, event_id) WHERE kind='message_received' AND parent_id IS NULL;",
 		"CREATE INDEX IF NOT EXISTS worker_event_parent ON worker_session_events(parent_id) WHERE parent_id IS NOT NULL;",
 		"CREATE INDEX IF NOT EXISTS worker_turn_events ON worker_session_events(turn_id) WHERE turn_id IS NOT NULL;",
 		"CREATE UNIQUE INDEX IF NOT EXISTS worker_terminal_event ON worker_session_events(turn_id) WHERE kind = 'turn_finished';",
