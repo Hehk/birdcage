@@ -6,10 +6,8 @@ import pf.Sandbox
 import pf.Wasm
 import "../../codemode-platform/router/main.roc" as router_main : Str
 import "../../codemode-platform/router/Tools.roc" as router_tools : Str
-import "../../codemode-platform/router/Wire.roc" as router_wire : Str
 import "../../codemode-platform/worker/main.roc" as worker_main : Str
 import "../../codemode-platform/worker/Tools.roc" as worker_tools : Str
-import "../../codemode-platform/worker/Wire.roc" as worker_wire : Str
 import wire.ToolRequest
 import Session
 import Storage
@@ -38,33 +36,32 @@ Codemode := { agent : [Worker(Str, (Str => Try({}, Str))), Router(Str, (Str => T
 		result
 	}
 
-	dispatch! : Codemode, ToolRequest.Request => Try(Str, ToolRequest.Failure)
+	dispatch! : Codemode, ToolRequest.Request => Try(Str, Str)
 	dispatch! = |runtime, request| {
 		Codemode.{ storage, agent } = runtime
 		workspace = session_paths(runtime).workspace
 		source_message = match agent {
 			Router(id, _) => Ok(id)
-			Worker(_, _) => Err(StorageFailed("Missing router source message"))
+			Worker(_, _) => Err("Missing router source message")
 		}
 		match request {
-			Read({ path }) => read!(workspace, path, 16384)
+			Read({ path }) => File.read_beneath!(workspace, path, 16384).map_err(read_error)
 			Write({ path, content }) => {
-				write!(workspace, path, content)?
+				File.replace_beneath!(workspace, path, content).map_err(write_error)?
 				Ok("Wrote ${path}")
 			}
 			Edit({ path, oldText, newText }) => {
-				contents = read!(workspace, path, 65536)?
+				contents = File.read_beneath!(workspace, path, 65536).map_err(read_error)?
 				updated = replace_unique(contents, oldText, newText)?
-				write!(workspace, path, updated)?
+				File.replace_beneath!(workspace, path, updated).map_err(write_error)?
 				Ok("Edited ${path}")
 			}
 			Bash(command) => {
 				# Reserve room for the exit status and truncation marker in the Wasm reply.
 				{ status, output, truncated } = Sandbox.bash!(workspace, command, 16384 - 64).map_err(
 					|error| match error {
-						InvalidCommand => InvalidCommand
-						SandboxUnavailable(detail) => SandboxUnavailable(detail)
-						ExecutionFailed(detail) => ExecutionFailed(detail)
+						InvalidCommand => "EmbeddedNul"
+						SandboxUnavailable(detail) | ExecutionFailed(detail) => detail
 					},
 				)?
 				suffix = if truncated {
@@ -74,40 +71,25 @@ Codemode := { agent : [Worker(Str, (Str => Try({}, Str))), Router(Str, (Str => T
 				}
 				Ok("exit status: ${status.to_str()}\n${output}${suffix}")
 			}
-			SessionsList => storage.search_sessions!("").map_ok(bounded_rows).map_err(storage_error)
-			SessionsSearch(query) => storage.search_sessions!(query).map_ok(bounded_rows).map_err(storage_error)
+			SessionsList => storage.search_sessions!("").map_ok(bounded_rows).map_err(Storage.error_message)
+			SessionsSearch(query) => storage.search_sessions!(query).map_ok(bounded_rows).map_err(Storage.error_message)
 			SessionsRead(id, offset, count) => if count == 0 or count > 20 {
-				Err(InvalidTurnCount)
+				Err("Expected a turn count from 1 to 20")
 			} else {
-				storage.read_turns!(id, offset, count).map_ok(bounded_rows).map_err(session_error)
+				storage.read_turns!(id, offset, count).map_ok(bounded_rows).map_err(Storage.error_message)
 			}
 			SendSummary(summary) => match agent {
-				Worker(id, _) => storage.queue_summary!(id, summary).map_err(
-					|error| match error {
-						EmptyInstruction => EmptySummary
-						_ => storage_error(error)
-					},
-				)
-				Router(_, _) => Err(StorageFailed("Only workers can send summaries"))
+				Worker(id, _) => storage.queue_summary!(id, summary).map_err(Storage.error_message)
+				Router(_, _) => Err("Only workers can send summaries")
 			}
 			CreateSession(text) => {
 				source = source_message?
-				id = Uuid.v4!().map_err(|RandomFailure(detail)| IdGenerationFailed(detail))?
-				_ = storage.create_worker!(source, id, text).map_err(
-					|error| match error {
-						EmptyInstruction => EmptyInstruction
-						_ => storage_error(error)
-					},
-				)?
+				id = Uuid.v4!().map_err(|RandomFailure(detail)| detail)?
+				_ = storage.create_worker!(source, id, text).map_err(Storage.error_message)?
 				Ok(id)
 			}
 			SendToSession(id, text) => {
-				_ = storage.send_input!(source_message?, id, text).map_err(
-					|error| match error {
-						EmptyInstruction => EmptyMessage
-						_ => session_error(error)
-					},
-				)?
+				_ = storage.send_input!(source_message?, id, text).map_err(Storage.error_message)?
 				Ok(id)
 			}
 		}
@@ -175,37 +157,24 @@ session_paths = |Codemode.{ agent, storage }| match agent {
 	Worker(id, _) => Session.paths(storage, id)
 }
 
-storage_error : Storage.Error -> [StorageFailed(Str)]
-storage_error = |error| StorageFailed(Storage.error_message(error))
-
-session_error : Storage.Error -> [SessionNotFound, StorageFailed(Str)]
-session_error = |error| match error {
-	NotFound => SessionNotFound
-	_ => storage_error(error)
+# Pinned programs can branch on the original tool error strings.
+read_error : File.ReadBeneathError -> Str
+read_error = |error| match error {
+	NotFound => "No such file or directory"
+	PermissionDenied => "Permission denied"
+	InvalidPath => "InvalidPath"
+	InvalidUtf8 => "InvalidUtf8"
+	FileTooBig => "StreamTooLong"
+	ReadFailed(detail) => detail
 }
 
-# Rebuild hosted tags before combining them with the other tool failures.
-read! : Str, Str, U64 => Try(Str, File.ReadBeneathError)
-read! = |workspace, path, limit| File.read_beneath!(workspace, path, limit).map_err(
-	|error| match error {
-		NotFound => NotFound
-		PermissionDenied => PermissionDenied
-		InvalidPath => InvalidPath
-		InvalidUtf8 => InvalidUtf8
-		FileTooBig => FileTooBig
-		ReadFailed(detail) => ReadFailed(detail)
-	},
-)
-
-write! : Str, Str, Str => Try({}, File.ReplaceBeneathError)
-write! = |workspace, path, text| File.replace_beneath!(workspace, path, text).map_err(
-	|error| match error {
-		ParentNotFound => ParentNotFound
-		PermissionDenied => PermissionDenied
-		InvalidPath => InvalidPath
-		WriteFailed(detail) => WriteFailed(detail)
-	},
-)
+write_error : File.ReplaceBeneathError -> Str
+write_error = |error| match error {
+	ParentNotFound => "No such file or directory"
+	PermissionDenied => "Permission denied"
+	InvalidPath => "InvalidPath"
+	WriteFailed(detail) => detail
+}
 
 load_journal! = |path| {
 	bytes = match File.read_synced_bytes!(path, journal_limit) {
@@ -258,16 +227,15 @@ app_source = |body| {
 
 build! : Codemode.Agent, Str, Str, U64 => Try(List(U8), Codemode.CompileError)
 build! = |agent, source, dir, deadline| {
-	(main, tools, wire) = match agent {
-		Router => (router_main, router_tools, router_wire)
-		Worker => (worker_main, worker_tools, worker_wire)
+	(main, tools) = match agent {
+		Router => (router_main, router_tools)
+		Worker => (worker_main, worker_tools)
 	}
 	roc = File.real_path!(".tools/roc/roc").map_err(io_error)?
 	bridge = File.real_path!("build/codemode/wasm-host.o").map_err(io_error)?
 	File.create_dir_all!("${dir}/platform").map_err(io_error)?
 	File.write!("${dir}/platform/main.roc", main.to_utf8()).map_err(io_error)?
 	File.write!("${dir}/platform/Tools.roc", tools.to_utf8()).map_err(io_error)?
-	File.write!("${dir}/platform/Wire.roc", wire.to_utf8()).map_err(io_error)?
 	File.write!("${dir}/codemode.roc", app_source(source).to_utf8()).map_err(io_error)?
 	build = command!(dir, deadline, [roc, "build", "--jobs=1", "--no-cache", "--opt=dev", "--target=wasm32", "--output=script.a", "codemode.roc"])?
 	match build.status {
@@ -326,11 +294,11 @@ append_file! = |path, line| {
 }
 
 resolve! = |raw, recorded, path, runtime| {
-	{ request, format } = ToolRequest.decode(raw)?
+	request = ToolRequest.decode(raw)?
 	reply = match recorded {
 		Ok(saved) => saved
 		Err(_) => {
-			fresh = runtime.dispatch!(request).map_err(|error| ToolRequest.encode_error(format, error))
+			fresh = runtime.dispatch!(request)
 			append_file!(path, encode_line(fresh))?
 			fresh
 		}
@@ -421,7 +389,7 @@ bounded_rows = |matches| {
 
 replace_unique = |contents, old, new| {
 	if old.is_empty() {
-		return Err(EmptyMatch)
+		return Err("oldText must not be empty")
 	}
 	match contents.split_on(old) {
 		[before, after] => {
@@ -439,15 +407,15 @@ replace_unique = |contents, old, new| {
 			}
 			suffix = Str.from_utf8(bytes.drop_first(width)) ?? ""
 			if suffix.concat(after).contains(old) {
-				Err(MultipleMatches)
+				Err("oldText matches more than once")
 			} else {
 				Ok(before.concat(new).concat(after))
 			}
 		}
-		[_] => Err(MatchNotFound)
-		_ => Err(MultipleMatches)
+		[_] => Err("oldText not found")
+		_ => Err("oldText matches more than once")
 	}
 }
 
 expect replace_unique("before\n雪\nafter", "雪", "rain") == Ok("before\nrain\nafter")
-expect replace_unique("雪雪雪", "雪雪", "x") == Err(MultipleMatches)
+expect replace_unique("雪雪雪", "雪雪", "x") == Err("oldText matches more than once")
