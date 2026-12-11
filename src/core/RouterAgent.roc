@@ -56,12 +56,12 @@ drive! = |storage, id, message, runtime, model!| {
 	}
 	recent_chat = storage.recent_chat!(id).map_err(|e| LeaveTurnOpen(Storage.error_message(e)))?
 	initial : State
-	initial = { round: 0, calls: [], answer: "", input: [OpenAI.message_item({ role: "developer", content: instructions }), OpenAI.message_item({ role: "user", content: Json.to_str({ message, recent_chat }) })] }
+	initial = { round: 0, calls: [], answer: Pending, input: [OpenAI.message_item({ role: "developer", content: instructions }), OpenAI.message_item({ role: "user", content: Json.to_str({ message, recent_chat }) })] }
 	var $next = initial
 	while True {
 		state = $next
-		match state.calls {
-			[call, .. as rest] => {
+		match (state.calls, state.answer) {
+			([call, .. as rest], _) => {
 				result_event = match $log {
 					[Result(saved), .. as tail] if saved.call_id == call.call_id => {
 						$log = tail
@@ -77,10 +77,13 @@ drive! = |storage, id, message, runtime, model!| {
 				}
 				$next = AgentTurn.with_output({ ..state, calls: rest }, call, result_event.output)
 			}
-			[] if !state.answer.is_empty() => {
-				return storage.finish_route!(id, state.answer).map_err(|e| LeaveTurnOpen(Storage.error_message(e)))
+			([], Answer(text)) => {
+				if text.trim().is_empty() {
+					return Err(TurnFailed("Model returned no terminal answer"))
+				}
+				return storage.finish_route!(id, text).map_err(|e| LeaveTurnOpen(Storage.error_message(e)))
 			}
-			[] => {
+			([], Pending) => {
 				if state.round >= 64 {
 					return Err(TurnFailed("Agent turn round limit reached"))
 				}

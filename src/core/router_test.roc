@@ -92,7 +92,7 @@ both_agents! = |db| {
 				initial_metadata: |_| Ok({ title: "One", summary: "First job" }),
 				model: |input| {
 					if input.any(|item| (item.?output ?? "") == "ready") {
-						return Ok([Text("Worker finished.")])
+						return Ok([Text("")])
 					}
 					Ok([ToolCall({ name: "codemode", arguments: "{}", call_id: "worker" })])
 				},
@@ -111,9 +111,11 @@ both_agents! = |db| {
 			reopened = Storage.open!(db.sessions_directory()).map_err(Storage.error_message)?
 			WorkerAgent.resume!(reopened, first.session_id, { turn_id: turn.turn_id, text: "one" }, effects)?
 			events = db.session_events!(first.session_id, "0", "100").map_err(Storage.error_message)?
-			if !events.any(|e| e.kind == "turn_finished" and e.content == "Worker finished.") {
-				return Err("Worker did not finish after its tool result")
+			if !events.any(|e| e.kind == "turn_finished" and e.content == "") or events.any(|e| e.kind == "assistant") {
+				return Err("An empty answer should finish the worker without a chat message")
 			}
+			claimed = db.claim_input!(second).map_err(Storage.error_message)?
+			response_commit!(db, db.sessions_directory(), second.session_id, claimed, [], "")?
 		}
 		_ => return Err("Router lost a call or reused a journal in a two-call round")
 	}
@@ -264,7 +266,7 @@ summary! = |db, dir, session| {
 	Ok({})
 }
 
-response_commit! = |storage, dir, session, claimed| {
+response_commit! = |storage, dir, session, claimed, replies, expected| {
 	turn = claimed.turn_id
 	call = { name: "codemode", call_id: "rollback-test", arguments: "{}" }
 	prior = storage.turn_events!(turn).map_err(Storage.error_message)?
@@ -292,7 +294,7 @@ response_commit! = |storage, dir, session, claimed| {
 		initial_metadata: |_| Err("Unexpected metadata request"),
 		tool: |_| Err("Repeated a completed tool"),
 		model: |input| match input {
-			[.., message, thought, text, request, result] if message.?content == Ok(claimed.text) and thought.?encrypted_content == Ok("opaque") and text.?content == Ok("planning") and request.?call_id == Ok(call.call_id) and result.?output == Ok("ready") => Ok([Text("All "), Text("done.")])
+			[.., message, thought, text, request, result] if message.?content == Ok(claimed.text) and thought.?encrypted_content == Ok("opaque") and text.?content == Ok("planning") and request.?call_id == Ok(call.call_id) and result.?output == Ok("ready") => Ok(replies)
 			_ => Err(InvalidResponse)
 		},
 	}
@@ -305,7 +307,7 @@ response_commit! = |storage, dir, session, claimed| {
 	restarted = Storage.open!(dir).map_err(Storage.error_message)?
 	WorkerAgent.resume!(restarted, session, claimed, { ..effects, model: |_| Err(InvalidResponse) })?
 	events = restarted.session_events!(session, "0", "100").map_err(Storage.error_message)?
-	if !events.any(|e| e.turn_id == turn and e.kind == "turn_finished" and e.content == "All done.") {
+	if !events.any(|e| e.turn_id == turn and e.kind == "turn_finished" and e.content == expected) {
 		return Err("Worker did not recover its committed answer")
 	}
 	Ok({})
@@ -372,7 +374,7 @@ test! = |dir| {
 	tea = db.append_session_message!(input.session_id, "Tea").map_err(Storage.error_message)?
 	queued_tea = db.source_inputs!(tea).map_err(Storage.error_message)?.first().map_err(|_| "Missing tea input")?
 	active = db.claim_input!(queued_tea).map_err(Storage.error_message)?
-	_ = response_commit!(db, dir, input.session_id, active)?
+	_ = response_commit!(db, dir, input.session_id, active, [Text("All "), Text("done.")], "All done.")?
 	second = run!(db, source, 6, "Tools.sessions_read!(\"${input.session_id}\", 1, 1)")?
 	if !second.contains("Tea") or second.contains("Vegetarian") {
 		return Err("Wrong turn window: ${second}")
