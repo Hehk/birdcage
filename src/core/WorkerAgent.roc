@@ -36,18 +36,6 @@ WorkerAgent := [].{
 	Metadata : { title : Str, summary : Str }
 	Completion : { instruction : Str, outcome : Str, failed : Bool }
 
-	run! : Storage, Storage.QueuedInput, Effects, (Completion => Str) => Try({}, Str)
-	run! = |storage, input, effects, format_update!| {
-		id = input.session_id
-		claimed = match storage.claim_input!(input) {
-			Ok(value) => value
-			Err(InputUnavailable) => return Ok({})
-			Err(error) => return Err("Could not claim input for session ${id}: ${Storage.error_message(error)}")
-		}
-		start_initial_metadata!(storage, id, claimed, effects)
-		WorkerAgent.resume!(storage, id, claimed, effects, format_update!)
-	}
-
 	# Reserve a task before claiming. An open turn already has a drainer (or needs recovery).
 	wake! : Storage, Str, Effects, (Completion => Str) => Try({}, Str)
 	wake! = |storage, id, effects, format_update!| {
@@ -79,7 +67,7 @@ WorkerAgent := [].{
 				match drive!(storage, id, conversation.workspace, claimed, effects, format_update!, state) {
 					Ok({}) => Ok({})
 					Err(TurnFailed(detail)) => fail_turn!(storage, id, claimed, format_update!, detail)
-					Err(CheckpointFailed(detail)) => Err(detail)
+					Err(LeaveTurnOpen(detail)) => Err(detail)
 				}
 			}
 			Err(error) => fail_turn!(storage, id, claimed, format_update!, continue_session_message(id, error))
@@ -276,16 +264,16 @@ drive! = |storage, id, workspace, claimed, effects, format_update!, initial| {
 				call = { name: queued.name, call_id: queued.call_id, arguments: queued.arguments }
 				tool! = effects.tool
 				event = queued.event_id
-				output = tool!(workspace, event, call).map_err(|detail| CheckpointFailed(detail))?
+				output = tool!(workspace, event, call).map_err(|detail| LeaveTurnOpen(detail))?
 				next = AgentTurn.with_output({ ..state, calls: rest }, call, output)
-				storage.finish_call!(id, turn, event, call, output).map_err(|e| CheckpointFailed(Storage.error_message(e)))?
+				storage.finish_call!(id, turn, event, call, output).map_err(|e| LeaveTurnOpen(Storage.error_message(e)))?
 				$next = next
 			}
 			[] => {
-				boundary = refresh!(storage, id, turn, state).map_err(|e| CheckpointFailed(e))?
+				boundary = refresh!(storage, id, turn, state).map_err(|e| LeaveTurnOpen(e))?
 				if !boundary.answer.is_empty() {
 					update = format_update!({ instruction: claimed.text, outcome: boundary.answer, failed: False })
-					if storage.try_finish_turn!(id, turn, boundary.answer, update).map_err(|e| CheckpointFailed(Storage.error_message(e)))? {
+					if storage.try_finish_turn!(id, turn, boundary.answer, update).map_err(|e| LeaveTurnOpen(Storage.error_message(e)))? {
 						return Ok({})
 					}
 					$next = boundary
@@ -312,14 +300,14 @@ drive! = |storage, id, workspace, claimed, effects, format_update!, initial| {
 									ToolCall(call) => Call(call)
 								},
 							)
-							accepted = storage.accept_block!(id, turn, items).map_err(|e| CheckpointFailed(Storage.error_message(e)))?
+							accepted = storage.accept_block!(id, turn, items).map_err(|e| LeaveTurnOpen(Storage.error_message(e)))?
 							$next = match accepted {
 								Accepted(calls) => { ..batch, calls }
 								Superseded => boundary
 							}
 						}
 						Err(detail) => {
-							fresh = refresh!(storage, id, turn, boundary).map_err(|e| CheckpointFailed(e))?
+							fresh = refresh!(storage, id, turn, boundary).map_err(|e| LeaveTurnOpen(e))?
 							if fresh.input.len() == boundary.input.len() {
 								return Err(TurnFailed(detail))
 							}

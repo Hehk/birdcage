@@ -3,7 +3,7 @@ import OpenAI
 AgentTurn := [].{
 	Call : { name : Str, call_id : Str, arguments : Str, event_id : Str }
 	State : { input : List(OpenAI.InputItem), calls : List(Call), round : U64, answer : Str }
-	Error : [TurnFailed(Str), CheckpointFailed(Str)]
+	Error : [TurnFailed(Str), LeaveTurnOpen(Str)]
 
 	request! = |key, tools, input| OpenAI.request!(
 		key,

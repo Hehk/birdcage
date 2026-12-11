@@ -28,7 +28,7 @@ RouterAgent := [].{
 		for message in pending {
 			match drive!(storage, id, message, RouterAgent.runtime(storage, id, wake!), model!) {
 				Ok({}) => {}
-				Err(CheckpointFailed(detail)) => return Err(detail)
+				Err(LeaveTurnOpen(detail)) => return Err(detail)
 				Err(TurnFailed(detail)) => {
 					storage.finish_route!(id, "Routing stopped for message ${id}: ${detail}").map_err(Storage.error_message)?
 				}
@@ -67,15 +67,15 @@ drive! : Storage, Str, Str, Codemode, (List(OpenAI.InputItem) => Try(List(OpenAI
 drive! = |storage, id, message, runtime, model!| {
 	var $log : List(RouterAgent.Event)
 	var $log = []
-	for { kind, content } in storage.router_log!(id).map_err(|e| CheckpointFailed(Storage.error_message(e)))? {
+	for { kind, content } in storage.router_log!(id).map_err(|e| LeaveTurnOpen(Storage.error_message(e)))? {
 		event = match kind {
-			"model_response" => Response(Json.parse(content).map_err(|_| CheckpointFailed("Invalid router response"))?)
-			"tool_result" => Result(Json.parse(content).map_err(|_| CheckpointFailed("Invalid router result"))?)
-			_ => return Err(CheckpointFailed("Unknown router event: ${kind}"))
+			"model_response" => Response(Json.parse(content).map_err(|_| LeaveTurnOpen("Invalid router response"))?)
+			"tool_result" => Result(Json.parse(content).map_err(|_| LeaveTurnOpen("Invalid router result"))?)
+			_ => return Err(LeaveTurnOpen("Unknown router event: ${kind}"))
 		}
 		$log = $log.append(event)
 	}
-	recent_chat = storage.recent_chat!(id).map_err(|e| CheckpointFailed(Storage.error_message(e)))?
+	recent_chat = storage.recent_chat!(id).map_err(|e| LeaveTurnOpen(Storage.error_message(e)))?
 	initial : State
 	initial = { round: 0, calls: [], answer: "", input: [OpenAI.message_item({ role: "developer", content: instructions }), OpenAI.message_item({ role: "user", content: Json.to_str({ message, recent_chat }) })] }
 	var $next = initial
@@ -90,7 +90,7 @@ drive! = |storage, id, message, runtime, model!| {
 					}
 					[] => {
 						result = match OpenAI.codemode_source(call.arguments) {
-							Ok(source) => runtime.run!(call.event_id, source).map_err(|detail| CheckpointFailed(detail))?
+							Ok(source) => runtime.run!(call.event_id, source).map_err(|detail| LeaveTurnOpen(detail))?
 							Err(detail) => Err(detail)
 						}
 						output = match result {
@@ -98,15 +98,15 @@ drive! = |storage, id, message, runtime, model!| {
 							Err(detail) => "Error: ${detail}"
 						}
 						fresh = { call_id: call.call_id, output }
-						RouterAgent.record!(storage, id, Result(fresh)).map_err(|e| CheckpointFailed(Storage.error_message(e)))?
+						RouterAgent.record!(storage, id, Result(fresh)).map_err(|e| LeaveTurnOpen(Storage.error_message(e)))?
 						fresh
 					}
-					_ => return Err(CheckpointFailed("Unexpected router tool result"))
+					_ => return Err(LeaveTurnOpen("Unexpected router tool result"))
 				}
 				$next = AgentTurn.with_output({ ..state, calls: rest }, call, result_event.output)
 			}
 			[] if !state.answer.is_empty() => {
-				return storage.finish_route!(id, state.answer).map_err(|e| CheckpointFailed(Storage.error_message(e)))
+				return storage.finish_route!(id, state.answer).map_err(|e| LeaveTurnOpen(Storage.error_message(e)))
 			}
 			[] => {
 				if state.round >= 64 {
@@ -115,15 +115,15 @@ drive! = |storage, id, message, runtime, model!| {
 				next = match $log {
 					[Response(replies), .. as tail] => {
 						$log = tail
-						AgentTurn.batch(state, replies).map_err(|e| CheckpointFailed(e))?
+						AgentTurn.batch(state, replies).map_err(|e| LeaveTurnOpen(e))?
 					}
 					[] => {
 						replies = model!(state.input).map_err(|e| TurnFailed(OpenAI.error_message(e)))?
 						accepted = AgentTurn.batch(state, replies).map_err(|e| TurnFailed(e))?
-						RouterAgent.record!(storage, id, Response(replies)).map_err(|e| CheckpointFailed(Storage.error_message(e)))?
+						RouterAgent.record!(storage, id, Response(replies)).map_err(|e| LeaveTurnOpen(Storage.error_message(e)))?
 						accepted
 					}
-					_ => return Err(CheckpointFailed("Unexpected router response"))
+					_ => return Err(LeaveTurnOpen("Unexpected router response"))
 				}
 				$next = { ..next, calls: identify(id, next.round, next.calls) }
 			}

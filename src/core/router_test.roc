@@ -97,9 +97,14 @@ both_agents! = |db| {
 				},
 				tool: |_, _, _| Ok("ready"),
 			}
-			broken = WorkerAgent.run!(db, first, { ..effects, tool: |_, _, _| Err("journal unavailable") }, |result| result.outcome)
-			if broken != Err("journal unavailable") {
-				return Err("Worker consumed a durability failure")
+			WorkerAgent.wake!(db, first.session_id, { ..effects, tool: |_, _, _| Err("journal unavailable") }, |result| result.outcome)?
+			var $wait = 0.U64
+			while !db.session_events!(first.session_id, "0", "100").map_err(Storage.error_message)?.any(|e| e.kind == "tool_call") {
+				if $wait >= 200 {
+					return Err("Worker did not reach the interrupted tool call")
+				}
+				Task.sleep!(5)
+				$wait = $wait + 1
 			}
 			turn = db.interrupted_turns!().map_err(Storage.error_message)?.keep_if(|t| t.session_id == first.session_id).first().map_err(|_| "Worker lost the interrupted turn")?
 			reopened = Storage.open!(db.sessions_directory()).map_err(Storage.error_message)?
