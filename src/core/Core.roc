@@ -1,3 +1,5 @@
+import pf.Task
+import pf.Stderr
 import RouterAgent
 import Session
 import Storage
@@ -70,23 +72,34 @@ Core := [].{
 		turns = storage.interrupted_turns!().map_err(|error| "Could not inspect interrupted turns: ${Storage.error_message(error)}")?
 		for { session_id, turn_id } in turns {
 			instruction = storage.opening_for_turn!(session_id, turn_id).map_err(Storage.error_message)?
-			WorkerAgent.resume!(storage, session_id, { turn_id, text: instruction }, WorkerAgent.live(storage, openai_api_key), |completion| RouterAgent.completion_update!(openai_api_key, completion))?
+			WorkerAgent.resume!(storage, session_id, { turn_id, text: instruction }, worker_effects(storage, openai_api_key, session_id))?
 		}
 		Ok({})
 	}
 
 	recoverable_sources! = |storage| storage.recoverable_sources!().map_err(Storage.error_message)
 
-	process_message! : Storage, Str, Str => Try({}, Str)
-	process_message! = |storage, openai_api_key, id| {
-		wake! = |session| WorkerAgent.wake!(storage, session, WorkerAgent.live(storage, openai_api_key), |completion| RouterAgent.completion_update!(openai_api_key, completion))
-		# Direct submissions and inputs left queued on restart have no new router tool call.
-		for input in storage.source_inputs!(id).map_err(Storage.error_message)? {
-			wake!(input.session_id)?
-		}
-		RouterAgent.run!(storage, id, wake!, RouterAgent.live(openai_api_key))
-	}
+	process_message! : Storage, Str, Str => {}
+	process_message! = |storage, key, id| Task.exclusive!(
+		"router-${id}",
+		|| match route!(storage, key, id) {
+			Ok({}) => {}
+			Err(detail) => Stderr.line!("Message ${id}: ${detail}")
+		},
+	)
+}
 
+worker_effects : Storage, Str, Str -> WorkerAgent.Effects
+worker_effects = |storage, key, session| WorkerAgent.live(storage, key, session, |id| Task.run!(|| Core.process_message!(storage, key, id)))
+
+route! : Storage, Str, Str => Try({}, Str)
+route! = |storage, openai_api_key, id| {
+	wake! = |session| WorkerAgent.wake!(storage, session, worker_effects(storage, openai_api_key, session))
+	# Direct submissions and inputs left queued on restart have no new router tool call.
+	for input in storage.source_inputs!(id).map_err(Storage.error_message)? {
+		wake!(input.session_id)?
+	}
+	RouterAgent.run!(storage, id, wake!, RouterAgent.live(openai_api_key))
 }
 
 session_error : Storage.Error -> Core.SessionError

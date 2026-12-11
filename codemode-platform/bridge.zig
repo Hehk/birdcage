@@ -36,6 +36,11 @@ export fn bc_bash(command: abi.RocStr) Result {
     return request(.{ .v = version, .tool = "bash", .command = command.asSlice() });
 }
 
+export fn bc_send_summary(text: abi.RocStr) Result {
+    defer text.decref(&host);
+    return request(.{ .v = version, .tool = "send_summary", .text = text.asSlice() });
+}
+
 export fn bc_sessions_list() Result {
     return request(.{ .v = version, .tool = "sessions_list" });
 }

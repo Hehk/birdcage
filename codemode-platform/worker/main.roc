@@ -9,6 +9,7 @@ platform "worker-agent"
 		"bc_bash": Tools.bash!,
 		"bc_edit": Tools.edit!,
 		"bc_read": Tools.read!,
+		"bc_send_summary": Tools.send_summary!,
 		"bc_write": Tools.write!,
 	}
 	targets: {

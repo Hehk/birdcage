@@ -5,7 +5,7 @@ import wire.ToolRequest
 import Storage
 import Uuid
 
-Codemode := { agent : [Worker, Router(Str, (Str => Try({}, Str)))], session : Str, workspace : Str, storage : Storage }.{
+Codemode := { agent : [Worker(Str, (Str => Try({}, Str))), Router(Str, (Str => Try({}, Str)))], session : Str, workspace : Str, storage : Storage }.{
 	Outcome : Try(Str, Str)
 	RunError : [CompilationFailure(Str), RunFailure(Str)]
 
@@ -13,7 +13,7 @@ Codemode := { agent : [Worker, Router(Str, (Str => Try({}, Str)))], session : St
 	dispatch! = |Codemode.{ workspace, storage, agent, .. }, request| {
 		source_message = match agent {
 			Router(id, _) => Ok(id)
-			Worker => Err("Missing router source message")
+			Worker(_, _) => Err("Missing router source message")
 		}
 		match request {
 			Read({ path }) => File.read_beneath!(workspace, path, 16384)
@@ -43,6 +43,10 @@ Codemode := { agent : [Worker, Router(Str, (Str => Try({}, Str)))], session : St
 				Err("Expected a turn count from 1 to 20")
 			} else {
 				storage.read_turns!(id, offset, count).map_ok(bounded_rows).map_err(Storage.error_message)
+			}
+			SendSummary(summary) => match agent {
+				Worker(id, _) => storage.queue_summary!(id, summary).map_err(Storage.error_message)
+				Router(_, _) => Err("Only workers can send summaries")
 			}
 			CreateSession(text) => {
 				source = source_message?
@@ -81,7 +85,7 @@ Codemode := { agent : [Worker, Router(Str, (Str => Try({}, Str)))], session : St
 			Err({ kind: NotFound, .. }) => match pin!(
 				match agent {
 					Router(_, _) => Router
-					Worker => Worker
+					Worker(_, _) => Worker
 				},
 				artifact,
 				journal,
@@ -174,6 +178,7 @@ resolve! = |raw, recorded, path, runtime| {
 	# A wake can be retried without repeating the journaled enqueue.
 	Codemode.{ agent, .. } = runtime
 	match (request, reply, agent) {
+		(SendSummary(_), Ok(id), Worker(_, wake!)) => wake!(id)?
 		(CreateSession(_), Ok(id), Router(_, wake!)) | (SendToSession(_, _), Ok(id), Router(_, wake!)) => wake!(id)?
 		_ => {}
 	}

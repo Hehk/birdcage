@@ -14,11 +14,11 @@ WorkerAgent := [].{
 		initial_metadata : (Str => Try(Metadata, Str)),
 	}
 
-	live : Storage, Str -> Effects
-	live = |storage, openai_api_key| {
+	live : Storage, Str, Str, (Str => Try({}, Str)) -> Effects
+	live = |storage, openai_api_key, session_id, wake_router!| {
 		model: |input| AgentTurn.request!(openai_api_key, CodemodeToolsGen.worker, input),
 		tool: |workspace, event, call| {
-			runtime = Codemode.{ agent: Worker, session: "${workspace}/..", workspace, storage }
+			runtime = Codemode.{ agent: Worker(session_id, wake_router!), session: "${workspace}/..", workspace, storage }
 			result = match OpenAI.codemode_source(call.arguments) {
 				Ok(source) => runtime.run!(event, source)?
 				Err(detail) => Err(detail)
@@ -34,16 +34,15 @@ WorkerAgent := [].{
 	}
 
 	Metadata : { title : Str, summary : Str }
-	Completion : { instruction : Str, outcome : Str, failed : Bool }
 
 	# Reserve a task before claiming. An open turn already has a drainer (or needs recovery).
-	wake! : Storage, Str, Effects, (Completion => Str) => Try({}, Str)
-	wake! = |storage, id, effects, format_update!| {
+	wake! : Storage, Str, Effects => Try({}, Str)
+	wake! = |storage, id, effects| {
 		for event_id in storage.next_runnable_input!(id).map_err(Storage.error_message)? {
 			result = Task.after!(
 				|| storage.claim_input!({ session_id: id, event_id }),
 				|claimed| {
-					match drain!(storage, id, claimed, effects, format_update!) {
+					match drain!(storage, id, claimed, effects) {
 						Ok({}) => {}
 						Err(detail) => Stderr.line!("Worker ${id}: ${detail}")
 					}
@@ -58,28 +57,28 @@ WorkerAgent := [].{
 		Ok({})
 	}
 
-	resume! : Storage, Str, Storage.ClaimedInput, Effects, (Completion => Str) => Try({}, Str)
-	resume! = |storage, id, claimed, effects, format_update!| {
+	resume! : Storage, Str, Storage.ClaimedInput, Effects => Try({}, Str)
+	resume! = |storage, id, claimed, effects| {
 		match Session.continue!(storage, id, claimed.turn_id) {
 			Ok(conversation) => {
 				events = storage.turn_events!(claimed.turn_id).map_err(Storage.error_message)?
 				state = replay(conversation.messages, events)?
-				match drive!(storage, id, conversation.workspace, claimed, effects, format_update!, state) {
+				match drive!(storage, id, conversation.workspace, claimed, effects, state) {
 					Ok({}) => Ok({})
-					Err(TurnFailed(detail)) => fail_turn!(storage, id, claimed, format_update!, detail)
+					Err(TurnFailed(detail)) => fail_turn!(storage, id, claimed, detail)
 					Err(LeaveTurnOpen(detail)) => Err(detail)
 				}
 			}
-			Err(error) => fail_turn!(storage, id, claimed, format_update!, continue_session_message(id, error))
+			Err(error) => fail_turn!(storage, id, claimed, continue_session_message(id, error))
 		}
 	}
 }
 
-drain! = |storage, id, first, effects, format_update!| {
+drain! = |storage, id, first, effects| {
 	var $claimed = first
 	while True {
 		start_initial_metadata!(storage, id, $claimed, effects)
-		WorkerAgent.resume!(storage, id, $claimed, effects, format_update!)?
+		WorkerAgent.resume!(storage, id, $claimed, effects)?
 		$claimed = match storage.next_runnable_input!(id).map_err(Storage.error_message)? {
 			[event_id] => match storage.claim_input!({ session_id: id, event_id }) {
 				Ok(claimed) => claimed
@@ -168,12 +167,7 @@ decode_metadata = |replies| {
 expect decode_metadata([Text("{\"title\":\" Trip \",\"summary\":\"Plan a hike\"}")]) == Ok({ title: "Trip", summary: "Plan a hike" })
 expect decode_metadata([Text("{\"title\":\"Trip\",\"summary\":\" \"}")]) == Err("Empty session metadata")
 
-fail_turn! : Storage, Str, Storage.ClaimedInput, (WorkerAgent.Completion => Str), Str => Try({}, Str)
-fail_turn! = |storage, id, claimed, format_update!, detail| {
-	outcome = "Session ${id} failed: ${detail}"
-	update = format_update!({ instruction: claimed.text, outcome, failed: True })
-	storage.record_turn_update!(claimed.turn_id, outcome, update).map_err(Storage.error_message)
-}
+fail_turn! = |storage, id, claimed, detail| storage.fail_worker_turn!(claimed.turn_id, "Session ${id} failed: ${detail}").map_err(Storage.error_message)
 
 continue_session_message = |id, error| match error {
 	InvalidSessionId => "Invalid session ID"
@@ -253,8 +247,8 @@ refresh! = |storage, id, turn, state| {
 	)
 }
 
-drive! : Storage, Str, Str, Storage.ClaimedInput, WorkerAgent.Effects, (WorkerAgent.Completion => Str), State => Try({}, AgentTurn.Error)
-drive! = |storage, id, workspace, claimed, effects, format_update!, initial| {
+drive! : Storage, Str, Str, Storage.ClaimedInput, WorkerAgent.Effects, State => Try({}, AgentTurn.Error)
+drive! = |storage, id, workspace, claimed, effects, initial| {
 	turn = claimed.turn_id
 	var $next = initial
 	while True {
@@ -272,8 +266,7 @@ drive! = |storage, id, workspace, claimed, effects, format_update!, initial| {
 			[] => {
 				boundary = refresh!(storage, id, turn, state).map_err(|e| LeaveTurnOpen(e))?
 				if !boundary.answer.is_empty() {
-					update = format_update!({ instruction: claimed.text, outcome: boundary.answer, failed: False })
-					if storage.try_finish_turn!(id, turn, boundary.answer, update).map_err(|e| LeaveTurnOpen(Storage.error_message(e)))? {
+					if storage.try_finish_turn!(id, turn, boundary.answer).map_err(|e| LeaveTurnOpen(Storage.error_message(e)))? {
 						return Ok({})
 					}
 					$next = boundary

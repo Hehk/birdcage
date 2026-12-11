@@ -1,5 +1,5 @@
 ToolRequest := [].{
-	Request : [Read({ path : Str }), Write({ path : Str, content : Str }), Edit({ path : Str, oldText : Str, newText : Str }), Bash(Str), SessionsList, SessionsSearch(Str), SessionsRead(Str, U32, U32), CreateSession(Str), SendToSession(Str, Str), CorrectSession(Str, Str, Str)]
+	Request : [Read({ path : Str }), Write({ path : Str, content : Str }), Edit({ path : Str, oldText : Str, newText : Str }), Bash(Str), SendSummary(Str), SessionsList, SessionsSearch(Str), SessionsRead(Str, U32, U32), CreateSession(Str), SendToSession(Str, Str), CorrectSession(Str, Str, Str)]
 
 	decode : Str -> Try(Request, Str)
 	decode = |json| {
@@ -13,6 +13,7 @@ ToolRequest := [].{
 			"read" => Ok(Read({ path: required(request.?path)? }))
 			"write" => Ok(Write({ path: required(request.?path)?, content: required(request.?content)? }))
 			"edit" => Ok(Edit({ path: required(request.?path)?, oldText: required(request.?oldText)?, newText: required(request.?newText)? }))
+			"send_summary" => Ok(SendSummary(required(request.?text)?))
 			"bash" => Ok(Bash(required(request.?command)?))
 			"sessions_list" => Ok(SessionsList)
 			"sessions_search" => Ok(SessionsSearch(required(request.?query)?))

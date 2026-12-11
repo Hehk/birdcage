@@ -97,7 +97,7 @@ both_agents! = |db| {
 				},
 				tool: |_, _, _| Ok("ready"),
 			}
-			WorkerAgent.wake!(db, first.session_id, { ..effects, tool: |_, _, _| Err("journal unavailable") }, |result| result.outcome)?
+			WorkerAgent.wake!(db, first.session_id, { ..effects, tool: |_, _, _| Err("journal unavailable") })?
 			var $wait = 0.U64
 			while !db.session_events!(first.session_id, "0", "100").map_err(Storage.error_message)?.any(|e| e.kind == "tool_call") {
 				if $wait >= 200 {
@@ -108,7 +108,7 @@ both_agents! = |db| {
 			}
 			turn = db.interrupted_turns!().map_err(Storage.error_message)?.keep_if(|t| t.session_id == first.session_id).first().map_err(|_| "Worker lost the interrupted turn")?
 			reopened = Storage.open!(db.sessions_directory()).map_err(Storage.error_message)?
-			WorkerAgent.resume!(reopened, first.session_id, { turn_id: turn.turn_id, text: "one" }, effects, |result| result.outcome)?
+			WorkerAgent.resume!(reopened, first.session_id, { turn_id: turn.turn_id, text: "one" }, effects)?
 			events = db.session_events!(first.session_id, "0", "100").map_err(Storage.error_message)?
 			if !events.any(|e| e.kind == "turn_finished" and e.content == "Worker finished.") {
 				return Err("Worker did not finish after its tool result")
@@ -182,7 +182,7 @@ immediate_wake! = |db, session| {
 			Ok([Text("finished ${text}")])
 		},
 	}
-	wake! = |target| WorkerAgent.wake!(db, target, effects, |result| result.outcome)
+	wake! = |target| WorkerAgent.wake!(db, target, effects)
 	RouterAgent.run!(
 		db,
 		id,
@@ -206,8 +206,56 @@ immediate_wake! = |db, session| {
 		},
 	)?
 	events = db.session_events!("router", "0", "200").map_err(Storage.error_message)?
+	if events.any(|e| e.kind == "worker_update" or e.kind == "worker_summary") {
+		return Err("Worker completion sent an unsolicited update")
+	}
 	if !events.any(|e| e.turn_id == id and e.content == "Both finished before this reply") {
 		return Err("Worker did not drain FIFO before the router finished")
+	}
+	Ok({})
+}
+
+summary! = |db, dir, session| {
+	workspace = "${dir}/${session}/workspace"
+	call = { name: "codemode", call_id: "summary", arguments: Json.to_str({ source: "Tools.send_summary!(\"The menu is ready\")" }) }
+	# Lose the first wake after the durable send. Replay must wake the same source.
+	blocked! = WorkerAgent.live(db, "", session, |_| Err("queue full")).tool
+	if blocked!(workspace, "777", call) != Err("queue full") {
+		return Err("Summary did not attempt to wake the router")
+	}
+	reopened = Storage.open!(dir).map_err(Storage.error_message)?
+	events = reopened.session_events!("router", "0", "300").map_err(Storage.error_message)?
+	pending = events.keep_if(|e| e.kind == "worker_summary")
+	message = match pending {
+		[entry] => entry.id
+		_ => return Err("Expected one worker summary")
+	}
+	if !reopened.recoverable_sources!().map_err(Storage.error_message)?.contains(message) {
+		return Err("Summary was not recoverable")
+	}
+	wake! = |id| RouterAgent.run!(
+		reopened,
+		id,
+		|_| Ok({}),
+		|input| {
+			if !input.any(
+				|item| {
+					text = item.?content ?? ""
+					text.contains("The menu is ready") and text.contains(session) and text.contains("\"role\":\"worker\"")
+				},
+			) {
+				return Err(InvalidResponse)
+			}
+			Ok([Text("Your menu is ready.")])
+		},
+	)
+	send! = WorkerAgent.live(reopened, "", session, wake!).tool
+	if send!(workspace, "777", call) != Ok(message) or send!(workspace, "777", call) != Ok(message) {
+		return Err("Replay lost the summary message ID")
+	}
+	after = reopened.session_events!("router", "0", "300").map_err(Storage.error_message)?
+	if after.keep_if(|e| e.kind == "worker_summary").len() != 1 or after.keep_if(|e| e.turn_id == message and e.content == "Your menu is ready.").len() != 1 {
+		return Err("Expected one summary and one router reply")
 	}
 	Ok({})
 }
@@ -293,7 +341,7 @@ test! = |dir| {
 	if db.consume_worker_corrections!(input.session_id, claimed.turn_id) != Ok(["Vegetarian"]) {
 		return Err("Missing correction")
 	}
-	if db.try_finish_turn!(input.session_id, claimed.turn_id, "Done", "Menu ready") != Ok(True) {
+	if db.try_finish_turn!(input.session_id, claimed.turn_id, "Done") != Ok(True) {
 		return Err("Could not finish first turn")
 	}
 	dessert = assignments.first().map_err(|_| "Missing dessert input")?
@@ -316,8 +364,9 @@ test! = |dir| {
 	fresh = run!(db, fresh_source, 1, "Tools.create_session!(\"Setup\")")?
 	seed = db.source_inputs!(fresh_source).map_err(Storage.error_message)?.first().map_err(|_| "Missing seed")?
 	started = db.claim_input!(seed).map_err(Storage.error_message)?
-	_ = db.try_finish_turn!(fresh, started.turn_id, "setup", "setup").map_err(Storage.error_message)?
+	_ = db.try_finish_turn!(fresh, started.turn_id, "setup").map_err(Storage.error_message)?
 	_ = immediate_wake!(db, fresh)?
+	_ = summary!(db, dir, fresh)?
 	_ = recovery!(db, dir)?
 	_ = both_agents!(db)?
 	_ = router_failures!(db)?
@@ -330,7 +379,7 @@ test! = |dir| {
 	if !Wasm.compile!(Worker, worker_call).is_ok() {
 		return Err("Worker platform could not compile its own tool")
 	}
-	for (agent, forbidden) in [(Router, "Tools.sessions_query!(\"SELECT 1\")"), (Worker, router_call), (Router, worker_call)] {
+	for (agent, forbidden) in [(Router, "Tools.sessions_query!(\"SELECT 1\")"), (Worker, router_call), (Router, worker_call), (Router, "Tools.send_summary!(\"done\")")] {
 		match Wasm.compile!(agent, forbidden) {
 			Err(CompilationFailure(_)) => {}
 			_ => return Err("Expected ${Str.inspect(agent)} to reject ${forbidden} at compile time")

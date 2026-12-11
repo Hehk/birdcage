@@ -66,7 +66,14 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 		},
 	)
 
-	recoverable_sources! = |Storage.{ db, .. }| query!(db, "SELECT id FROM chat_events WHERE role = 'user' AND routed = 0 UNION SELECT source_chat_event_id FROM worker_session_events WHERE kind = 'message_received' AND parent_id IS NULL AND turn_id IS NULL AND source_chat_event_id IS NOT NULL ORDER BY 1", [])
+	queue_summary! = |Storage.{ db, .. }, session_id, summary| {
+		if summary.trim().is_empty() {
+			return Err(EmptyInstruction)
+		}
+		insert_id!(db, "INSERT INTO chat_events (role, content, router_turn_kind, created_at) VALUES ('worker', ?1, 'worker_summary', ${utc_now_sql}) RETURNING CAST(id AS TEXT)", [Json.to_str({ session_id: session_id, summary: summary })])
+	}
+
+	recoverable_sources! = |Storage.{ db, .. }| query!(db, "SELECT id FROM chat_events WHERE role IN ('user','worker') AND routed = 0 UNION SELECT source_chat_event_id FROM worker_session_events WHERE kind = 'message_received' AND parent_id IS NULL AND turn_id IS NULL AND source_chat_event_id IS NOT NULL ORDER BY 1", [])
 
 	interrupted_turns! : Storage => Try(List({ session_id : Str, turn_id : Str }), Error)
 	interrupted_turns! = |Storage.{ db, .. }| query_rows!(
@@ -80,7 +87,16 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 		},
 	)
 
-	unrouted_content! = |Storage.{ db, .. }, source| query!(db, "SELECT content FROM chat_events WHERE role = 'user' AND routed = 0 AND id = ?1", [source])
+	unrouted_content! = |Storage.{ db, .. }, source| query_rows!(
+		db,
+		"SELECT role, content FROM chat_events WHERE role IN ('user','worker') AND routed=0 AND id=?1",
+		[source],
+		|stmt| {
+			role = column!(stmt, 0)?
+			content = column!(stmt, 1)?
+			Ok({ role, content })
+		},
+	)
 
 	source_inputs! : Storage, Str => Try(List(QueuedInput), Error)
 	source_inputs! = |Storage.{ db, .. }, source| query_rows!(
@@ -115,7 +131,7 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 	finish_route! = |Storage.{ db, .. }, source, reply| transaction!(
 		db,
 		|| {
-			match query!(db, "SELECT routed FROM chat_events WHERE id=?1 AND role='user'", [source])? {
+			match query!(db, "SELECT routed FROM chat_events WHERE id=?1 AND role IN ('user','worker')", [source])? {
 				["1"] => return Ok({})
 				["0"] => {}
 				_ => return Err(SourceNotFound)
@@ -208,14 +224,14 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 		),
 	)
 
-	try_finish_turn! : Storage, Str, Str, Str, Str => Try(Bool, Error)
-	try_finish_turn! = |Storage.{ db, .. }, session, turn, answer, update| transaction!(
+	try_finish_turn! : Storage, Str, Str, Str => Try(Bool, Error)
+	try_finish_turn! = |Storage.{ db, .. }, session, turn, answer| transaction!(
 		db,
 		|| {
 			pending = query!(db, pending_corrections_sql, [session, turn])?
 			if pending.is_empty() {
 				append_text!(db, session, turn, "assistant", answer)?
-				insert_turn_update!(db, turn, answer, update)?
+				finish_worker_turn!(db, turn, answer)?
 				Ok(True)
 			} else {
 				Ok(False)
@@ -223,8 +239,7 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 		},
 	)
 
-	record_turn_update! : Storage, Str, Str, Str => Try({}, Error)
-	record_turn_update! = |Storage.{ db, .. }, turn, answer, update| transaction!(db, || insert_turn_update!(db, turn, answer, update))
+	fail_worker_turn! = |Storage.{ db, .. }, turn, detail| transaction!(db, || finish_worker_turn!(db, turn, detail))
 
 	prior_messages! : Storage, Str, Str => Try(List(Message), Error)
 	prior_messages! = |Storage.{ db, .. }, id, turn| {
@@ -468,11 +483,9 @@ append_text! = |db, id, turn, kind, content| {
 	execute!(db, "INSERT INTO worker_session_events (session_id, kind, content, turn_id, parent_id, created_at) VALUES (?1, ?5, ?2, ?3, ?4, ${utc_now_sql})", [id, content, turn, parent, kind])
 }
 
-insert_turn_update! : Sqlite.Connection, Str, Str, Str => Try({}, Storage.Error)
-insert_turn_update! = |db, turn, answer, update| {
+finish_worker_turn! = |db, turn, answer| {
 	parent = turn_tail!(db, turn)?
-	outcome = insert_id!(db, "INSERT INTO worker_session_events (session_id, kind, turn_id, content, parent_id, created_at) SELECT session_id, 'turn_finished', event_id, ?2, ?3, ${utc_now_sql} FROM worker_session_events WHERE event_id = ?1 AND kind = 'turn_started' RETURNING CAST(event_id AS TEXT)", [turn, answer, parent])?
-	execute!(db, "INSERT INTO chat_events (role, content, worker_outcome_event_id, created_at) VALUES ('assistant', ?1, ?2, ${utc_now_sql})", [update, outcome])
+	execute!(db, "INSERT INTO worker_session_events (session_id, kind, turn_id, content, parent_id, created_at) SELECT session_id, 'turn_finished', event_id, ?2, ?3, ${utc_now_sql} FROM worker_session_events WHERE event_id = ?1 AND kind = 'turn_started'", [turn, answer, parent])
 }
 
 claim_in_turn! : Sqlite.Connection, Storage.QueuedInput => Try(Storage.ClaimedInput, Storage.Error)

@@ -86,10 +86,7 @@ message_response! = |storage, openai_api_key, request| {
 	}
 }
 
-process! = |storage, openai_api_key, id| match Core.process_message!(storage, openai_api_key, id) {
-	Ok({}) => {}
-	Err(detail) => Stderr.line!("Message ${id}: ${detail}")
-}
+process! = Core.process_message!
 
 startup_recovery! = |storage, openai_api_key| {
 	Core.recover_interrupted_turns!(storage, openai_api_key)?
