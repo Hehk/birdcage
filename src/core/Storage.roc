@@ -254,7 +254,9 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 		|| {
 			pending = query!(db, "${pending_messages_sql} LIMIT 1", [session, turn])?
 			if pending.is_empty() {
-				append_text!(db, session, turn, "assistant", answer)?
+				if !answer.is_empty() {
+					append_text!(db, session, turn, "assistant", answer)?
+				}
 				finish_worker_turn!(db, turn, answer)?
 				Ok(True)
 			} else {
