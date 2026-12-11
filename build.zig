@@ -71,7 +71,7 @@ fn wasmtimeApi(b: *std.Build) *std.Build.Module {
 fn addWasmTests(b: *std.Build, api: *std.Build.Module, libs: []const u8) void {
     const step = b.step("test-wasm", "Test the Wasm runtime");
     const tests = b.createModule(.{
-        .root_source_file = b.path("platform/codemode/wasm.zig"),
+        .root_source_file = b.path("platform/wasm_runtime.zig"),
         .target = b.graph.host,
         .link_libc = true,
         .imports = &.{.{ .name = "wasmtime", .module = api }},

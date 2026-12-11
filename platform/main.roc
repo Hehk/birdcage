@@ -2,7 +2,7 @@ platform "birdcage"
 	requires {
 		main! : List(Str) => I32
 	}
-	exposes [Env, File, Headers, Host, Http, HttpListener, HttpServer, Process, Random, Sandbox, Sqlite, Stderr, Stdout, Task, Wasm]
+	exposes [Env, File, Hash, Headers, Host, Http, HttpListener, HttpServer, Process, Random, Sandbox, Sqlite, Stderr, Stdout, Task, Wasm]
 	packages {}
 	provides {
 		"roc_deferred": deferred!,
@@ -27,6 +27,7 @@ platform "birdcage"
 		"roc_file_shrink_synced": File.shrink_synced!,
 		"roc_file_temp_dir": File.temp_dir!,
 		"roc_file_write": File.write!,
+		"roc_hash_sha256": Hash.sha256!,
 		"roc_http_listen": HttpListener.listen_raw!,
 		"roc_http_send": Http.send!,
 		"roc_process_monotonic_ms": Process.monotonic_ms!,
@@ -54,7 +55,6 @@ platform "birdcage"
 		"roc_wasm_cancel": Wasm.cancel!,
 		"roc_wasm_eval": Wasm.eval!,
 		"roc_wasm_resume": Wasm.resume!,
-		"roc_wasm_source_hash": Wasm.source_hash!,
 	}
 	targets: {
 		x64glibc: {
@@ -66,6 +66,7 @@ platform "birdcage"
 import Stdout
 import Stderr
 import File
+import Hash
 import Headers
 import Env
 import Host

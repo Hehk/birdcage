@@ -1,25 +1,19 @@
 const std = @import("std");
 const h = @import("common.zig");
-const runtime = @import("codemode/wasm.zig");
+const runtime = @import("wasm_runtime.zig");
 const Result = h.abi.WasmEvalResult;
-
-export fn roc_wasm_source_hash(source: h.Str) h.Str {
-    defer source.decref(&h.host);
-    var hash: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(source.asSlice(), &hash, .{});
-    return h.str(&std.fmt.bytesToHex(hash, .lower));
-}
 
 const Suspended = struct { token: u64, call: *runtime.Invocation };
 // Hosted effects run on the orchestration thread and do not yield within Zig.
 var suspended: [32]?Suspended = @splat(null);
 var last_token: u64 = 0;
 
-export fn roc_wasm_eval(bundle: h.Bytes) Result {
+export fn roc_wasm_eval(bundle: h.Bytes, request: h.abi.WasmEvalArg1) Result {
     defer bundle.decref(&h.host);
+    defer request.decref(&h.host);
     for (&suspended) |*slot| {
         if (slot.* != null) continue;
-        const call = runtime.Invocation.start(bundle.items(), 1_000_000) catch |err| return failure(err);
+        const call = runtime.Invocation.start(bundle.items(), request.namespace.asSlice(), request.name.asSlice(), 1_000_000) catch |err| return failure(err);
         return finish(slot, call, call.poll());
     }
     return failure(error.TooManyInvocations);

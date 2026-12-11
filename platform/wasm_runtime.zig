@@ -2,9 +2,9 @@ const std = @import("std");
 const c = @import("wasmtime");
 const alloc = std.heap.c_allocator;
 
-pub const max_bundle = 1024 * 1024;
+const max_module_bytes = 1024 * 1024;
 const max_memory = 4 * 1024 * 1024;
-pub const max_tool_bytes = 16 * 1024;
+const max_message_bytes = 16 * 1024;
 pub const Step = union(enum) { next: []const u8, done: struct { bytes: []const u8, ok: bool } };
 
 pub const Invocation = struct {
@@ -17,7 +17,7 @@ pub const Invocation = struct {
     failure: ?*c.wasmtime_error_t = null,
     result: c.wasmtime_val_t = undefined,
     done: bool = false,
-    buffer: [max_tool_bytes]u8 = undefined,
+    buffer: [max_message_bytes]u8 = undefined,
     pending: ?Pending = null,
 
     const Pending = struct {
@@ -29,8 +29,8 @@ pub const Invocation = struct {
         reply: ?struct { len: usize, ok: bool } = null,
     };
 
-    pub fn start(bundle: []const u8, fuel: u64) !*Invocation {
-        if (bundle.len > max_bundle) return error.BundleTooLarge;
+    pub fn start(bundle: []const u8, namespace: []const u8, name: []const u8, fuel: u64) !*Invocation {
+        if (bundle.len > max_module_bytes) return error.BundleTooLarge;
         const config = c.wasm_config_new() orelse return error.EngineInit;
         c.wasmtime_config_consume_fuel_set(config, true);
         c.wasmtime_config_wasm_memory64_set(config, false);
@@ -59,13 +59,11 @@ pub const Invocation = struct {
         var return_types: c.wasm_valtype_vec_t = undefined;
         c.wasm_valtype_vec_new(&param_types, params.len, &params);
         c.wasm_valtype_vec_new(&return_types, returns.len, &returns);
-        const tool_type = c.wasm_functype_new(&param_types, &return_types) orelse return error.LinkerInit;
-        defer c.wasm_functype_delete(tool_type);
+        const request_type = c.wasm_functype_new(&param_types, &return_types) orelse return error.LinkerInit;
+        defer c.wasm_functype_delete(request_type);
         // No host import may access the invocation until the entrypoint starts.
         call.* = .{ .engine = engine, .store = store, .entry = undefined, .memory = undefined, .done = true };
-        const namespace = "birdcage_v1";
-        const name = "call_tool";
-        if (failed(c.wasmtime_linker_define_async_func(linker, namespace, namespace.len, name, name.len, tool_type, toolCall, call, null))) return error.LinkerInit;
+        if (failed(c.wasmtime_linker_define_async_func(linker, namespace.ptr, namespace.len, name.ptr, name.len, request_type, hostRequest, call, null))) return error.LinkerInit;
 
         var instance: c.wasmtime_instance_t = undefined;
         var trap: ?*c.wasm_trap_t = null;
@@ -111,7 +109,7 @@ pub const Invocation = struct {
         // run packs a guest pointer, 31-bit length, and an Err bit into i64.
         const word: u64 = @bitCast(call.result.of.i64);
         const len: usize = @as(u31, @truncate(word >> 32));
-        if (len > max_tool_bytes) return error.ResultTooLarge;
+        if (len > max_message_bytes) return error.ResultTooLarge;
         const bytes = span(c.wasmtime_store_context(call.store), &call.memory, @as(u32, @truncate(word)), len) orelse return error.InvalidResult;
         return .{ .done = .{ .bytes = bytes, .ok = word >> 63 == 0 } };
     }
@@ -125,29 +123,29 @@ pub const Invocation = struct {
     }
 };
 
-fn toolCall(env: ?*anyopaque, caller: ?*c.wasmtime_caller_t, args: [*c]const c.wasmtime_val_t, _: usize, result: [*c]c.wasmtime_val_t, _: usize, trap: [*c]?*c.wasm_trap_t, continuation: [*c]c.wasmtime_async_continuation_t) callconv(.c) void {
+fn hostRequest(env: ?*anyopaque, caller: ?*c.wasmtime_caller_t, args: [*c]const c.wasmtime_val_t, _: usize, result: [*c]c.wasmtime_val_t, _: usize, trap: [*c]?*c.wasm_trap_t, continuation: [*c]c.wasmtime_async_continuation_t) callconv(.c) void {
     const call: *Invocation = @ptrCast(@alignCast(env.?));
-    continuation[0] = .{ .callback = toolReply, .env = env, .finalizer = null };
-    if (call.done) return setTrap(trap, "tool call before run");
+    continuation[0] = .{ .callback = hostReply, .env = env, .finalizer = null };
+    if (call.done) return setTrap(trap, "host request before run");
     const src: u32 = @bitCast(args[0].of.i32);
     const len: u32 = @bitCast(args[1].of.i32);
     const dst: u32 = @bitCast(args[2].of.i32);
     const cap: u32 = @bitCast(args[3].of.i32);
-    if (len > max_tool_bytes or cap > max_tool_bytes) return setTrap(trap, "tool buffer too large");
+    if (len > max_message_bytes or cap > max_message_bytes) return setTrap(trap, "message buffer too large");
     const cx = c.wasmtime_caller_context(caller);
-    const request = span(cx, &call.memory, src, len) orelse return setTrap(trap, "invalid tool request span");
-    _ = span(cx, &call.memory, dst, cap) orelse return setTrap(trap, "invalid tool reply span");
+    const request = span(cx, &call.memory, src, len) orelse return setTrap(trap, "invalid request span");
+    _ = span(cx, &call.memory, dst, cap) orelse return setTrap(trap, "invalid reply span");
     @memcpy(call.buffer[0..len], request);
     call.pending = .{ .request_len = len, .dst = dst, .cap = cap, .result = result, .trap = trap };
 }
 
-fn toolReply(env: ?*anyopaque) callconv(.c) bool {
+fn hostReply(env: ?*anyopaque) callconv(.c) bool {
     const call: *Invocation = @ptrCast(@alignCast(env.?));
     const pending = call.pending orelse return true;
     const reply = pending.reply orelse return false;
     call.pending = null;
     const target = span(c.wasmtime_store_context(call.store), &call.memory, pending.dst, reply.len) orelse {
-        setTrap(pending.trap, "invalid tool reply span");
+        setTrap(pending.trap, "invalid reply span");
         return true;
     };
     @memcpy(target, call.buffer[0..reply.len]);
@@ -183,12 +181,12 @@ fn checkTrap(maybe_trap: ?*c.wasm_trap_t) !void {
 test "in-process execution still rejects bad spans, infinite loops and WASI" {
     const prefix =
         \\(module
-        \\  (import "birdcage_v1" "call_tool" (func $tool (param i32 i32 i32 i32) (result i32)))
+        \\  (import "host" "request" (func $request (param i32 i32 i32 i32) (result i32)))
         \\  (memory (export "memory") 1)
         \\  (func (export "run") (result i64)
     ;
     const cases = .{
-        .{ error.CallFailed, prefix ++ "(drop (call $tool (i32.const 0) (i32.const 9) (i32.const -1) (i32.const 16))) (i64.const 0)))" },
+        .{ error.CallFailed, prefix ++ "(drop (call $request (i32.const 0) (i32.const 9) (i32.const -1) (i32.const 16))) (i64.const 0)))" },
         .{ error.OutOfFuel, prefix ++ "(loop $forever (br $forever)) (i64.const 0)))" },
         .{ error.LinkFailed, "(module (import \"wasi_snapshot_preview1\" \"proc_exit\" (func (param i32))))" },
         .{ error.LinkFailed, "(module (memory (export \"memory\") 65))" },
@@ -200,7 +198,7 @@ fn pollWat(wat: []const u8) !void {
     var bytes: c.wasm_byte_vec_t = undefined;
     if (failed(c.wasmtime_wat2wasm(wat.ptr, wat.len, &bytes))) return error.InvalidFixture;
     defer c.wasm_byte_vec_delete(&bytes);
-    const call = try Invocation.start(bytes.data[0..bytes.size], 10000);
+    const call = try Invocation.start(bytes.data[0..bytes.size], "host", "request", 10000);
     defer call.deinit();
     _ = try call.poll();
 }

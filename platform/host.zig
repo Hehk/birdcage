@@ -100,6 +100,12 @@ export fn roc_env_var(name: h.Str) abi.EnvVarResult {
     }
     return h.ok(abi.EnvVarResult, h.str(s));
 }
+export fn roc_hash_sha256(bytes: h.Bytes) h.Str {
+    defer bytes.decref(&h.host);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes.items(), &digest, .{});
+    return h.str(&std.fmt.bytesToHex(digest, .lower));
+}
 export fn roc_random_bytes(len: u8) abi.RandomBytesResult {
     const bytes = h.Bytes.allocate(len, &h.host);
     if (bytes.elements_ptr) |ptr| h.io.randomSecure(ptr[0..len]) catch |e| {
