@@ -1,5 +1,7 @@
 app [main!] { pf: platform "../../platform/main.roc", wire: "../codemode-protocol/main.roc" }
 import pf.Stdout
+import pf.File
+import pf.Wasm
 import pf.Sqlite
 import pf.Task
 import Codemode
@@ -340,8 +342,83 @@ run! = |db, id, round, source| {
 	}
 }
 
+platform_errors! = |dir| {
+	path = "${dir}/small"
+	match File.real_path!(path) {
+		Err({ kind: NotFound, .. }) => {}
+		_ => return Err("Missing real path was not reported as NotFound")
+	}
+	File.create_synced!(path, [1, 2]).map_err(Str.inspect)?
+	match File.create_synced!(path, [3]) {
+		Err({ kind: AlreadyExists, .. }) => {}
+		_ => return Err("Exclusive create did not report a conflict")
+	}
+	match File.read_bytes!(path, 1) {
+		Err({ kind: FileTooBig, .. }) => {}
+		_ => return Err("Read ignored its size limit")
+	}
+	match File.shrink_synced!(path, 3) {
+		Err({ kind: InvalidLength, .. }) => {}
+		_ => return Err("Shrink did not reject an extension")
+	}
+	File.lock_until_exit!(path).map_err(Str.inspect)?
+	match File.lock_until_exit!(path) {
+		Err({ kind: AlreadyLocked, .. }) => {}
+		_ => return Err("Contended lock was not reported as AlreadyLocked")
+	}
+	conn = Sqlite.open!(":memory:").map_err(Str.inspect)?
+	stmt = Sqlite.prepare!(conn, "SELECT 1").map_err(Str.inspect)?
+	Sqlite.finalize!(stmt).map_err(Str.inspect)?
+	Sqlite.close!(conn).map_err(Str.inspect)?
+	if Sqlite.step!(stmt) != Err(InvalidStatement) or Sqlite.exec!(conn, "SELECT 1") != Err(InvalidConnection) {
+		return Err("Stale SQLite handles did not identify the invalid resource")
+	}
+	if Wasm.cancel!(0) != Err(InvalidResume) or Wasm.resume!(0, Ok("")) != Err(InvalidResume) {
+		return Err("Unknown Wasm handle was not rejected")
+	}
+	Ok({})
+}
+
+tool_errors! = |db, source, session| {
+	router = RouterAgent.runtime(db, source, |_| Ok({}))
+	mixed = "_ = Tools.sessions_list!()?\nTools.sessions_read!(\"missing\", 0, 0)"
+	if router.run!("901", mixed)? != Err("InvalidTurnCount") {
+		return Err("Router did not propagate the turn count error")
+	}
+	custom = "match Tools.send_to_session!(\"missing\", \"hello\") { Err(SessionNotFound) => Err(UnknownWorker(7.U8)), _ => Ok(\"unexpected\") }"
+	if router.run!("902", custom)? != Err("UnknownWorker(7)") {
+		return Err("Router could not handle a tool error and return its own tag")
+	}
+	conn = Sqlite.open!("${db.sessions_directory()}/sessions.sqlite3").map_err(Str.inspect)?
+	Sqlite.exec!(conn, "CREATE TRIGGER reject_worker BEFORE INSERT ON worker_sessions BEGIN SELECT RAISE(ABORT,'stop'); END").map_err(Str.inspect)?
+	failure = router.run!("907", "match Tools.create_session!(\"test\") { Err(StorageFailed(detail)) => Ok(detail), _ => Err(Unexpected) }")?
+	Sqlite.exec!(conn, "DROP TRIGGER reject_worker").map_err(Str.inspect)?
+	Sqlite.close!(conn).map_err(Str.inspect)?
+	match failure {
+		Ok(detail) if !detail.is_empty() => {}
+		_ => return Err("Router lost the storage error payload: ${Str.inspect(failure)}")
+	}
+	worker = Codemode.{ agent: Worker(session, |_| Ok({})), storage: db }
+	read = "Tools.read!(\"new.txt\")"
+	if worker.run!("903", read)? != Err("NotFound") {
+		return Err("Missing file did not reach the worker as NotFound")
+	}
+	edit = "_ = Tools.write!(\"new.txt\", \"aaa\")?\nTools.edit!(\"new.txt\", \"aa\", \"b\")"
+	if worker.run!("904", edit)? != Err("MultipleMatches") {
+		return Err("Worker lost the ambiguous edit error")
+	}
+	if worker.run!("905", read)? != Ok("aaa") or worker.run!("903", read)? != Err("NotFound") {
+		return Err("Replayed read did not retain the original error")
+	}
+	if worker.run!("906", "Tools.write!(\"huge\", \"x\".repeat(16384))")? != Err("RequestTooLarge") {
+		return Err("Oversized tool request did not reach the worker as RequestTooLarge")
+	}
+	Ok({})
+}
+
 test! : Str => Try({}, Str)
 test! = |dir| {
+	_ = platform_errors!(dir)?
 	db = Storage.open!(dir).map_err(Storage.error_message)?
 	source = db.append_user_message!("Plan a menu").map_err(Storage.error_message)?
 	_ = run!(db, source, 1, "_ = Tools.create_session!(\"Plan a menu\")?\nOk(\"Starting a menu.\")")?
@@ -401,6 +478,7 @@ test! = |dir| {
 	started = db.claim_input!(seed).map_err(Storage.error_message)?
 	_ = db.try_finish_turn!(fresh, started.turn_id, "setup").map_err(Storage.error_message)?
 	_ = immediate_wake!(db, fresh)?
+	_ = tool_errors!(db, source, fresh)?
 	_ = summary!(db, dir, fresh)?
 	_ = recovery!(db, dir)?
 	_ = both_agents!(db)?

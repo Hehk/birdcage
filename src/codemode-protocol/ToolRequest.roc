@@ -55,6 +55,8 @@ ToolRequest := [].{
 
 required = |field| field.map_err(|_| "Invalid tool request")
 
+expect ToolRequest.encode_error(Text, InvalidTurnCount) == "Expected a turn count from 1 to 20"
+expect ToolRequest.encode_error(Text, NotFound) == "No such file or directory"
 expect ToolRequest.decode("{\"path\":\"index.txt\",\"tool\":\"read\",\"v\":1}") == Ok({ request: Read({ path: "index.txt" }), format: Text })
 expect ToolRequest.decode("{\"v\":2,\"tool\":\"read\",\"path\":\"index.txt\"}") == Ok({ request: Read({ path: "index.txt" }), format: Tagged })
 expect ToolRequest.decode("{\"v\":3,\"tool\":\"read\",\"path\":\"index.txt\"}") == Err("Unsupported tool request version")
