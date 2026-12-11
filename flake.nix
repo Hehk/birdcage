@@ -54,6 +54,7 @@
           gnutar
           gzip
           coreutils
+          util-linux.bin
           diffutils
         ];
       };

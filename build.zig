@@ -15,7 +15,6 @@ pub fn build(b: *std.Build) void {
     const abi = b.createModule(.{
         .root_source_file = b.path("build/roc_platform_abi.zig"),
     });
-    addCodemodeCompiler(b);
     const wasm_bridge = wasmBridge(b);
     b.getInstallStep().dependOn(&b.addInstallFileWithDir(wasm_bridge, .prefix, "codemode/wasm-host.o").step);
     const wasm_lib = requiredEnv(b, "WASMTIME_LIB");
@@ -67,7 +66,7 @@ fn wasmtimeApi(b: *std.Build) *std.Build.Module {
 fn addWasmTests(b: *std.Build, api: *std.Build.Module, libs: []const u8) void {
     const step = b.step("test-wasm", "Test the Wasm runtime");
     const tests = b.createModule(.{
-        .root_source_file = b.path("platform/codemode/wasm.zig"),
+        .root_source_file = b.path("platform/wasm_runtime.zig"),
         .target = b.graph.host,
         .link_libc = true,
         .imports = &.{.{ .name = "wasmtime", .module = api }},
@@ -90,10 +89,11 @@ fn rocBindings(b: *std.Build, platform: std.Build.LazyPath, inputs: []const std.
 }
 
 fn wasmBridge(b: *std.Build) std.Build.LazyPath {
-    const platform = b.path("codemode-platform/main.roc");
+    // Both platforms have the same entrypoint and wire ABI; one bridge serves both.
+    const platform = b.path("codemode-platform/worker/main.roc");
     const inputs = [_]std.Build.LazyPath{
         platform,
-        b.path("codemode-platform/Tools.roc"),
+        b.path("codemode-platform/worker/Tools.roc"),
     };
     const bindings = rocBindings(b, platform, &inputs);
 
@@ -107,19 +107,6 @@ fn wasmBridge(b: *std.Build) std.Build.LazyPath {
         }),
     });
     return bridge.getEmittedBin();
-}
-
-fn addCodemodeCompiler(b: *std.Build) void {
-    const compiler = b.addExecutable(.{
-        .name = "compile",
-        .linkage = .static,
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("codemode-platform/compile.zig"),
-            .target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .musl }),
-            .optimize = .small,
-        }),
-    });
-    b.getInstallStep().dependOn(&b.addInstallFileWithDir(compiler.getEmittedBin(), .prefix, "codemode/compile").step);
 }
 
 fn requiredEnv(b: *std.Build, name: []const u8) []const u8 {

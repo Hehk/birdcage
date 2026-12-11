@@ -44,7 +44,8 @@ fn failed(comptime T: type, err: *c_int, e: anyerror) T {
         else => switch (e) {
             error.EmbeddedNul => .invalid_input,
             error.PathAlreadyExists => .already_exists,
-            error.InvalidUtf8, error.NotRegularFile, error.FileTooBig, error.StreamTooLong => .invalid_data,
+            error.InvalidUtf8, error.NotRegularFile => .invalid_data,
+            error.FileTooBig, error.StreamTooLong => .file_too_big,
             else => .other,
         },
     };
@@ -89,6 +90,44 @@ fn mkdirs(err: *c_int, path: []const u8, synced: bool) !void {
         if (synced) try syncParent(err, prefix);
     }
 }
+
+export fn roc_file_temp_dir(prefix: h.Str) h.abi.FileTemp_dirResult {
+    const Result = h.abi.FileTemp_dirResult;
+    defer prefix.decref(&h.host);
+    var nonce: [16]u8 = undefined;
+    var err: c_int = 0;
+    h.io.randomSecure(&nonce) catch |e| return failed(Result, &err, e);
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = std.fmt.bufPrint(&buf, "{s}{s}", .{ prefix.asSlice(), std.fmt.bytesToHex(nonce, .lower) }) catch |e| return failed(Result, &err, e);
+    std.Io.Dir.cwd().createDir(h.io, path, .fromMode(0o700)) catch |e| return failed(Result, &err, e);
+    return h.ok(Result, h.str(path));
+}
+
+export fn roc_file_remove_tree(path: h.Str) Unit {
+    defer path.decref(&h.host);
+    var err: c_int = 0;
+    std.Io.Dir.cwd().deleteTree(h.io, path.asSlice()) catch |e| return failed(Unit, &err, e);
+    return h.ok(Unit, .{});
+}
+
+export fn roc_file_real_path(path: h.Str) h.abi.FileReal_pathResult {
+    const Result = h.abi.FileReal_pathResult;
+    defer path.decref(&h.host);
+    var err: c_int = 0;
+    const resolved = std.Io.Dir.cwd().realPathFileAlloc(h.io, path.asSlice(), h.A) catch |e| return failed(Result, &err, e);
+    defer h.A.free(resolved);
+    if (!std.unicode.utf8ValidateSlice(resolved)) return failed(Result, &err, error.InvalidUtf8);
+    return h.ok(Result, h.str(resolved));
+}
+
+export fn roc_file_write(path: h.Str, bytes: h.Bytes) Unit {
+    defer path.decref(&h.host);
+    defer bytes.decref(&h.host);
+    var err: c_int = 0;
+    std.Io.Dir.cwd().writeFile(h.io, .{ .sub_path = path.asSlice(), .data = bytes.items() }) catch |e| return failed(Unit, &err, e);
+    return h.ok(Unit, .{});
+}
+
 export fn roc_file_create_dir_all(p: h.Str) Unit {
     return createDirAll(p, false);
 }
@@ -122,16 +161,22 @@ const synced_file_flags = c.O_NOFOLLOW | c.O_NONBLOCK;
 const Bytes = h.abi.FileRead_synced_bytesResult;
 
 export fn roc_file_read_synced_bytes(path: h.Str, max_bytes: u64) Bytes {
-    defer path.decref(&h.host);
-    var errno_value: c_int = 0;
-    const bytes = readSynced(&errno_value, path.asSlice(), max_bytes) catch |e| return failed(Bytes, &errno_value, e);
-    defer h.A.free(bytes);
-    const result = h.Bytes.allocate(bytes.len, &h.host);
-    if (result.elements_ptr) |ptr| @memcpy(ptr[0..bytes.len], bytes);
-    return h.ok(Bytes, result);
+    return readBytes(path, max_bytes, true);
 }
 
-fn readSynced(err: *c_int, path: []const u8, max_bytes: u64) ![]u8 {
+export fn roc_file_read_bytes(path: h.Str, max_bytes: u64) Bytes {
+    return readBytes(path, max_bytes, false);
+}
+
+fn readBytes(path: h.Str, max_bytes: u64, sync: bool) Bytes {
+    defer path.decref(&h.host);
+    var errno_value: c_int = 0;
+    const bytes = readRegular(&errno_value, path.asSlice(), max_bytes, sync) catch |e| return failed(Bytes, &errno_value, e);
+    defer h.A.free(bytes);
+    return h.ok(Bytes, h.Bytes.fromSlice(bytes, &h.host));
+}
+
+fn readRegular(err: *c_int, path: []const u8, max_bytes: u64, sync: bool) ![]u8 {
     const file = try open(err, path, c.O_RDONLY | synced_file_flags, 0);
     defer file.close(h.io);
     if ((try file.stat(h.io)).kind != .file) return error.NotRegularFile;
@@ -139,7 +184,7 @@ fn readSynced(err: *c_int, path: []const u8, max_bytes: u64) ![]u8 {
     var reader = file.readerStreaming(h.io, &buffer);
     const bytes = try reader.interface.allocRemaining(h.A, .limited(@intCast(max_bytes)));
     errdefer h.A.free(bytes);
-    try syncFileAndParent(err, file, path);
+    if (sync) try syncFileAndParent(err, file, path);
     return bytes;
 }
 

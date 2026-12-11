@@ -71,41 +71,35 @@ Core := [].{
 	recover_interrupted_turns! = |storage, openai_api_key| {
 		turns = storage.interrupted_turns!().map_err(|error| "Could not inspect interrupted turns: ${Storage.error_message(error)}")?
 		for { session_id, turn_id } in turns {
-			saved = storage.worker_checkpoint!(turn_id).map_err(Storage.error_message)?
-			match saved {
-				[state] => {
-					instruction = storage.opening_for_turn!(session_id, turn_id).map_err(Storage.error_message)?
-					WorkerAgent.resume!(storage, session_id, { turn_id, text: instruction }, state, WorkerAgent.live(openai_api_key), |completion| RouterAgent.completion_update!(openai_api_key, completion))?
-				}
-				[] => {
-					failure = "Turn ${turn_id} in session ${session_id} failed because the server was interrupted. It was not retried."
-					storage.record_turn_update!(turn_id, failure, failure).map_err(|error| "Could not mark interrupted turn ${turn_id} as failed: ${Storage.error_message(error)}")?
-				}
-				_ => return Err("Invalid worker checkpoint count")
-			}
+			instruction = storage.opening_for_turn!(session_id, turn_id).map_err(Storage.error_message)?
+			WorkerAgent.resume!(storage, session_id, { turn_id, text: instruction }, worker_effects(storage, openai_api_key, session_id))?
 		}
 		Ok({})
 	}
 
 	recoverable_sources! = |storage| storage.recoverable_sources!().map_err(Storage.error_message)
 
-	process_message! : Storage, Str, Str => Try({}, Str)
-	process_message! = |storage, openai_api_key, id| {
-		inputs = RouterAgent.route_source!(storage, openai_api_key, id)?
-		for input in inputs {
-			# TODO (DEFERRED): Handle worker dispatch rejection after POST /message returns 202.
-			# The receipt reserves a routing slot, not a slot for each worker assignment.
-			# If the queue fills after routing commits, earlier siblings may still run,
-			# but the rejected input and any later siblings stay queued until startup recovery.
-			# Revisit whether to retry dispatch in-process or reserve all worker slots before acceptance.
-			# Do not reroute the source message or replay a claimed turn.
-			scheduled = Task.run!(|| process_input!(storage, openai_api_key, id, input))
-			expect scheduled.is_ok()
-			scheduled.map_err(|detail| "Could not schedule worker input ${input.event_id}: ${detail}")?
-		}
-		Ok({})
-	}
+	process_message! : Storage, Str, Str => {}
+	process_message! = |storage, key, id| Task.exclusive!(
+		"router-${id}",
+		|| match route!(storage, key, id) {
+			Ok({}) => {}
+			Err(detail) => Stderr.line!("Message ${id}: ${detail}")
+		},
+	)
+}
 
+worker_effects : Storage, Str, Str -> WorkerAgent.Effects
+worker_effects = |storage, key, session| WorkerAgent.live(storage, key, session, |id| Task.run!(|| Core.process_message!(storage, key, id)))
+
+route! : Storage, Str, Str => Try({}, Str)
+route! = |storage, openai_api_key, id| {
+	wake! = |session| WorkerAgent.wake!(storage, session, worker_effects(storage, openai_api_key, session))
+	# Direct submissions and inputs left queued on restart have no new router tool call.
+	for input in storage.source_inputs!(id).map_err(Storage.error_message)? {
+		wake!(input.session_id)?
+	}
+	RouterAgent.run!(storage, id, wake!, RouterAgent.live(openai_api_key))
 }
 
 session_error : Storage.Error -> Core.SessionError
@@ -113,12 +107,3 @@ session_error = |error| match error {
 	NotFound => UnknownSession
 	_ => SessionStorageFailed(Storage.error_message(error))
 }
-
-process_input! : Storage, Str, Str, Storage.QueuedInput => {}
-process_input! = |storage, openai_api_key, source, input| Task.exclusive!(
-	input.session_id,
-	|| match WorkerAgent.run!(storage, input, WorkerAgent.live(openai_api_key), |completion| RouterAgent.completion_update!(openai_api_key, completion)) {
-		Ok({}) => {}
-		Err(detail) => Stderr.line!("Message ${source}: ${detail}")
-	},
-)

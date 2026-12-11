@@ -20,6 +20,9 @@ Tools := [].{
 	## Replace exactly one match in a workspace file.
 	edit! : Str, Str, Str => Try(Str, Str)
 
+	## Queue a summary for the router and wake it. Returns its message ID. Finishing without a summary is quiet.
+	send_summary! : Str => Try(Str, Str)
+
 	## Run Bash in the workspace without external network access. Returns status and bounded combined output (30s timeout).
 	bash! : Str => Try(Str, Str)
 }

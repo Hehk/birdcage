@@ -6,6 +6,7 @@ const abi = h.abi;
 comptime {
     _ = @import("sqlite.zig");
     _ = @import("files.zig");
+    _ = @import("process.zig");
     _ = @import("http.zig");
     _ = @import("listener.zig");
     _ = @import("wasm.zig");
@@ -98,6 +99,12 @@ export fn roc_env_var(name: h.Str) abi.EnvVarResult {
         return h.fail(abi.EnvVarResult, .invalid_unicode);
     }
     return h.ok(abi.EnvVarResult, h.str(s));
+}
+export fn roc_hash_sha256(bytes: h.Bytes) h.Str {
+    defer bytes.decref(&h.host);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes.items(), &digest, .{});
+    return h.str(&std.fmt.bytesToHex(digest, .lower));
 }
 export fn roc_random_bytes(len: u8) abi.RandomBytesResult {
     const bytes = h.Bytes.allocate(len, &h.host);

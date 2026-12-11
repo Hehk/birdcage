@@ -2,7 +2,7 @@ platform "birdcage"
 	requires {
 		main! : List(Str) => I32
 	}
-	exposes [Env, File, Headers, Host, Http, HttpListener, HttpServer, Random, Sandbox, Sqlite, Stderr, Stdout, Task, Wasm]
+	exposes [Env, File, Hash, Headers, Host, Http, HttpListener, HttpServer, Process, Random, Sandbox, Sqlite, Stderr, Stdout, Task, Wasm]
 	packages {}
 	provides {
 		"roc_deferred": deferred!,
@@ -19,11 +19,19 @@ platform "birdcage"
 		"roc_file_create_synced": File.create_synced!,
 		"roc_file_lock_until_exit": File.lock_until_exit!,
 		"roc_file_read_beneath": File.read_beneath!,
+		"roc_file_read_bytes": File.read_bytes!,
 		"roc_file_read_synced_bytes": File.read_synced_bytes!,
+		"roc_file_real_path": File.real_path!,
+		"roc_file_remove_tree": File.remove_tree!,
 		"roc_file_replace_beneath": File.replace_beneath!,
 		"roc_file_shrink_synced": File.shrink_synced!,
+		"roc_file_temp_dir": File.temp_dir!,
+		"roc_file_write": File.write!,
+		"roc_hash_sha256": Hash.sha256!,
 		"roc_http_listen": HttpListener.listen_raw!,
 		"roc_http_send": Http.send!,
+		"roc_process_monotonic_ms": Process.monotonic_ms!,
+		"roc_process_run": Process.run!,
 		"roc_random_bytes": Random.bytes!,
 		"roc_sandbox_bash": Sandbox.bash!,
 		"roc_sqlite_begin_immediate": Sqlite.begin_immediate!,
@@ -45,7 +53,6 @@ platform "birdcage"
 		"roc_task_sleep": Task.sleep!,
 		"roc_task_start": Task.start!,
 		"roc_wasm_cancel": Wasm.cancel!,
-		"roc_wasm_compile": Wasm.compile!,
 		"roc_wasm_eval": Wasm.eval!,
 		"roc_wasm_resume": Wasm.resume!,
 	}
@@ -59,12 +66,14 @@ platform "birdcage"
 import Stdout
 import Stderr
 import File
+import Hash
 import Headers
 import Env
 import Host
 import Http
 import HttpListener
 import HttpServer
+import Process
 import Random
 import Sqlite
 import Task

@@ -1,4 +1,4 @@
-platform "codemode-platform"
+platform "worker-agent"
 	requires {
 		main! : {} => Try(Str, Str)
 	}
@@ -9,6 +9,7 @@ platform "codemode-platform"
 		"bc_bash": Tools.bash!,
 		"bc_edit": Tools.edit!,
 		"bc_read": Tools.read!,
+		"bc_send_summary": Tools.send_summary!,
 		"bc_write": Tools.write!,
 	}
 	targets: {

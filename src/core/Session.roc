@@ -4,8 +4,13 @@ import Storage
 
 Session := [].{
 
-	Message : Storage.Message
-	Conversation : { workspace : Str, messages : List(Message) }
+	Paths : { workspace : Str, codemode : Str }
+	paths : Storage, Str -> Paths
+	paths = |storage, id| {
+		directory = "${storage.sessions_directory()}/${id}"
+		{ workspace: "${directory}/workspace", codemode: "${directory}/codemode" }
+	}
+
 	is_session_id : Str -> Bool
 	is_session_id = valid_session_id
 
@@ -16,14 +21,14 @@ Session := [].{
 		Storage.open!(directory).map_err(|error| OpenStorageFailed(error))
 	}
 
-	continue! : Storage, Str => Try(Conversation, [InvalidSessionId, ReadSessionFailed(Storage.Error), CreateWorkspaceFailed(File.Error)])
-	continue! = |storage, id| {
+	continue! : Storage, Str, Str => Try(List(Storage.Message), [InvalidSessionId, ReadSessionFailed(Storage.Error), CreateWorkspaceFailed(File.Error)])
+	continue! = |storage, id, turn| {
 		if !is_session_id(id) {
 			return Err(InvalidSessionId)
 		}
-		history = storage.load_messages!(id).map_err(|error| ReadSessionFailed(error))?
-		workspace = ensure_workspace!(storage.sessions_directory(), id).map_err(|error| CreateWorkspaceFailed(error))?
-		Ok({ workspace, messages: history })
+		history = storage.prior_messages!(id, turn).map_err(|error| ReadSessionFailed(error))?
+		File.create_dir_all!(paths(storage, id).workspace).map_err(|error| CreateWorkspaceFailed(error))?
+		Ok(history)
 	}
 
 }
@@ -49,13 +54,3 @@ valid_session_id = |id| {
 }
 
 expect valid_session_id("00000000-0000-4000-8000-000000000000") and !valid_session_id("00000000-0000-4000-8000-00000000000g") and !valid_session_id("unrelated")
-
-ensure_workspace! : Str, Str => Try(Str, File.Error)
-ensure_workspace! = |directory, id| {
-	workspace = "${session_directory(directory, id)}/workspace"
-	File.create_dir_all!(workspace)?
-	Ok(workspace)
-}
-
-session_directory : Str, Str -> Str
-session_directory = |directory, id| "${directory}/${id}"
