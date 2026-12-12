@@ -1,0 +1,14 @@
+version: '2'
+plugins:
+  - name: roc
+    env: [PATH]
+    process:
+      cmd: ./build/sqlc-gen-roc
+      format: json
+sql:
+  - engine: sqlite
+    schema: migrations
+    queries: src/core/sql
+    codegen:
+      - plugin: roc
+        out: build

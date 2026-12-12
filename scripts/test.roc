@@ -3,6 +3,7 @@ app [main!] { pf: platform "https://github.com/roc-lang/basic-cli/releases/downl
 import pf.Cmd
 
 main! = |_args| {
+	Cmd.call!(".tools/roc/roc", ["test", "scripts/sqlc_gen_roc.roc"])?
 	Cmd.call!(".tools/roc/roc", ["test", "src/core/main.roc"])?
 	Cmd.call!(".tools/roc/roc", ["test", "src/webserver/main.roc"])?
 	Cmd.call!(".tools/roc/roc", ["test", "src/codemode-protocol/ToolRequest.roc"])?
