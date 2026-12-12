@@ -3,23 +3,27 @@ const h = @import("common.zig");
 pub var jobs: @import("scheduler.zig").Scheduler = undefined;
 const Callback = h.abi.RocErasedCallable;
 const Result = h.abi.TaskRun_boxedResult;
+fn rejection(e: error{ QueueFull, OutOfMemory, ConcurrencyUnavailable }) h.abi.TaskRun_boxedErr {
+    return switch (e) {
+        error.QueueFull => .queue_full,
+        error.OutOfMemory => .out_of_memory,
+        error.ConcurrencyUnavailable => .concurrency_unavailable,
+    };
+}
 fn invoke(cb: Callback) void {
     h.abi.roc_deferred(cb);
 }
 export fn roc_task_run(cb: Callback) Result {
     jobs.submit(.background, invoke, .{cb}) catch |e| {
         h.abi.decrefErasedCallable(cb, &h.host);
-        return h.fail(Result, h.str(@errorName(e)));
+        return h.fail(Result, rejection(e));
     };
     return h.ok(Result, .{});
 }
 export fn roc_defer(cb: Callback) void {
     const result = roc_task_run(cb);
-    defer result.decref(&h.host);
     if (result.tag == .Err) {
-        std.debug.print("Deferred task rejected: {s}\n", .{
-            result.payload.err.asSlice(),
-        });
+        std.debug.print("Deferred task rejected: {t}\n", .{result.payload.err});
     }
 }
 const Slot = struct {
@@ -35,17 +39,17 @@ var slots: std.AutoHashMapUnmanaged(u64, *Slot) = .empty;
 var next_slot: u64 = 0;
 export fn roc_task_reserve() h.abi.TaskReserveResult {
     const R = h.abi.TaskReserveResult;
-    const slot = h.A.create(Slot) catch return h.fail(R, h.str("OutOfMemory"));
+    const slot = h.A.create(Slot) catch return h.fail(R, .out_of_memory);
     slot.* = .{};
     const id = next_slot;
     slots.put(h.A, id, slot) catch {
         h.A.destroy(slot);
-        return h.fail(R, h.str("OutOfMemory"));
+        return h.fail(R, .out_of_memory);
     };
     jobs.submit(.background, Slot.run, .{slot}) catch |err| {
         _ = slots.remove(id);
         h.A.destroy(slot);
-        return h.fail(R, h.str(@errorName(err)));
+        return h.fail(R, rejection(err));
     };
     next_slot += 1;
     return h.ok(R, id);

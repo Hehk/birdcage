@@ -14,14 +14,14 @@ Session := [].{
 	is_session_id : Str -> Bool
 	is_session_id = valid_session_id
 
-	open_storage! : Str => Try(Storage, [CreateStorageDirectoryFailed(File.Error), LockStorageFailed({ directory : Str, error : File.Error }), OpenStorageFailed(Storage.Error)])
+	open_storage! : Str => Try(Storage, [CreateStorageDirectoryFailed(File.DirectoryError), LockStorageFailed({ directory : Str, error : File.LockError }), OpenStorageFailed(Storage.Error)])
 	open_storage! = |directory| {
 		File.create_dir_all!(directory).map_err(|error| CreateStorageDirectoryFailed(error))?
 		File.lock_until_exit!("${directory}/server.lock").map_err(|error| LockStorageFailed({ directory, error }))?
 		Storage.open!(directory).map_err(|error| OpenStorageFailed(error))
 	}
 
-	continue! : Storage, Str, Str => Try(List(Storage.Message), [InvalidSessionId, ReadSessionFailed(Storage.Error), CreateWorkspaceFailed(File.Error)])
+	continue! : Storage, Str, Str => Try(List(Storage.Message), [InvalidSessionId, ReadSessionFailed(Storage.Error), CreateWorkspaceFailed(File.DirectoryError)])
 	continue! = |storage, id, turn| {
 		if !is_session_id(id) {
 			return Err(InvalidSessionId)

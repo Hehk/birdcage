@@ -7,9 +7,10 @@ HttpListener := [].{
 	RawRequest : { method : Method, path : Str, query : Str, body : Str, headers : List(Http.Header) }
 	Request : { method : Method, path : Str, query : Dict(Str, Str), body : Str, headers : Headers }
 	Response : { status : U16, body : Str, content_type : Str }
-	listen_raw! : Str, Box(RawRequest => Response) => Try({}, Str)
+	ListenError : [InvalidAddress(Str), BindFailed(Str), SchedulingFailed(Str)]
+	listen_raw! : Str, Box(RawRequest => Response) => Try({}, ListenError)
 
-	listen! : Str, Box(Request => Response) => Try({}, Str)
+	listen! : Str, Box(Request => Response) => Try({}, ListenError)
 	listen! = |address, callback| HttpListener.listen_raw!(
 		address,
 		Box.box(

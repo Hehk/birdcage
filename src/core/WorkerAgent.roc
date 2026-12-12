@@ -39,7 +39,7 @@ WorkerAgent := [].{
 			match result {
 				Ok(_) | Err(PrepareFailed(InputUnavailable)) => {}
 				Err(PrepareFailed(error)) => return Err(Storage.error_message(error))
-				Err(Rejected(detail)) => return Err("Could not schedule worker ${id}: ${detail}")
+				Err(Rejected(detail)) => return Err("Could not schedule worker ${id}: ${Str.inspect(detail)}")
 			}
 		}
 		Ok({})
@@ -162,7 +162,7 @@ continue_session_message = |id, error| match error {
 
 	ReadSessionFailed(NotFound) => "Session not found: ${id}"
 	ReadSessionFailed(storage) => "Could not read session ${id}: ${Storage.error_message(storage)}"
-	CreateWorkspaceFailed(io) => "Could not create workspace for session ${id}: ${io.detail}"
+	CreateWorkspaceFailed(io) => "Could not create workspace for session ${id}: ${Str.inspect(io)}"
 }
 
 State : AgentTurn.State

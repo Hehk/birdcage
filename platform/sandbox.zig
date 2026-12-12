@@ -6,7 +6,10 @@ export fn roc_sandbox_bash(directory: h.Str, command: h.Str, limit: u64) Result 
     defer directory.decref(&h.host);
     defer command.decref(&h.host);
     return run(directory.asSlice(), command.asSlice(), @intCast(@min(limit, 65536))) catch |err|
-        h.fail(Result, h.str(@errorName(err)));
+        h.fail(Result, switch (err) {
+            error.EmbeddedNul => .{ .tag = .InvalidCommand, .payload = undefined },
+            else => .{ .tag = .SandboxUnavailable, .payload = .{ .sandbox_unavailable = h.str(@errorName(err)) } },
+        });
 }
 
 fn run(directory: []const u8, command: []const u8, limit: usize) !Result {
@@ -47,7 +50,14 @@ fn run(directory: []const u8, command: []const u8, limit: usize) !Result {
             .stderr = .inherit,
         });
     };
-    errdefer child.kill(io);
+    return collect(a, &child, reader, limit) catch |err| {
+        child.kill(io);
+        return h.fail(Result, .{ .tag = .ExecutionFailed, .payload = .{ .execution_failed = h.str(@errorName(err)) } });
+    };
+}
+
+fn collect(a: std.mem.Allocator, child: *std.process.Child, reader: std.Io.File, limit: usize) !Result {
+    const io = h.io;
     var out: std.ArrayList(u8) = .empty;
     var truncated = false;
     var buf: [8192]u8 = undefined;

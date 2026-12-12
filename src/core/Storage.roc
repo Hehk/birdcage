@@ -4,7 +4,7 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 	sessions_directory : Storage -> Str
 	sessions_directory = |Storage.{ directory, .. }| directory
 
-	Error : [DatabaseFailed(Sqlite.Error), EmptyInstruction, NotFound, SourceNotFound, InputUnavailable, UnexpectedRow, UnknownEvent(Str), InvalidMigration]
+	Error : [DatabaseFailed(Sqlite.Failure), InvalidConnection, InvalidStatement, EmptyInstruction, NotFound, SourceNotFound, InputUnavailable, UnexpectedRow, UnknownEvent(Str), InvalidMigration]
 	Message : { role : Str, content : Str }
 	SessionInfo : { id : Str, kind : Str, title : Str, auto_title : Str, created_at : Str, updated_at : Str, deleted_at : Str, summary : Str }
 	SessionCursor : { activity : Str, id : Str }
@@ -27,7 +27,7 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 
 	open! : Str => Try(Storage, Error)
 	open! = |directory| {
-		db = Sqlite.open!("${directory}/sessions.sqlite3").map_err(|error| DatabaseFailed(error))?
+		db = Sqlite.open!("${directory}/sessions.sqlite3").map_err(|SqliteError(info)| DatabaseFailed(info))?
 		match initialize!(db) {
 			Ok({}) => Ok(Storage.{ db, directory })
 			Err(error) => {
@@ -381,9 +381,9 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 		UnexpectedRow => "Unexpected SQLite row"
 		UnknownEvent(kind) => "Unexpected turn event: ${kind}"
 		InvalidMigration => "Could not migrate existing session data"
-		DatabaseFailed(InvalidConnection) => "Invalid SQLite connection"
-		DatabaseFailed(InvalidStatement) => "Invalid SQLite statement"
-		DatabaseFailed(SqliteError({ code, detail })) => "SQLite ${Str.inspect(code)}: ${detail}"
+		InvalidConnection => "Invalid SQLite connection"
+		InvalidStatement => "Invalid SQLite statement"
+		DatabaseFailed({ code, detail }) => "SQLite ${Str.inspect(code)}: ${detail}"
 	}
 }
 
@@ -614,9 +614,9 @@ routing_candidates_sql = Str.join_with(
 
 initialize! : Sqlite.Connection => Try({}, Storage.Error)
 initialize! = |db| {
-	Sqlite.enable_wal!(db).map_err(|error| DatabaseFailed(error))?
+	Sqlite.enable_wal!(db).map_err(connection_error)?
 	# Table rebuilds must not invalidate incoming references mid-migration.
-	Sqlite.exec!(db, "PRAGMA foreign_keys = OFF;").map_err(|error| DatabaseFailed(error))?
+	exec!(db, "PRAGMA foreign_keys = OFF;")?
 	transaction!(
 		db,
 		|| {
@@ -624,48 +624,48 @@ initialize! = |db| {
 			# TODO: This migration bit ai wrote is cursed, refactor it to a real migration system
 
 			if !legacy.is_empty() {
-				Sqlite.exec!(db, "ALTER TABLE sessions RENAME TO worker_sessions; ALTER TABLE session_events RENAME TO worker_session_events;").map_err(|error| DatabaseFailed(error))?
+				exec!(db, "ALTER TABLE sessions RENAME TO worker_sessions; ALTER TABLE session_events RENAME TO worker_session_events;")?
 			}
 			legacy_chat = query!(db, "SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'chat_messages'", [])?
 			if !legacy_chat.is_empty() {
-				Sqlite.exec!(db, "ALTER TABLE chat_messages RENAME TO chat_events").map_err(|error| DatabaseFailed(error))?
+				exec!(db, "ALTER TABLE chat_messages RENAME TO chat_events")?
 			}
-			Sqlite.exec!(db, schema).map_err(|error| DatabaseFailed(error))?
+			exec!(db, schema)?
 			legacy_payload = query!(db, "SELECT name FROM pragma_table_info('worker_session_events') WHERE name = 'payload'", [])?
 			if !legacy_payload.is_empty() {
 				migrate_event_columns!(db)?
 			}
 			turn_column = query!(db, "SELECT name FROM pragma_table_info('worker_session_events') WHERE name = 'turn_id'", [])?
 			if turn_column.is_empty() {
-				Sqlite.exec!(db, "ALTER TABLE worker_session_events ADD COLUMN turn_id INTEGER REFERENCES worker_session_events(event_id)").map_err(|error| DatabaseFailed(error))?
+				exec!(db, "ALTER TABLE worker_session_events ADD COLUMN turn_id INTEGER REFERENCES worker_session_events(event_id)")?
 			}
 			old_outcomes = query!(db, "SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'worker_outcomes'", [])?
 			if !old_outcomes.is_empty() {
 				check_references!(db)?
-				Sqlite.exec!(db, migrate_outcomes).map_err(|error| DatabaseFailed(error))?
+				exec!(db, migrate_outcomes)?
 			}
 			source_column = query!(db, "SELECT name FROM pragma_table_info('worker_session_events') WHERE name = 'source_chat_event_id'", [])?
 			if source_column.is_empty() {
-				Sqlite.exec!(db, "ALTER TABLE worker_session_events ADD COLUMN source_chat_event_id INTEGER REFERENCES chat_events(id)").map_err(|error| DatabaseFailed(error))?
+				exec!(db, "ALTER TABLE worker_session_events ADD COLUMN source_chat_event_id INTEGER REFERENCES chat_events(id)")?
 			}
 			routed_column = query!(db, "SELECT name FROM pragma_table_info('chat_events') WHERE name = 'routed'", [])?
 			if routed_column.is_empty() {
-				Sqlite.exec!(db, "ALTER TABLE chat_events ADD COLUMN routed INTEGER NOT NULL DEFAULT 0 CHECK (routed IN (0, 1))").map_err(|error| DatabaseFailed(error))?
+				exec!(db, "ALTER TABLE chat_events ADD COLUMN routed INTEGER NOT NULL DEFAULT 0 CHECK (routed IN (0, 1))")?
 			}
 			old_routes = query!(db, "SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'router_events'", [])?
 			if !old_routes.is_empty() {
 				check_references!(db)?
-				Sqlite.exec!(db, "UPDATE chat_events SET routed = 1 WHERE id IN (SELECT source_chat_message_id FROM router_events)").map_err(|error| DatabaseFailed(error))?
+				exec!(db, "UPDATE chat_events SET routed = 1 WHERE id IN (SELECT source_chat_message_id FROM router_events)")?
 				old_route_column = query!(db, "SELECT name FROM pragma_table_info('worker_session_events') WHERE name = 'router_event_id'", [])?
 				if !old_route_column.is_empty() {
-					Sqlite.exec!(db, "UPDATE worker_session_events SET source_chat_event_id = (SELECT source_chat_message_id FROM router_events WHERE id = router_event_id) WHERE router_event_id IS NOT NULL; ALTER TABLE worker_session_events DROP COLUMN router_event_id;").map_err(|error| DatabaseFailed(error))?
+					exec!(db, "UPDATE worker_session_events SET source_chat_event_id = (SELECT source_chat_message_id FROM router_events WHERE id = router_event_id) WHERE router_event_id IS NOT NULL; ALTER TABLE worker_session_events DROP COLUMN router_event_id;")?
 				}
-				Sqlite.exec!(db, "DROP TABLE router_events").map_err(|error| DatabaseFailed(error))?
+				exec!(db, "DROP TABLE router_events")?
 				check_references!(db)?
 			}
 			old_turns = query!(db, "SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'worker_turns'", [])?
 			if !old_turns.is_empty() {
-				Sqlite.exec!(db, migrate_turns).map_err(|error| DatabaseFailed(error))?
+				exec!(db, migrate_turns)?
 				check_references!(db)?
 			}
 			metadata_columns = query!(db, "SELECT name FROM pragma_table_info('worker_sessions')", [])?
@@ -714,10 +714,10 @@ initialize! = |db| {
 			}
 			migrate_input_parents!(db, worker_columns)?
 			migrate_timestamps!(db)?
-			Sqlite.exec!(db, event_indexes).map_err(|error| DatabaseFailed(error))
+			exec!(db, event_indexes)
 		},
 	)?
-	Sqlite.exec!(db, "PRAGMA foreign_keys = ON").map_err(|error| DatabaseFailed(error))?
+	exec!(db, "PRAGMA foreign_keys = ON")?
 	Ok({})
 }
 
@@ -805,7 +805,7 @@ LegacyEvent : { type ?: Str, role ?: Str, content ?: Str, output ?: Str, name ?:
 migrate_event_columns! : Sqlite.Connection => Try({}, Storage.Error)
 migrate_event_columns! = |db| {
 	for definition in ["kind TEXT NOT NULL DEFAULT 'user'", "content TEXT", "tool TEXT", "call_id TEXT", "arguments TEXT"] {
-		Sqlite.exec!(db, "ALTER TABLE worker_session_events ADD COLUMN ${definition}").map_err(|error| DatabaseFailed(error))?
+		exec!(db, "ALTER TABLE worker_session_events ADD COLUMN ${definition}")?
 	}
 	rows = query_rows!(
 		db,
@@ -845,7 +845,7 @@ migrate_event_columns! = |db| {
 			}
 		}
 	}
-	Sqlite.exec!(db, "ALTER TABLE worker_session_events DROP COLUMN payload").map_err(|error| DatabaseFailed(error))
+	exec!(db, "ALTER TABLE worker_session_events DROP COLUMN payload")
 }
 
 migrate_turns : Str
@@ -905,21 +905,33 @@ schema = Str.join_with(
 	"\n",
 )
 
+connection_error : Sqlite.ConnectionError -> Storage.Error
+connection_error = |error| match error {
+	InvalidConnection => InvalidConnection
+	SqliteError(info) => DatabaseFailed(info)
+}
+
+statement_error : Sqlite.StatementError -> Storage.Error
+statement_error = |error| match error {
+	InvalidStatement => InvalidStatement
+	SqliteError(info) => DatabaseFailed(info)
+}
+
+exec! : Sqlite.Connection, Str => Try({}, Storage.Error)
+exec! = |db, sql| Sqlite.exec!(db, sql).map_err(connection_error)
+
 # BEGIN may yield while waiting for a writer lock. Once it succeeds, the body must use only non-yielding SQLite effects.
 transaction! : Sqlite.Connection, (() => Try(a, Storage.Error)) => Try(a, Storage.Error)
 transaction! = |db, action!| {
-	Sqlite.begin_immediate!(db).map_err(|error| DatabaseFailed(error))?
+	Sqlite.begin_immediate!(db).map_err(connection_error)?
 	result = match action!() {
-		Ok(value) => match Sqlite.exec!(db, "COMMIT") {
-			Ok({}) => Ok(value)
-			Err(error) => Err(DatabaseFailed(error))
-		}
+		Ok(value) => exec!(db, "COMMIT").map_ok(|_| value)
 		Err(error) => Err(error)
 	}
 	match result {
 		Ok(value) => Ok(value)
 		Err(error) => {
-			Sqlite.exec!(db, "ROLLBACK").map_err(|rollback| DatabaseFailed(rollback))?
+			exec!(db, "ROLLBACK")?
 			Err(error)
 		}
 	}
@@ -927,12 +939,12 @@ transaction! = |db, action!| {
 
 with_statement! : Sqlite.Connection, Str, List(Str), (Sqlite.Statement => Try(a, Storage.Error)) => Try(a, Storage.Error)
 with_statement! = |db, sql, params, action!| {
-	statement = Sqlite.prepare!(db, sql).map_err(|error| DatabaseFailed(error))?
+	statement = Sqlite.prepare!(db, sql).map_err(connection_error)?
 	result = use_statement!(statement, params, action!)
 	finalized = Sqlite.finalize!(statement)
 	match result {
 		Ok(value) => {
-			finalized.map_err(|error| DatabaseFailed(error))?
+			finalized.map_err(statement_error)?
 			Ok(value)
 		}
 		Err(error) => Err(error)
@@ -943,7 +955,7 @@ use_statement! : Sqlite.Statement, List(Str), (Sqlite.Statement => Try(a, Storag
 use_statement! = |statement, params, action!| {
 	var $index = 1
 	for param in params {
-		Sqlite.bind_text!(statement, $index, param).map_err(|error| DatabaseFailed(error))?
+		Sqlite.bind_text!(statement, $index, param).map_err(statement_error)?
 		$index = $index + 1
 	}
 	action!(statement)
@@ -955,7 +967,7 @@ execute! = |db, sql, params| with_statement!(
 	sql,
 	params,
 	|statement| {
-		step = Sqlite.step!(statement).map_err(|error| DatabaseFailed(error))?
+		step = Sqlite.step!(statement).map_err(statement_error)?
 		match step {
 			Done => Ok({})
 			Row => Err(UnexpectedRow)
@@ -970,7 +982,7 @@ query_rows! : Sqlite.Connection, Str, List(Str), (Sqlite.Statement => Try(a, Sto
 query_rows! = |db, sql, params, read_row!| with_statement!(db, sql, params, |statement| rows!(statement, read_row!, []))
 
 column! : Sqlite.Statement, I32 => Try(Str, Storage.Error)
-column! = |statement, index| Sqlite.column_text!(statement, index).map_err(|error| DatabaseFailed(error))
+column! = |statement, index| Sqlite.column_text!(statement, index).map_err(statement_error)
 
 insert_id! : Sqlite.Connection, Str, List(Str) => Try(Str, Storage.Error)
 insert_id! = |db, sql, params| match query!(db, sql, params)? {
@@ -980,7 +992,7 @@ insert_id! = |db, sql, params| match query!(db, sql, params)? {
 
 rows! : Sqlite.Statement, (Sqlite.Statement => Try(a, Storage.Error)), List(a) => Try(List(a), Storage.Error)
 rows! = |statement, read_row!, rows| {
-	step = Sqlite.step!(statement).map_err(|error| DatabaseFailed(error))?
+	step = Sqlite.step!(statement).map_err(statement_error)?
 	match step {
 		Done => Ok(rows)
 		Row => {

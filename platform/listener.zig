@@ -149,21 +149,24 @@ fn ownedConnection(stream: net.Stream, cb: Callback) void {
     defer h.abi.decrefErasedCallable(cb, &h.host);
     connection(stream, cb);
 }
-fn listen(addr: []const u8, cb: Callback) !void {
-    const ip = try net.IpAddress.parseLiteral(addr);
-    // Only bind/listen is synchronous. This std.Io facade cannot start threads.
-    var server = try ip.listen(
-        std.Io.Threaded.global_single_threaded.io(),
-        .{ .reuse_address = true },
-    );
-    errdefer server.deinit(h.io);
-    try task.jobs.submit(.foreground, serve, .{ server, cb });
-}
 export fn roc_http_listen(address: h.Str, callback: Callback) T {
     defer address.decref(&h.host);
-    listen(address.asSlice(), callback) catch |e| {
+    const ip = net.IpAddress.parseLiteral(address.asSlice()) catch |e| {
         h.abi.decrefErasedCallable(callback, &h.host);
-        return h.fail(T, h.str(@errorName(e)));
+        return h.fail(T, .{ .tag = .InvalidAddress, .payload = .{ .invalid_address = h.str(@errorName(e)) } });
+    };
+    // Only bind/listen is synchronous. This std.Io facade cannot start threads.
+    var server = ip.listen(
+        std.Io.Threaded.global_single_threaded.io(),
+        .{ .reuse_address = true },
+    ) catch |e| {
+        h.abi.decrefErasedCallable(callback, &h.host);
+        return h.fail(T, .{ .tag = .BindFailed, .payload = .{ .bind_failed = h.str(@errorName(e)) } });
+    };
+    task.jobs.submit(.foreground, serve, .{ server, callback }) catch |e| {
+        server.deinit(h.io);
+        h.abi.decrefErasedCallable(callback, &h.host);
+        return h.fail(T, .{ .tag = .SchedulingFailed, .payload = .{ .scheduling_failed = h.str(@errorName(e)) } });
     };
     return h.ok(T, .{});
 }

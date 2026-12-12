@@ -104,7 +104,11 @@ fn send(req: *const Request) !T {
     const rc = try transfer(e);
     if (rc == c.CURLE_OPERATION_TIMEDOUT) return error.Timeout;
     if (rc != c.CURLE_OK) {
-        return h.fail(T, h.str(std.mem.span(c.curl_easy_strerror(rc))));
+        const detail = h.str(std.mem.span(c.curl_easy_strerror(rc)));
+        return h.fail(T, switch (rc) {
+            c.CURLE_URL_MALFORMAT, c.CURLE_UNSUPPORTED_PROTOCOL => .{ .tag = .InvalidRequest, .payload = .{ .invalid_request = detail } },
+            else => .{ .tag = .TransportFailed, .payload = .{ .transport_failed = detail } },
+        });
     }
     var status: c_long = 0;
     const info = c.curl_easy_getinfo(e, c.CURLINFO_RESPONSE_CODE, &status);
@@ -117,7 +121,7 @@ fn send(req: *const Request) !T {
         hdr = c.curl_easy_nextheader(e, c.CURLH_HEADER, -1, hdr);
     }) {
         const value = std.mem.span(hdr.*.value);
-        if (!std.unicode.utf8ValidateSlice(value)) return error.InvalidHeader;
+        if (!std.unicode.utf8ValidateSlice(value)) return error.InvalidResponseHeader;
         const name = try std.ascii.allocLowerString(
             h.A,
             std.mem.span(hdr.*.name),
@@ -140,5 +144,10 @@ fn send(req: *const Request) !T {
 }
 export fn roc_http_send(req: Request) T {
     defer req.decref(&h.host);
-    return send(&req) catch |e| h.fail(T, h.str(@errorName(e)));
+    return send(&req) catch |e| h.fail(T, switch (e) {
+        error.Timeout => .{ .tag = .Timeout, .payload = undefined },
+        error.InvalidTimeout, error.InvalidMethod, error.InvalidHeader, error.EmbeddedNul => .{ .tag = .InvalidRequest, .payload = .{ .invalid_request = h.str(@errorName(e)) } },
+        error.InvalidResponseHeader => .{ .tag = .InvalidResponse, .payload = .{ .invalid_response = h.str(@errorName(e)) } },
+        else => .{ .tag = .TransportFailed, .payload = .{ .transport_failed = h.str(@errorName(e)) } },
+    });
 }

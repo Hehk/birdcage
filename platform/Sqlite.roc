@@ -2,17 +2,19 @@ Sqlite := [].{
 	Connection : U64
 	Statement : U64
 	Step : [Row, Done]
-	Error : [InvalidConnection, InvalidStatement, SqliteError({ code : I32, detail : Str })]
+	Failure : { code : I32, detail : Str }
+	ConnectionError : [InvalidConnection, SqliteError(Failure)]
+	StatementError : [InvalidStatement, SqliteError(Failure)]
 
-	version! : () => Try(Str, [DatabaseFailed(Str)])
-	open! : Str => Try(Connection, Error)
-	begin_immediate! : Connection => Try({}, Error)
-	enable_wal! : Connection => Try({}, Error)
-	exec! : Connection, Str => Try({}, Error)
-	close! : Connection => Try({}, Error)
-	prepare! : Connection, Str => Try(Statement, Error)
-	bind_text! : Statement, I32, Str => Try({}, Error)
-	step! : Statement => Try(Step, Error)
-	column_text! : Statement, I32 => Try(Str, Error)
-	finalize! : Statement => Try({}, Error)
+	version! : () => Str
+	open! : Str => Try(Connection, [SqliteError(Failure)])
+	begin_immediate! : Connection => Try({}, ConnectionError)
+	enable_wal! : Connection => Try({}, ConnectionError)
+	exec! : Connection, Str => Try({}, ConnectionError)
+	close! : Connection => Try({}, ConnectionError)
+	prepare! : Connection, Str => Try(Statement, ConnectionError)
+	bind_text! : Statement, I32, Str => Try({}, StatementError)
+	step! : Statement => Try(Step, StatementError)
+	column_text! : Statement, I32 => Try(Str, StatementError)
+	finalize! : Statement => Try({}, StatementError)
 }
