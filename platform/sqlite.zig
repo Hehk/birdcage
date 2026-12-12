@@ -4,6 +4,7 @@ const abi = h.abi;
 const c = @import("native");
 const Unit = abi.SqliteCloseResult;
 const Id = abi.SqliteOpenResult;
+const Value = abi.SqliteRowOk;
 const Stmt = struct { ptr: *c.sqlite3_stmt, row: bool = false };
 // A BUSY retry yields without a transaction. Other tasks can use the
 // connection, but cannot close it while a retry holds its pointer.
@@ -17,14 +18,14 @@ fn insert(map: anytype, value: anytype) u64 {
     map.put(h.A, id, value) catch @panic("out of memory");
     return id;
 }
-fn invalid(comptime T: type, comptime tag: abi.SqliteBind_textErrTag) T {
-    return h.fail(T, abi.SqliteBind_textErr{
+fn invalid(comptime T: type, comptime tag: abi.SqliteBindErrTag) T {
+    return h.fail(T, abi.SqliteBindErr{
         .tag = tag,
         .payload = undefined,
     });
 }
 fn failure(comptime T: type, code: c_int, msg: []const u8) T {
-    return h.fail(T, abi.SqliteBind_textErr{
+    return h.fail(T, abi.SqliteBindErr{
         .tag = .SqliteError,
         .payload = .{ .sqlite_error = .{ .code = code, .detail = h.str(msg) } },
     });
@@ -123,19 +124,24 @@ export fn roc_sqlite_prepare(id: u64, sql: h.Str) abi.SqlitePrepareResult {
     }
     return h.ok(T, insert(&statements, Stmt{ .ptr = stmt.? }));
 }
-export fn roc_sqlite_bind_text(id: u64, index: i32, text: h.Str) Unit {
-    defer text.decref(&h.host);
-    const stmt = statements.get(id) orelse
-        return invalid(Unit, .InvalidStatement);
-    const s = text.asSlice();
-    return unit(c.sqlite3_bind_text64(
-        stmt.ptr,
-        index,
-        s.ptr,
-        s.len,
-        @ptrFromInt(std.math.maxInt(usize)),
-        c.SQLITE_UTF8,
-    ));
+export fn roc_sqlite_bind(id: u64, index: i32, value: Value) Unit {
+    defer value.decref(&h.host);
+    const stmt = statements.get(id) orelse return invalid(Unit, .InvalidStatement);
+    const transient: c.sqlite3_destructor_type = @ptrFromInt(std.math.maxInt(usize));
+    return unit(switch (value.tag) {
+        .Null => c.sqlite3_bind_null(stmt.ptr, index),
+        .Integer => c.sqlite3_bind_int64(stmt.ptr, index, value.payload.integer),
+        .Real => c.sqlite3_bind_double(stmt.ptr, index, value.payload.real),
+        .Text => blk: {
+            const s = value.payload.text.asSlice();
+            break :blk c.sqlite3_bind_text64(stmt.ptr, index, s.ptr, s.len, transient, c.SQLITE_UTF8);
+        },
+        .Blob => blk: {
+            const b = value.payload.blob.items();
+            if (b.len == 0) break :blk c.sqlite3_bind_zeroblob(stmt.ptr, index, 0);
+            break :blk c.sqlite3_bind_blob64(stmt.ptr, index, b.ptr, b.len, transient);
+        },
+    });
 }
 export fn roc_sqlite_step(id: u64) abi.SqliteStepResult {
     const T = abi.SqliteStepResult;
@@ -147,6 +153,41 @@ export fn roc_sqlite_step(id: u64) abi.SqliteStepResult {
         c.SQLITE_DONE => h.ok(T, .done),
         else => failure(T, rc, std.mem.span(c.sqlite3_errmsg(c.sqlite3_db_handle(stmt.ptr)))),
     };
+}
+export fn roc_sqlite_row(id: u64) abi.SqliteRowResult {
+    const T = abi.SqliteRowResult;
+    const stmt = statements.get(id) orelse return invalid(T, .InvalidStatement);
+    if (!stmt.row) return status(T, c.SQLITE_MISUSE);
+    const row = abi.RocList(Value).allocate(@intCast(c.sqlite3_column_count(stmt.ptr)), &h.host);
+    for (row.elements_ptr.?[0..row.length], 0..) |*cell, i| {
+        cell.* = column(stmt.ptr, @intCast(i)) catch |err| {
+            for (row.items()[0..i]) |v| v.decref(&h.host);
+            row.decref(&h.host);
+            return status(T, if (err == error.InvalidUtf8) c.SQLITE_MISMATCH else c.SQLITE_NOMEM);
+        };
+    }
+    return h.ok(T, row);
+}
+fn column(stmt: *c.sqlite3_stmt, index: i32) !Value {
+    return switch (c.sqlite3_column_type(stmt, index)) {
+        c.SQLITE_NULL => .{ .tag = .Null, .payload = undefined },
+        c.SQLITE_INTEGER => .{ .tag = .Integer, .payload = .{ .integer = c.sqlite3_column_int64(stmt, index) } },
+        c.SQLITE_FLOAT => .{ .tag = .Real, .payload = .{ .real = c.sqlite3_column_double(stmt, index) } },
+        c.SQLITE_TEXT => .{ .tag = .Text, .payload = .{ .text = try textColumn(stmt, index) } },
+        c.SQLITE_BLOB => blk: {
+            const ptr = c.sqlite3_column_blob(stmt, index);
+            const len: usize = @intCast(c.sqlite3_column_bytes(stmt, index));
+            const bytes: []const u8 = if (len == 0) "" else @as([*]const u8, @ptrCast(ptr orelse return error.OutOfMemory))[0..len];
+            break :blk .{ .tag = .Blob, .payload = .{ .blob = h.Bytes.fromSlice(bytes, &h.host) } };
+        },
+        else => unreachable,
+    };
+}
+fn textColumn(stmt: *c.sqlite3_stmt, index: i32) !h.Str {
+    const ptr = c.sqlite3_column_text(stmt, index) orelse return error.OutOfMemory;
+    const s = ptr[0..@intCast(c.sqlite3_column_bytes(stmt, index))];
+    if (!std.unicode.utf8ValidateSlice(s)) return error.InvalidUtf8;
+    return h.str(s);
 }
 export fn roc_sqlite_column_text(
     id: u64,
@@ -161,11 +202,9 @@ export fn roc_sqlite_column_text(
     if (c.sqlite3_column_type(stmt.ptr, index) == c.SQLITE_NULL) {
         return status(T, c.SQLITE_MISMATCH);
     }
-    const ptr = c.sqlite3_column_text(stmt.ptr, index) orelse
-        return status(T, c.SQLITE_NOMEM);
-    const s = ptr[0..@intCast(c.sqlite3_column_bytes(stmt.ptr, index))];
-    if (!std.unicode.utf8ValidateSlice(s)) return status(T, c.SQLITE_MISMATCH);
-    return h.ok(T, h.str(s));
+    const text = textColumn(stmt.ptr, index) catch |err|
+        return status(T, if (err == error.InvalidUtf8) c.SQLITE_MISMATCH else c.SQLITE_NOMEM);
+    return h.ok(T, text);
 }
 export fn roc_sqlite_finalize(id: u64) Unit {
     const stmt = statements.get(id) orelse
