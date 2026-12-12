@@ -16,6 +16,17 @@ main! = |_args| {
 	}
 
 	Cmd.call!(".tools/roc/roc", ["scripts/migration.roc", "generate"])?
+
+	if stale!("build/sqlc-gen-roc", common.append("scripts/sqlc_gen_roc.roc"))? {
+		Cmd.call!(".tools/roc/roc", ["build", "--output=build/sqlc-gen-roc", "scripts/sqlc_gen_roc.roc"])?
+	}
+	Cmd.call!(".tools/sqlc", ["generate"])?
+	generated = Path.read_utf8!("build/Queries.roc")?
+	formatted = Cmd.new(".tools/roc/roc").args(["fmt", "--stdin"]).stdin(Bytes(generated.to_utf8())).capture!()?
+	if !Path.exists!("src/core/Queries.roc")? or Path.read_utf8!("src/core/Queries.roc")? != formatted {
+		Path.write_utf8!("src/core/Queries.roc", formatted)?
+	}
+
 	inputs = common.concat(webserver_platform).concat(sources!("platform/repl")?).concat(sources!("src")?).concat(sources!("migrations")?)
 	if stale!("build/libserver.a", inputs)? {
 		Stdout.line!("Compiling webserver")?
