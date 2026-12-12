@@ -162,7 +162,7 @@ continue_session_message = |id, error| match error {
 
 	ReadSessionFailed(NotFound) => "Session not found: ${id}"
 	ReadSessionFailed(storage) => "Could not read session ${id}: ${Storage.error_message(storage)}"
-	CreateWorkspaceFailed(io) => "Could not create workspace for session ${id}: ${io.detail}"
+	CreateWorkspaceFailed(io) => "Could not create workspace for session ${id}: ${Str.inspect(io)}"
 }
 
 State : AgentTurn.State

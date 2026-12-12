@@ -44,12 +44,12 @@ fn checked(err: *c_int, n: anytype) !@TypeOf(n) {
     }
     return n;
 }
-fn kindOrIo(comptime Kind: type, comptime tag: anytype) Kind {
-    return if (@hasField(Kind, @tagName(tag))) tag else .io_failure;
+fn tagOrIo(comptime Tag: type, comptime tag: anytype) Tag {
+    return if (@hasField(Tag, @tagName(tag))) tag else .IoFailure;
 }
 fn failed(comptime T: type, err: *c_int, e: anyerror) T {
     const code = if (e == error.Syscall) err.* else 0;
-    const Kind = @FieldType(h.Error(T), "kind");
+    const Tag = @FieldType(h.Error(T), "tag");
     const reason = switch (code) {
         c.ENOENT => error.FileNotFound,
         c.EACCES, c.EPERM => error.AccessDenied,
@@ -58,29 +58,21 @@ fn failed(comptime T: type, err: *c_int, e: anyerror) T {
         c.EWOULDBLOCK => error.WouldBlock,
         else => e,
     };
-    const kind: Kind = switch (reason) {
-        error.AccessDenied, error.PermissionDenied => .permission_denied,
-        error.FileNotFound => kindOrIo(Kind, .not_found),
-        error.PathAlreadyExists => kindOrIo(Kind, .already_exists),
-        error.WouldBlock => kindOrIo(Kind, .already_locked),
-        error.BadPathName, error.EmbeddedNul => kindOrIo(Kind, .invalid_input),
-        error.InvalidUtf8 => kindOrIo(Kind, .invalid_utf8),
-        error.InvalidLength => kindOrIo(Kind, .invalid_length),
-        error.NotRegularFile => kindOrIo(Kind, .not_regular_file),
-        error.FileTooBig, error.StreamTooLong => kindOrIo(Kind, .file_too_big),
-        else => .io_failure,
+    const tag: Tag = switch (reason) {
+        error.AccessDenied, error.PermissionDenied => .PermissionDenied,
+        error.FileNotFound => tagOrIo(Tag, .NotFound),
+        error.PathAlreadyExists => tagOrIo(Tag, .AlreadyExists),
+        error.WouldBlock => tagOrIo(Tag, .AlreadyLocked),
+        error.BadPathName, error.EmbeddedNul => tagOrIo(Tag, .InvalidInput),
+        error.InvalidUtf8 => tagOrIo(Tag, .InvalidUtf8),
+        error.InvalidLength => tagOrIo(Tag, .InvalidLength),
+        error.NotRegularFile => tagOrIo(Tag, .NotRegularFile),
+        error.FileTooBig, error.StreamTooLong => tagOrIo(Tag, .FileTooBig),
+        else => .IoFailure,
     };
-    return h.fail(T, .{
-        .kind = kind,
-        .os_code = if (code != 0)
-            .{ .tag = .OsCode, .payload = .{ .os_code = code } }
-        else
-            .{ .tag = .NoOsCode, .payload = .{ .no_os_code = .{} } },
-        .detail = h.str(if (code != 0)
-            std.mem.span(c.strerror(code))
-        else
-            @errorName(e)),
-    });
+    if (tag != .IoFailure) return h.fail(T, .{ .tag = tag, .payload = undefined });
+    const detail = if (code != 0) std.mem.span(c.strerror(code)) else @errorName(e);
+    return h.fail(T, .{ .tag = .IoFailure, .payload = .{ .io_failure = h.str(detail) } });
 }
 fn open(
     err: *c_int,

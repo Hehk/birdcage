@@ -9,12 +9,9 @@ Core := [].{
 	open_storage! : Str => Try(Storage, Str)
 	open_storage! = |sessions_directory| Session.open_storage!(sessions_directory).map_err(
 		|error| match error {
-
-			CreateStorageDirectoryFailed(io) => "Could not create session storage directory: ${io.detail}"
-			LockStorageFailed({ directory, error: lock_error }) => match lock_error.kind {
-				AlreadyLocked => "Another Birdcage server owns the state directory: ${directory}"
-				_ => "Could not lock state directory ${directory}: ${lock_error.detail}"
-			}
+			CreateStorageDirectoryFailed(io) => "Could not create session storage directory: ${Str.inspect(io)}"
+			LockStorageFailed({ directory, error: AlreadyLocked }) => "Another Birdcage server owns the state directory: ${directory}"
+			LockStorageFailed({ directory, error: lock_error }) => "Could not lock state directory ${directory}: ${Str.inspect(lock_error)}"
 			OpenStorageFailed(storage) => "Could not open session storage: ${Storage.error_message(storage)}"
 		},
 	)

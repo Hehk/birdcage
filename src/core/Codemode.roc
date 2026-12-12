@@ -112,12 +112,12 @@ Codemode := { agent : [Worker(Str, (Str => Try({}, Str))), Router(Str, (Str => T
 		}
 		hash = Hash.sha256!(source.to_utf8())
 		directory = "${session_paths(runtime).codemode}/${event_id}-${hash}"
-		File.create_dir_all_synced!(directory).map_err(|e| "Create codemode directory: ${e.detail}")?
+		File.create_dir_all_synced!(directory).map_err(|e| "Create codemode directory: ${Str.inspect(e)}")?
 		journal = "${directory}/codemode.jsonl"
 		artifact = "${directory}/codemode.wasm"
 		bundle = match File.read_synced_bytes!(artifact, bundle_limit) {
 			Ok(saved) => saved
-			Err({ kind: NotFound, .. }) => match pin!(
+			Err(NotFound) => match pin!(
 				match agent {
 					Router(_, _) => Router
 					Worker(_, _) => Worker
@@ -130,7 +130,7 @@ Codemode := { agent : [Worker(Str, (Str => Try({}, Str))), Router(Str, (Str => T
 				Err(CompilationFailure(detail)) => return Ok(Err(detail))
 				Err(RunFailure(detail)) => return Err(detail)
 			}
-			Err(error) => return Err("Read Wasm bundle: ${error.detail}")
+			Err(error) => return Err("Read Wasm bundle: ${Str.inspect(error)}")
 		}
 		recorded = load_journal!(journal)?
 		var $index = 0.U64
@@ -193,15 +193,15 @@ write_error = |error| match error {
 load_journal! = |path| {
 	bytes = match File.read_synced_bytes!(path, journal_limit) {
 		Ok(saved) => saved
-		Err({ kind: NotFound, .. }) => {
+		Err(NotFound) => {
 			_ = append_file!(path, "")?
 			[]
 		}
-		Err(error) => return Err("Read journal: ${error.detail}")
+		Err(error) => return Err("Read journal: ${Str.inspect(error)}")
 	}
 	{ retained, recorded } = recover_history(bytes)?
 	if retained < bytes.len() {
-		_ = File.shrink_synced!(path, retained).map_err(|error| "Trim journal tail: ${error.detail}")?
+		_ = File.shrink_synced!(path, retained).map_err(|error| "Trim journal tail: ${Str.inspect(error)}")?
 	}
 	Ok(recorded)
 }
@@ -215,23 +215,22 @@ bundle_limit = 1024 * 1024
 pin! : Codemode.Agent, Str, Str, Str => Try(List(U8), Codemode.RunError)
 pin! = |agent, artifact, journal, source| {
 	match File.read_synced_bytes!(journal, journal_limit) {
-		Err({ kind: NotFound, .. }) => {
+		Err(NotFound) => {
 			bundle = Codemode.compile!(agent, source).map_err(
 				|error| match error {
 					CompilationFailure(detail) => CompilationFailure(detail)
 					CompilerUnavailable(detail) => RunFailure(detail)
 				},
 			)?
-			_ = File.create_synced!(artifact, bundle).map_err(|error| RunFailure("Pin Wasm bundle: ${error.detail}"))?
+			_ = File.create_synced!(artifact, bundle).map_err(|error| RunFailure("Pin Wasm bundle: ${Str.inspect(error)}"))?
 			Ok(bundle)
 		}
 		Ok(_) => Err(RunFailure("Journal exists without its Wasm bundle"))
-		Err(error) => Err(RunFailure("Read journal: ${error.detail}"))
+		Err(error) => Err(RunFailure("Read journal: ${Str.inspect(error)}"))
 	}
 }
 
-io_error : File.Failure(kind) -> Codemode.CompileError
-io_error = |e| CompilerUnavailable(e.detail)
+io_error = |error| CompilerUnavailable(Str.inspect(error))
 
 app_source : Str -> Str
 app_source = |body| {
@@ -270,7 +269,7 @@ build! = |agent, source, dir, deadline| {
 	}
 	bytes = match File.read_bytes!("${dir}/guest.wasm", bundle_limit) {
 		Ok(bundle) => bundle
-		Err({ kind: FileTooBig, .. }) => return Err(CompilationFailure("Compiled bundle too large"))
+		Err(FileTooBig) => return Err(CompilationFailure("Compiled bundle too large"))
 		Err(e) => return Err(io_error(e))
 	}
 	if bytes.take_first(8) != [0, 97, 115, 109, 1, 0, 0, 0] {
@@ -304,7 +303,7 @@ command! = |dir, deadline, argv| {
 }
 
 append_file! = |path, line| {
-	File.append_synced!(path, line, journal_limit).map_err(|error| "Append journal: ${error.detail}")
+	File.append_synced!(path, line, journal_limit).map_err(|error| "Append journal: ${Str.inspect(error)}")
 }
 
 resolve! = |raw, recorded, path, runtime| match recorded {
