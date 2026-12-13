@@ -5,11 +5,11 @@ import Migrations
 
 Session := [].{
 
-	Paths : { workspace : Str, directory : Str }
+	Paths : { workspace : Str, repl : Str }
 	paths : Storage, Str -> Paths
 	paths = |storage, id| {
 		directory = "${storage.sessions_directory()}/${id}"
-		{ workspace: "${directory}/workspace", directory }
+		{ workspace: "${directory}/workspace", repl: "${directory}/repl" }
 	}
 
 	is_session_id : Str -> Bool

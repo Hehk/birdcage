@@ -22,7 +22,7 @@ AgentTurn := [].{
 	run_tool! : Repl, Call => Try(Str, Str)
 	run_tool! = |runtime, call| {
 		result = match repl_source(call.arguments) {
-			Ok(source) => runtime.run!({ name: call.name, event_id: call.event_id }, source)?
+			Ok(source) => runtime.run!(call.event_id, source)?
 			Err(detail) => Err(detail)
 		}
 		match result {
@@ -33,15 +33,14 @@ AgentTurn := [].{
 
 	with_output = |state, call, output| { ..state, input: state.input.append(OpenAI.tool_output(call.call_id, output)) }
 
-	batch : State, List(OpenAI.Reply), [Live, Replay] -> Try(State, Str)
-	batch = |state, replies, origin| {
+	batch : State, List(OpenAI.Reply) -> Try(State, Str)
+	batch = |state, replies| {
 		var $calls = []
 		var $texts = []
 		for item in replies {
 			match item {
 				ToolCall(call) => {
-					known_tool = call.name == "repl" or (origin == Replay and call.name == "codemode")
-					if !known_tool or call.call_id.trim().is_empty() or $calls.any(|c| c.call_id == call.call_id) {
+					if call.name != "repl" or call.call_id.trim().is_empty() or $calls.any(|c| c.call_id == call.call_id) {
 						return Err("Invalid tool call")
 					}
 					$calls = $calls.append({ name: call.name, call_id: call.call_id, arguments: call.arguments, event_id: "" })

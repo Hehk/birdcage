@@ -292,7 +292,7 @@ worker_batch = |state, replies| {
 	} else {
 		replies
 	}
-	batch = AgentTurn.batch(state, parts, Live)?
+	batch = AgentTurn.batch(state, parts)?
 	items = parts.map(
 		|reply| match reply {
 			Text(content) => if batch.calls.is_empty() {

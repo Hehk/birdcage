@@ -90,11 +90,11 @@ drive! = |storage, id, message, runtime, model!| {
 				next = match $log {
 					[Response(replies), .. as tail] => {
 						$log = tail
-						AgentTurn.batch(state, replies, Replay).map_err(|e| LeaveTurnOpen(e))?
+						AgentTurn.batch(state, replies).map_err(|e| LeaveTurnOpen(e))?
 					}
 					[] => {
 						replies = model!(state.input).map_err(|e| TurnFailed(OpenAI.error_message(e)))?
-						accepted = AgentTurn.batch(state, replies, Live).map_err(|e| TurnFailed(e))?
+						accepted = AgentTurn.batch(state, replies).map_err(|e| TurnFailed(e))?
 						RouterAgent.record!(storage, id, Response(replies)).map_err(|e| LeaveTurnOpen(Storage.error_message(e)))?
 						accepted
 					}

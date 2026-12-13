@@ -104,21 +104,17 @@ Repl := { agent : [Worker(Str, (Str => Try({}, Str))), Router(Str, (Str => Try({
 	}
 
 	# Replay a synced outcome; retry an effect if it has no synced outcome.
-	run! : Repl, { name : Str, event_id : Str }, Str => Try(Outcome, Str)
-	run! = |runtime, { name, event_id }, source| {
+	run! : Repl, Str, Str => Try(Outcome, Str)
+	run! = |runtime, event_id, source| {
 		Repl.{ agent, .. } = runtime
-		# Interrupted calls must replay from the journal under their original tool name.
-		if name != "repl" and name != "codemode" {
-			return Err("Invalid REPL tool name")
-		}
 		if !event_id.split_on("-").all(|part| (U64.from_str(part) ?? 0) > 0) {
 			return Err("Invalid REPL event ID")
 		}
 		hash = Hash.sha256!(source.to_utf8())
-		directory = "${session_paths(runtime).directory}/${name}/${event_id}-${hash}"
+		directory = "${session_paths(runtime).repl}/${event_id}-${hash}"
 		File.create_dir_all_synced!(directory).map_err(|e| "Create REPL directory: ${Str.inspect(e)}")?
-		journal = "${directory}/${name}.jsonl"
-		artifact = "${directory}/${name}.wasm"
+		journal = "${directory}/repl.jsonl"
+		artifact = "${directory}/repl.wasm"
 		bundle = match File.read_synced_bytes!(artifact, bundle_limit) {
 			Ok(saved) => saved
 			Err(NotFound) => match pin!(
