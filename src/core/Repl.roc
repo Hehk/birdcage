@@ -5,16 +5,16 @@ import pf.Process
 import pf.Sandbox
 import pf.Stderr
 import pf.Wasm
-import "../../codemode-platform/router/main.roc" as router_main : Str
-import "../../codemode-platform/router/Tools.roc" as router_tools : Str
-import "../../codemode-platform/worker/main.roc" as worker_main : Str
-import "../../codemode-platform/worker/Tools.roc" as worker_tools : Str
+import "../../repl-platform/router/main.roc" as router_main : Str
+import "../../repl-platform/router/Tools.roc" as router_tools : Str
+import "../../repl-platform/worker/main.roc" as worker_main : Str
+import "../../repl-platform/worker/Tools.roc" as worker_tools : Str
 import wire.ToolRequest
 import Session
 import Storage
 import Uuid
 
-Codemode := { agent : [Worker(Str, (Str => Try({}, Str))), Router(Str, (Str => Try({}, Str)))], storage : Storage }.{
+Repl := { agent : [Worker(Str, (Str => Try({}, Str))), Router(Str, (Str => Try({}, Str)))], storage : Storage }.{
 	Outcome : Try(Str, Str)
 	RunError : [CompilationFailure(Str), RunFailure(Str)]
 	Agent : [Router, Worker]
@@ -37,9 +37,9 @@ Codemode := { agent : [Worker(Str, (Str => Try({}, Str))), Router(Str, (Str => T
 		result
 	}
 
-	dispatch! : Codemode, ToolRequest.Request => Try(Str, Str)
+	dispatch! : Repl, ToolRequest.Request => Try(Str, Str)
 	dispatch! = |runtime, request| {
-		Codemode.{ storage, agent } = runtime
+		Repl.{ storage, agent } = runtime
 		workspace = session_paths(runtime).workspace
 		router = match agent {
 			Router(source, wake!) => Ok((source, wake!))
@@ -104,17 +104,17 @@ Codemode := { agent : [Worker(Str, (Str => Try({}, Str))), Router(Str, (Str => T
 	}
 
 	# Replay a synced outcome; retry an effect if it has no synced outcome.
-	run! : Codemode, Str, Str => Try(Outcome, Str)
+	run! : Repl, Str, Str => Try(Outcome, Str)
 	run! = |runtime, event_id, source| {
-		Codemode.{ agent, .. } = runtime
+		Repl.{ agent, .. } = runtime
 		if !event_id.split_on("-").all(|part| (U64.from_str(part) ?? 0) > 0) {
-			return Err("Invalid codemode event ID")
+			return Err("Invalid REPL event ID")
 		}
 		hash = Hash.sha256!(source.to_utf8())
-		directory = "${session_paths(runtime).codemode}/${event_id}-${hash}"
-		File.create_dir_all_synced!(directory).map_err(|e| "Create codemode directory: ${Str.inspect(e)}")?
-		journal = "${directory}/codemode.jsonl"
-		artifact = "${directory}/codemode.wasm"
+		directory = "${session_paths(runtime).repl}/${event_id}-${hash}"
+		File.create_dir_all_synced!(directory).map_err(|e| "Create REPL directory: ${Str.inspect(e)}")?
+		journal = "${directory}/repl.jsonl"
+		artifact = "${directory}/repl.wasm"
 		bundle = match File.read_synced_bytes!(artifact, bundle_limit) {
 			Ok(saved) => saved
 			Err(NotFound) => match pin!(
@@ -165,8 +165,8 @@ notify! = |wake!, id| match wake!(id) {
 	Err(detail) => Stderr.line!("Could not wake ${id}: ${detail}")
 }
 
-session_paths : Codemode -> Session.Paths
-session_paths = |Codemode.{ agent, storage }| match agent {
+session_paths : Repl -> Session.Paths
+session_paths = |Repl.{ agent, storage }| match agent {
 	Router(_, _) => Session.paths(storage, Storage.router_session.id)
 	Worker(id, _) => Session.paths(storage, id)
 }
@@ -212,11 +212,11 @@ journal_limit = 8 * 1024 * 1024
 bundle_limit : U64
 bundle_limit = 1024 * 1024
 
-pin! : Codemode.Agent, Str, Str, Str => Try(List(U8), Codemode.RunError)
+pin! : Repl.Agent, Str, Str, Str => Try(List(U8), Repl.RunError)
 pin! = |agent, artifact, journal, source| {
 	match File.read_synced_bytes!(journal, journal_limit) {
 		Err(NotFound) => {
-			bundle = Codemode.compile!(agent, source).map_err(
+			bundle = Repl.compile!(agent, source).map_err(
 				|error| match error {
 					CompilationFailure(detail) => CompilationFailure(detail)
 					CompilerUnavailable(detail) => RunFailure(detail)
@@ -238,19 +238,19 @@ app_source = |body| {
 	"app [main!] { pf: platform \"platform/main.roc\" }\nimport pf.Tools\nmain! = |_input| {\n    ${indented}\n}\n"
 }
 
-build! : Codemode.Agent, Str, Str, U64 => Try(List(U8), Codemode.CompileError)
+build! : Repl.Agent, Str, Str, U64 => Try(List(U8), Repl.CompileError)
 build! = |agent, source, dir, deadline| {
 	(main, tools) = match agent {
 		Router => (router_main, router_tools)
 		Worker => (worker_main, worker_tools)
 	}
 	roc = File.real_path!(".tools/roc/roc").map_err(io_error)?
-	bridge = File.real_path!("build/codemode/wasm-host.o").map_err(io_error)?
+	bridge = File.real_path!("build/repl/wasm-host.o").map_err(io_error)?
 	File.create_dir_all!("${dir}/platform").map_err(io_error)?
 	File.write!("${dir}/platform/main.roc", main.to_utf8()).map_err(io_error)?
 	File.write!("${dir}/platform/Tools.roc", tools.to_utf8()).map_err(io_error)?
-	File.write!("${dir}/codemode.roc", app_source(source).to_utf8()).map_err(io_error)?
-	build = command!(dir, deadline, [roc, "build", "--jobs=1", "--no-cache", "--opt=dev", "--target=wasm32", "--output=script.a", "codemode.roc"])?
+	File.write!("${dir}/repl.roc", app_source(source).to_utf8()).map_err(io_error)?
+	build = command!(dir, deadline, [roc, "build", "--jobs=1", "--no-cache", "--opt=dev", "--target=wasm32", "--output=script.a", "repl.roc"])?
 	match build.status {
 		0 => {}
 		1 | 2 => {
@@ -316,7 +316,7 @@ resolve! = |raw, recorded, path, runtime| match recorded {
 	}
 }
 
-recover_history : List(U8) -> Try({ retained : U64, recorded : List(Codemode.Outcome) }, Str)
+recover_history : List(U8) -> Try({ retained : U64, recorded : List(Repl.Outcome) }, Str)
 recover_history = |bytes| {
 	var $end = bytes.len()
 	while $end > 0 {
@@ -331,7 +331,7 @@ recover_history = |bytes| {
 	Ok({ retained: $end, recorded })
 }
 
-parse_history : Str -> Try(List(Codemode.Outcome), Str)
+parse_history : Str -> Try(List(Repl.Outcome), Str)
 parse_history = |history| {
 	if history.is_empty() {
 		return Ok([])
@@ -354,7 +354,7 @@ parse_history = |history| {
 	Ok($outcomes)
 }
 
-encode_line : Codemode.Outcome -> Str
+encode_line : Repl.Outcome -> Str
 encode_line = |outcome| {
 	row : { v : U8, ok : Bool, text : Str }
 	row = match outcome {

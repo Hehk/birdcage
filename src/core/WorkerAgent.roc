@@ -4,8 +4,8 @@ import AgentTurn
 import OpenAI
 import Session
 import Storage
-import Codemode
-import "../../codemode-platform/worker/Tools.roc" as worker_tools : Str
+import Repl
+import "../../repl-platform/worker/Tools.roc" as worker_tools : Str
 
 WorkerAgent := [].{
 	Effects : {
@@ -17,7 +17,7 @@ WorkerAgent := [].{
 	live : Storage, Str, Str, (Str => Try({}, Str)) -> Effects
 	live = |storage, openai_api_key, session_id, wake_router!| {
 		model: |input| AgentTurn.request!(openai_api_key, worker_tools, input),
-		tool: |call| AgentTurn.run_tool!(Codemode.{ agent: Worker(session_id, wake_router!), storage }, call),
+		tool: |call| AgentTurn.run_tool!(Repl.{ agent: Worker(session_id, wake_router!), storage }, call),
 		initial_metadata: |opening| generate_metadata!(openai_api_key, opening),
 	}
 
