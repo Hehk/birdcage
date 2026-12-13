@@ -3,6 +3,12 @@ default: build
 setup:
     @bash scripts/setup.sh
 
+[positional-arguments]
+ci *args: setup
+    @mkdir -p build
+    @ROC=.tools/roc/roc lib/roc-config/build.sh ci/main.roc build/ci
+    @build/ci "$@"
+
 build: setup
     @.tools/roc/roc scripts/build.roc
 
