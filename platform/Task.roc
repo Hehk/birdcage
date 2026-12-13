@@ -5,6 +5,7 @@ Task := [].{
 	run! = |callback| Task.run_boxed!(Box.box(callback))
 	reserve! : () => Try(U64, ScheduleError)
 	start! : U64, Box(() => {}) => {}
+
 	after! = |prepare!, work!| {
 		slot = Task.reserve!().map_err(|detail| Rejected(detail))?
 		match prepare!() {
@@ -18,7 +19,9 @@ Task := [].{
 			}
 		}
 	}
+
 	exclusive_boxed! : Str, Box(() => {}) => {}
 	exclusive! = |key, work!| Task.exclusive_boxed!(key, Box.box(work!))
+
 	sleep! : U64 => {}
 }
