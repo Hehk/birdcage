@@ -94,7 +94,40 @@ startup_recovery! = |storage, openai_api_key| {
 }
 
 main! : List(Str) => I32
-main! = |_args| {
+main! = |args| match args {
+	[] => serve!()
+	["migrate", "up"] => migrate!(Latest)
+	["migrate", "down", "--to", version] => {
+		target = match U64.from_str(version) {
+			Ok(n) => n
+			Err(_) => {
+				Stderr.line!("Expected a numeric migration version")
+				return 1
+			}
+		}
+		migrate!(DownTo(target))
+	}
+	_ => {
+		Stderr.line!("Usage: birdcage-server [migrate up | migrate down --to N]")
+		1
+	}
+}
+
+migrate! = |target| {
+	result = match Config.directory!() {
+		Ok(directory) => Core.migrate!(directory, target)
+		Err(detail) => Err(detail)
+	}
+	match result {
+		Ok({}) => 0
+		Err(detail) => {
+			Stderr.line!(detail)
+			1
+		}
+	}
+}
+
+serve! = || {
 	Config.{ listen: address, token, openai_api_key, sessions_directory } = match Config.load!() {
 		Ok(value) => value
 		Err(detail) => {
@@ -102,7 +135,7 @@ main! = |_args| {
 			return 1
 		}
 	}
-	storage = match Core.open_storage!(sessions_directory) {
+	storage = match Core.open_storage!(sessions_directory, Latest) {
 		Ok(value) => value
 		Err(detail) => {
 			Stderr.line!(detail)

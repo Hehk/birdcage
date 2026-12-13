@@ -1,0 +1,1 @@
+-- irreversible: No supported schema before version 1
