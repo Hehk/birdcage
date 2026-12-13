@@ -5,7 +5,7 @@ import OpenAI
 import Session
 import Storage
 import Repl
-import "../../repl-platform/worker/Tools.roc" as worker_tools : Str
+import "../../platform/repl/worker/Tools.roc" as worker_tools : Str
 
 WorkerAgent := [].{
 	Effects : {

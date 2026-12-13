@@ -1,6 +1,6 @@
 import AgentTurn
 import Repl
-import "../../repl-platform/router/Tools.roc" as router_tools : Str
+import "../../platform/repl/router/Tools.roc" as router_tools : Str
 import OpenAI
 import Storage
 

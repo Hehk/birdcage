@@ -5,10 +5,10 @@ import pf.Process
 import pf.Sandbox
 import pf.Stderr
 import pf.Wasm
-import "../../repl-platform/router/main.roc" as router_main : Str
-import "../../repl-platform/router/Tools.roc" as router_tools : Str
-import "../../repl-platform/worker/main.roc" as worker_main : Str
-import "../../repl-platform/worker/Tools.roc" as worker_tools : Str
+import "../../platform/repl/router/main.roc" as router_main : Str
+import "../../platform/repl/router/Tools.roc" as router_tools : Str
+import "../../platform/repl/worker/main.roc" as worker_main : Str
+import "../../platform/repl/worker/Tools.roc" as worker_tools : Str
 import wire.ToolRequest
 import Session
 import Storage
