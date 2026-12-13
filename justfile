@@ -6,7 +6,7 @@ setup:
 [positional-arguments]
 ci *args: setup
     @mkdir -p build
-    @ROC=.tools/roc/roc lib/roc-config/build.sh ci/main.roc build/ci
+    @ROC=.tools/roc/roc lib/roc-config/build.sh config/ci.roc build/ci
     @build/ci "$@"
 
 build: setup
