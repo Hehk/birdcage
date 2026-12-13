@@ -1,4 +1,4 @@
-platform "worker-agent"
+platform "RouterRepl"
 	requires {
 		main! : {} => Try(Str, _)
 	}
@@ -6,11 +6,11 @@ platform "worker-agent"
 	packages {}
 	provides { "roc_script": run! }
 	hosted {
-		"bc_bash": Tools.bash!,
-		"bc_edit": Tools.edit!,
-		"bc_read": Tools.read!,
-		"bc_send_summary": Tools.send_summary!,
-		"bc_write": Tools.write!,
+		"bc_create_session": Tools.create_session!,
+		"bc_send_to_session": Tools.send_to_session!,
+		"bc_sessions_list": Tools.sessions_list!,
+		"bc_sessions_read": Tools.sessions_read!,
+		"bc_sessions_search": Tools.sessions_search!,
 	}
 	targets: {
 		wasm32: {

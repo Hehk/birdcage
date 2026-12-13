@@ -16,7 +16,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("build/roc_platform_abi.zig"),
     });
     const wasm_bridge = wasmBridge(b);
-    b.getInstallStep().dependOn(&b.addInstallFileWithDir(wasm_bridge, .prefix, "codemode/wasm-host.o").step);
+    b.getInstallStep().dependOn(&b.addInstallFileWithDir(wasm_bridge, .prefix, "repl/wasm-host.o").step);
     const wasm_lib = requiredEnv(b, "WASMTIME_LIB");
     const wasm_api = wasmtimeApi(b);
     const host = b.addObject(.{
@@ -90,17 +90,17 @@ fn rocBindings(b: *std.Build, platform: std.Build.LazyPath, inputs: []const std.
 
 fn wasmBridge(b: *std.Build) std.Build.LazyPath {
     // Both platforms have the same entrypoint and wire ABI; one bridge serves both.
-    const platform = b.path("codemode-platform/worker/main.roc");
+    const platform = b.path("repl-platform/worker/main.roc");
     const inputs = [_]std.Build.LazyPath{
         platform,
-        b.path("codemode-platform/worker/Tools.roc"),
+        b.path("repl-platform/worker/Tools.roc"),
     };
     const bindings = rocBindings(b, platform, &inputs);
 
     const bridge = b.addObject(.{
-        .name = "codemode-wasm-bridge",
+        .name = "repl-wasm-bridge",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("codemode-platform/bridge.zig"),
+            .root_source_file = b.path("repl-platform/bridge.zig"),
             .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding }),
             .optimize = .small,
             .imports = &.{.{ .name = "abi", .module = b.createModule(.{ .root_source_file = bindings }) }},

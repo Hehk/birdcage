@@ -16,7 +16,7 @@ main! = |_args| {
 	}
 
 	Cmd.call!(".tools/roc/roc", ["scripts/migration.roc", "generate"])?
-	inputs = common.concat(platform_sources).concat(sources!("src")?).concat(sources!("codemode-platform")?).concat(sources!("migrations")?)
+	inputs = common.concat(platform_sources).concat(sources!("src")?).concat(sources!("repl-platform")?).concat(sources!("migrations")?)
 	if stale!("build/libserver.a", inputs)? {
 		Stdout.line!("Compiling webserver")?
 		Cmd.call!(".tools/roc/roc", ["build", "--opt=dev", "--target=x64glibc", "--output=build/libserver.next.a", "src/webserver/main.roc"])?
