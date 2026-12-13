@@ -29,7 +29,10 @@ pub fn str(s: []const u8) Str {
 pub fn ok(comptime T: type, value: anytype) T {
     return .{ .tag = .Ok, .payload = .{ .ok = value } };
 }
-pub fn fail(comptime T: type, value: anytype) T {
+pub fn Error(comptime T: type) type {
+    return @FieldType(@FieldType(T, "payload"), "err");
+}
+pub fn fail(comptime T: type, value: Error(T)) T {
     return .{ .tag = .Err, .payload = .{ .err = value } };
 }
 pub fn cstr(s: []const u8) ![:0]u8 {

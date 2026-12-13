@@ -12,9 +12,11 @@ export fn roc_process_run(args: h.Strings, options: Options) Result {
     defer options.decref(&h.host);
     var arena = std.heap.ArenaAllocator.init(h.A);
     defer arena.deinit();
-    const result = run(arena.allocator(), args.items(), options) catch |err|
-        return h.fail(Result, h.str(@errorName(err)));
-    return h.ok(Result, result);
+    return run(arena.allocator(), args.items(), options) catch |err|
+        h.fail(Result, switch (err) {
+            error.InvalidArguments, error.EmbeddedNul, error.InvalidEnvName => .{ .tag = .InvalidArguments, .payload = .{ .invalid_arguments = h.str(@errorName(err)) } },
+            else => .{ .tag = .SpawnFailed, .payload = .{ .spawn_failed = h.str(@errorName(err)) } },
+        });
 }
 
 // Short Roc strings live inside the record, so borrow the original rather than a copy.
@@ -23,7 +25,7 @@ fn checked(text: *const h.Str) ![]const u8 {
     return text.asSlice();
 }
 
-fn run(a: std.mem.Allocator, args: []const h.Str, options: Options) !h.abi.ProcessRunOk {
+fn run(a: std.mem.Allocator, args: []const h.Str, options: Options) !Result {
     const io = h.io;
     const ms = options.timeout_ms;
     if (args.len == 0 or ms == 0) return error.InvalidArguments;
@@ -53,7 +55,7 @@ fn run(a: std.mem.Allocator, args: []const h.Str, options: Options) !h.abi.Proce
     // RLIMIT_FSIZE bounds the backing file. Pipes can block on a descendant that inherited them.
     const linux = std.os.linux;
     const fd = linux.memfd_create("process-output", linux.MFD.CLOEXEC);
-    if (linux.errno(fd) != .SUCCESS) return error.OutputUnavailable;
+    if (linux.errno(fd) != .SUCCESS) return outputFailed(@tagName(linux.errno(fd)));
     const output: std.Io.File = .{ .handle = @intCast(fd), .flags = .{ .nonblocking = false } };
     defer output.close(io);
     var child = try std.process.spawn(io, .{
@@ -65,12 +67,23 @@ fn run(a: std.mem.Allocator, args: []const h.Str, options: Options) !h.abi.Proce
         .stderr = .{ .file = output },
     });
     defer child.kill(io);
-    const status = switch (try child.wait(io)) {
+    const term = child.wait(io) catch |e| return h.fail(Result, .{ .tag = .WaitFailed, .payload = .{ .wait_failed = h.str(@errorName(e)) } });
+    const status = switch (term) {
         .exited => |code| code,
-        else => return error.ChildSignaled,
+        else => return h.fail(Result, .{ .tag = .ChildSignaled, .payload = undefined }),
     };
-    const buffer = try a.alloc(u8, @min(options.output_bytes, (try output.stat(io)).size));
-    const n = try output.readPositionalAll(io, buffer, 0);
-    if (status == 1 and std.mem.startsWith(u8, buffer[0..n], "prlimit:")) return error.ResourceLimitFailed;
-    return .{ .status = status, .output = h.Bytes.fromSlice(buffer[0..n], &h.host) };
+    const bytes = readOutput(a, output, options.output_bytes) catch |e| return outputFailed(@errorName(e));
+    if (status == 1 and std.mem.startsWith(u8, bytes, "prlimit:")) {
+        return h.fail(Result, .{ .tag = .ResourceLimitFailed, .payload = undefined });
+    }
+    return h.ok(Result, h.abi.ProcessRunOk{ .status = status, .output = h.Bytes.fromSlice(bytes, &h.host) });
+}
+
+fn readOutput(a: std.mem.Allocator, output: std.Io.File, limit: u64) ![]const u8 {
+    const buffer = try a.alloc(u8, @min(limit, (try output.stat(h.io)).size));
+    return buffer[0..try output.readPositionalAll(h.io, buffer, 0)];
+}
+
+fn outputFailed(detail: []const u8) Result {
+    return h.fail(Result, .{ .tag = .OutputFailed, .payload = .{ .output_failed = h.str(detail) } });
 }

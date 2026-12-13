@@ -1,4 +1,4 @@
-# Router main! returns Try(Str, Str). Successful sends stay queued even if a later call fails.
+# Router main! returns Try(Str, _). Successful sends stay queued even if a later call fails.
 Tools := [].{
 
 	## List up to 20 live worker sessions, active first, with IDs and context. Returns a JSON array.

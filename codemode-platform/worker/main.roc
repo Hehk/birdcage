@@ -1,6 +1,6 @@
 platform "worker-agent"
 	requires {
-		main! : {} => Try(Str, Str)
+		main! : {} => Try(Str, _)
 	}
 	exposes [Tools]
 	packages {}
@@ -22,4 +22,4 @@ platform "worker-agent"
 import Tools
 
 run! : {} => Try(Str, Str)
-run! = main!
+run! = |input| main!(input).map_err(Str.inspect)
