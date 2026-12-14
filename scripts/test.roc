@@ -4,6 +4,7 @@ import pf.Cmd
 
 main! = |_args| {
 	Cmd.call!(".tools/roc/roc", ["test", "config/main.roc"])?
+	Cmd.call!(".tools/roc/roc", ["test", "scripts/sqlc_gen_roc.roc"])?
 	Cmd.call!(".tools/roc/roc", ["test", "src/core/main.roc"])?
 	Cmd.call!(".tools/roc/roc", ["test", "src/webserver/main.roc"])?
 	Cmd.call!(".tools/roc/roc", ["test", "src/repl-protocol/ToolRequest.roc"])?

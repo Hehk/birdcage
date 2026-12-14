@@ -1,11 +1,84 @@
 import pf.Sqlite
+import Database
 
 Migrations := [].{
 	Target : [Latest, DownTo(U64)]
 	Action : [Sql(Str), Rebuild(Str), Run(Sqlite.Connection => Try({}, Sqlite.ConnectionError))]
 	Entry : { number : U64, name : Str, up : Action, down : [Sql(Str), Rebuild(Str), Run(Sqlite.Connection => Try({}, Sqlite.ConnectionError)), Irreversible(Str)] }
-	Applied : { number : Str, name : Str }
+	Applied : { number : U64, name : Str }
 	Change : { number : U64, name : Str, direction : [Up, Down], action : Action }
+
+	Error : [MigrationFailed(Str), InvalidConnection, InvalidStatement, DatabaseFailed(Sqlite.Failure), DecodeFailed(Str), UnexpectedRow]
+
+	applied! : Sqlite.Connection => Try(List(Applied), Error)
+	applied! = |db| {
+		# The ledger doesn't exist until the first migration runs.
+		objects = Database.many!(
+			db,
+			{
+				mode: Many,
+				sql: "SELECT type, name FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*'",
+				params: [],
+				parse: |row| match row {
+					[Text(kind), Text(name)] => Ok((kind, name))
+					_ => Err(DecodeFailed("sqlite_schema.name"))
+				},
+			},
+		)?
+		if objects.is_empty() {
+			return Ok([])
+		}
+		if !objects.contains(("table", "schema_migrations")) {
+			return Err(MigrationFailed("Unsupported unversioned database. Stop the server, move the entire sessions directory aside, and start with a fresh directory."))
+		}
+		rows = Database.many!(
+			db,
+			{
+				mode: Many,
+				sql: "SELECT number, name FROM schema_migrations ORDER BY number",
+				params: [],
+				parse: |row| match row {
+					[Integer(n), Text(name)] => Ok({ number: n.to_u64_try().map_err(|_| DecodeFailed("schema_migrations.number"))?, name })
+					_ => Err(DecodeFailed("schema_migrations"))
+				},
+			},
+		)?
+		if rows.is_empty() {
+			return Err(MigrationFailed("Migration ledger is missing its baseline"))
+		}
+		Ok(rows)
+	}
+
+	apply! : Sqlite.Connection, Change => Try({}, Error)
+	apply! = |db, change| {
+		result = match change.action {
+			Sql(sql) | Rebuild(sql) => Sqlite.exec!(db, sql)
+			Run(run!) => run!(db)
+		}
+		result.map_err(Database.connection_error)?
+		number = change.number.to_i64_try().map_err(|_| MigrationFailed("Migration number out of range"))?
+		sql = match change.direction {
+			Up => "INSERT INTO schema_migrations (number, name) VALUES (?1, ?2)"
+			Down => "DELETE FROM schema_migrations WHERE number = ?1 AND name = ?2"
+		}
+		Database.execute!(db, { sql, params: [Integer(number), Text(change.name)] })?
+		violations = Database.many!(
+			db,
+			{
+				mode: Many,
+				sql: "PRAGMA foreign_key_check",
+				params: [],
+				parse: |row| match row {
+					[Text(table), ..] => Ok(table)
+					_ => Err(DecodeFailed("foreign_key_check"))
+				},
+			},
+		)?
+		match violations {
+			[] => Ok({})
+			[table, ..] => Err(MigrationFailed("Foreign key check failed for ${table}"))
+		}
+	}
 
 	plan : List(Entry), List(Applied), Target -> Try(List(Change), Str)
 	plan = |entries, applied, target| {
@@ -24,7 +97,7 @@ Migrations := [].{
 			$next = $next + 1
 			$names = $names.append(entry.name)
 			match applied.get(entry.number - 1) {
-				Ok(row) if row != { number: Str.inspect(entry.number), name: entry.name } => return Err("Migration history mismatch at ${Str.inspect(entry.number)}: expected ${entry.name}")
+				Ok(row) if row != { number: entry.number, name: entry.name } => return Err("Migration history mismatch at ${Str.inspect(entry.number)}: expected ${entry.name}")
 				_ => {}
 			}
 			match target {

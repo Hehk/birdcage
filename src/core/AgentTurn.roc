@@ -2,8 +2,8 @@ import Repl
 import OpenAI
 
 AgentTurn := [].{
-	Call : { name : Str, call_id : Str, arguments : Str, event_id : Str }
-	State : { input : List(OpenAI.InputItem), calls : List(Call), round : U64, answer : [Pending, Answer(Str)] }
+	State(call) : { input : List(OpenAI.InputItem), calls : List(call), round : U64, answer : [Pending, Answer(Str)] }
+	Batch : State(OpenAI.ToolCall)
 	Error : [TurnFailed(Str), LeaveTurnOpen(Str)]
 
 	request! = |key, tools, input| OpenAI.request!(
@@ -19,10 +19,10 @@ AgentTurn := [].{
 		},
 	)
 
-	run_tool! : Repl, Call => Try(Str, Str)
-	run_tool! = |runtime, call| {
-		result = match repl_source(call.arguments) {
-			Ok(source) => runtime.run!(call.event_id, source)?
+	run_tool! : Repl, Str, Str => Try(Str, Str)
+	run_tool! = |runtime, event_id, arguments| {
+		result = match repl_source(arguments) {
+			Ok(source) => runtime.run!(event_id, source)?
 			Err(detail) => Err(detail)
 		}
 		match result {
@@ -33,7 +33,10 @@ AgentTurn := [].{
 
 	with_output = |state, call, output| { ..state, input: state.input.append(OpenAI.tool_output(call.call_id, output)) }
 
-	batch : State, List(OpenAI.Reply) -> Try(State, Str)
+	with_calls : Batch, List(call) -> State(call)
+	with_calls = |{ input, round, answer, .. }, calls| { input, round, answer, calls }
+
+	batch : State(call), List(OpenAI.Reply) -> Try(Batch, Str)
 	batch = |state, replies| {
 		var $calls = []
 		var $texts = []
@@ -43,7 +46,7 @@ AgentTurn := [].{
 					if call.name != "repl" or call.call_id.trim().is_empty() or $calls.any(|c| c.call_id == call.call_id) {
 						return Err("Invalid tool call")
 					}
-					$calls = $calls.append({ name: call.name, call_id: call.call_id, arguments: call.arguments, event_id: "" })
+					$calls = $calls.append(call)
 				}
 				Text(text) => {
 					$texts = $texts.append(text)
@@ -56,7 +59,7 @@ AgentTurn := [].{
 		} else {
 			Pending
 		}
-		Ok({ ..state, input: state.input.concat(replies.map(OpenAI.replay_item)), round: state.round + 1, calls: $calls, answer })
+		Ok({ input: state.input.concat(replies.map(OpenAI.replay_item)), round: state.round + 1, calls: $calls, answer })
 	}
 }
 

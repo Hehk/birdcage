@@ -22,6 +22,7 @@ Core := [].{
 		storage.close!().map_err(Storage.error_message)
 	}
 
+	Option(a) : Storage.Option(a)
 	SessionInfo : Storage.SessionInfo
 	SessionCursor : Storage.SessionCursor
 	AuditEvent : Storage.AuditEvent
@@ -30,17 +31,21 @@ Core := [].{
 	router_session : SessionInfo
 	router_session = Storage.router_session
 
-	list_sessions! : Storage, SessionCursor, U64 => Try(List({ session : SessionInfo, activity : Str }), SessionError)
-	list_sessions! = |storage, after, limit| storage.list_sessions!(after, limit.to_str()).map_err(session_error)
+	list_sessions! : Storage, SessionCursor, U64 => Try(List({ session : SessionInfo, activity : I64 }), SessionError)
+	list_sessions! = |storage, after, limit| {
+		page_size = limit.to_i64_try().map_err(|_| SessionStorageFailed("Invalid session limit"))?
+		storage.list_sessions!(after, page_size).map_err(session_error)
+	}
 
-	session_detail! : Storage, Str, Str, U64 => Try({ session : SessionInfo, events : List(AuditEvent) }, SessionError)
+	session_detail! : Storage, Str, I64, U64 => Try({ session : SessionInfo, events : List(AuditEvent) }, SessionError)
 	session_detail! = |storage, id, after, limit| {
 		session = storage.session_info!(id).map_err(session_error)?
-		events = storage.session_events!(id, after, limit.to_str()).map_err(session_error)?
+		page_size = limit.to_i64_try().map_err(|_| SessionStorageFailed("Invalid session event limit"))?
+		events = storage.session_events!(id, after, page_size).map_err(session_error)?
 		Ok({ session, events })
 	}
 
-	rename_session! : Storage, Str, Str => Try(SessionInfo, SessionError)
+	rename_session! : Storage, Str, Option(Str) => Try(SessionInfo, SessionError)
 	rename_session! = |storage, id, title| if id == router_session.id {
 		Err(ReadOnlySession)
 	} else {
@@ -54,10 +59,10 @@ Core := [].{
 		storage.delete_session!(id).map_err(session_error)
 	}
 
-	submit_message! : Storage, Str => Try(Str, Str)
+	submit_message! : Storage, Str => Try(I64, Str)
 	submit_message! = |storage, message| storage.append_user_message!(message).map_err(|error| "Could not save message: ${Storage.error_message(error)}")
 
-	submit_session_message! : Storage, Str, Str => Try(Str, [UnknownSession, SubmitFailed(Str)])
+	submit_session_message! : Storage, Str, Str => Try(I64, [UnknownSession, SubmitFailed(Str)])
 	submit_session_message! = |storage, id, message| {
 		if !Session.is_session_id(id) {
 			return Err(UnknownSession)
@@ -82,12 +87,12 @@ Core := [].{
 
 	recoverable_sources! = |storage| storage.recoverable_sources!().map_err(Storage.error_message)
 
-	process_message! : Storage, Str, Str => {}
+	process_message! : Storage, Str, I64 => {}
 	process_message! = |storage, key, id| Task.exclusive!(
-		"router-${id}",
+		"router-${id.to_str()}",
 		|| match route!(storage, key, id) {
 			Ok({}) => {}
-			Err(detail) => Stderr.line!("Message ${id}: ${detail}")
+			Err(detail) => Stderr.line!("Message ${id.to_str()}: ${detail}")
 		},
 	)
 }
@@ -95,7 +100,7 @@ Core := [].{
 worker_effects : Storage, Str, Str -> WorkerAgent.Effects
 worker_effects = |storage, key, session| WorkerAgent.live(storage, key, session, |id| Task.run!(|| Core.process_message!(storage, key, id)).map_err(Str.inspect))
 
-route! : Storage, Str, Str => Try({}, Str)
+route! : Storage, Str, I64 => Try({}, Str)
 route! = |storage, openai_api_key, id| {
 	wake! = |session| WorkerAgent.wake!(storage, session, worker_effects(storage, openai_api_key, session))
 	# Direct submissions and inputs left queued on restart have no new router tool call.
