@@ -13,7 +13,7 @@ AgentTurn := [].{
 		for item in replies {
 			match item {
 				ToolCall(call) => {
-					if call.name != "codemode" or call.call_id.trim().is_empty() or $calls.any(|c| c.call_id == call.call_id) {
+					if call.name != "repl" or call.call_id.trim().is_empty() or $calls.any(|c| c.call_id == call.call_id) {
 						return Err("Invalid tool call")
 					}
 					$calls = $calls.append(call)

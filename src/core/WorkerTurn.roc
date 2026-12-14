@@ -147,7 +147,7 @@ block = |response| {
 user = |content| OpenAI.message_item({ role: "user", content })
 
 expect {
-	call = { name: "codemode", call_id: "a", arguments: "{}" }
+	call = { name: "repl", call_id: "a", arguments: "{}" }
 	(initial, check) = WorkerTurn.init([], [Message("start")])
 	(ready, request) = WorkerTurn.update(initial, Messages([]))
 	(proposed, accept) = WorkerTurn.update(ready, ModelReplied(Ok([ToolCall(call)])))
@@ -160,10 +160,10 @@ expect {
 }
 
 expect {
-	a = { name: "codemode", call_id: "a", arguments: "{}" }
-	b = { name: "codemode", call_id: "b", arguments: "{}" }
-	first = { name: "codemode", call_id: "a", arguments: "{}", event_id: "10" }
-	second = { name: "codemode", call_id: "b", arguments: "{}", event_id: "11" }
+	a = { name: "repl", call_id: "a", arguments: "{}" }
+	b = { name: "repl", call_id: "b", arguments: "{}" }
+	first = { name: "repl", call_id: "a", arguments: "{}", event_id: "10" }
+	second = { name: "repl", call_id: "b", arguments: "{}", event_id: "11" }
 	replies : List(OpenAI.Reply)
 	replies = [Text("Checking"), ToolCall(a), ToolCall(b)]
 	accepted : List(Storage.TurnEvent)
@@ -191,7 +191,7 @@ expect {
 }
 
 expect {
-	call = { name: "codemode", call_id: "a", arguments: "{}" }
+	call = { name: "repl", call_id: "a", arguments: "{}" }
 	(calling, run) = WorkerTurn.init([], [Call("10", call)])
 	(_, interrupted) = WorkerTurn.update(calling, ToolCompleted(Err("journal unavailable")))
 	match run {
@@ -201,7 +201,7 @@ expect {
 }
 
 expect {
-	log = [Call("10", { name: "codemode", call_id: "a", arguments: "{}" }), ToolResult({ call_event_id: "11", output: "wrong" })]
+	log = [Call("10", { name: "repl", call_id: "a", arguments: "{}" }), ToolResult({ call_event_id: "11", output: "wrong" })]
 	(_, cmd) = WorkerTurn.init([], log)
 	match cmd {
 		LeaveOpen(_) => True

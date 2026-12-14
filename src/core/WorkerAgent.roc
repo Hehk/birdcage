@@ -6,8 +6,8 @@ import WorkerTurn
 import OpenAI
 import Session
 import Storage
-import Codemode
-import "../../codemode-platform/worker/Tools.roc" as worker_tools : Str
+import Repl
+import "../../platform/repl/worker/Tools.roc" as worker_tools : Str
 
 WorkerAgent := [].{
 	Effects : {
@@ -19,7 +19,7 @@ WorkerAgent := [].{
 	live : Storage, Str, Str, (Str => Try({}, Str)) -> Effects
 	live = |storage, openai_api_key, session_id, wake_router!| {
 		model: |input| AgentIO.request!(openai_api_key, worker_tools, input),
-		tool: |call| AgentIO.run_tool!(Codemode.{ agent: Worker(session_id, wake_router!), storage }, call),
+		tool: |call| AgentIO.run_tool!(Repl.{ agent: Worker(session_id, wake_router!), storage }, call),
 		initial_metadata: |opening| generate_metadata!(openai_api_key, opening),
 	}
 
@@ -41,7 +41,7 @@ WorkerAgent := [].{
 			match result {
 				Ok(_) | Err(PrepareFailed(InputUnavailable)) => {}
 				Err(PrepareFailed(error)) => return Err(Storage.error_message(error))
-				Err(Rejected(detail)) => return Err("Could not schedule worker ${id}: ${detail}")
+				Err(Rejected(detail)) => return Err("Could not schedule worker ${id}: ${Str.inspect(detail)}")
 			}
 		}
 		Ok({})
@@ -179,5 +179,5 @@ continue_session_message = |id, error| match error {
 
 	ReadSessionFailed(NotFound) => "Session not found: ${id}"
 	ReadSessionFailed(storage) => "Could not read session ${id}: ${Storage.error_message(storage)}"
-	CreateWorkspaceFailed(io) => "Could not create workspace for session ${id}: ${io.detail}"
+	CreateWorkspaceFailed(io) => "Could not create workspace for session ${id}: ${Str.inspect(io)}"
 }

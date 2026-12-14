@@ -1,1 +1,1 @@
-package [Core, RouterAgent] { pf: platform "../../platform/main.roc", wire: "../codemode-protocol/main.roc" }
+package [Core, RouterAgent] { pf: platform "../../platform/webserver/main.roc", wire: "../repl-protocol/main.roc" }

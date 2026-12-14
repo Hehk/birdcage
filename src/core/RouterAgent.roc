@@ -1,6 +1,6 @@
 import AgentIO
-import Codemode
-import "../../codemode-platform/router/Tools.roc" as router_tools : Str
+import Repl
+import "../../platform/repl/router/Tools.roc" as router_tools : Str
 import OpenAI
 import RouterTurn
 import Storage
@@ -14,7 +14,7 @@ RouterAgent := [].{
 		for message in pending {
 			log = storage.router_log!(id).map_err(Storage.error_message)?
 			recent_chat = storage.recent_chat!(id).map_err(Storage.error_message)?
-			runtime = Codemode.{ agent: Router(id, wake!), storage }
+			runtime = Repl.{ agent: Router(id, wake!), storage }
 			var $next = RouterTurn.init(id, message, recent_chat, log)
 			while True {
 				(state, cmd) = $next

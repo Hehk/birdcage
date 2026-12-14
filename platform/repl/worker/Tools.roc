@@ -1,4 +1,4 @@
-# Return Try(Str, Str) from main!. Calls run in order; unfinished effects may repeat after a crash.
+# Return Try(Str, _) from main!. Calls run in order; unfinished effects may repeat after a crash.
 # Encoded requests and tool replies are limited to 16 KiB.
 Tools := [].{
 
