@@ -4,9 +4,9 @@ setup:
     @bash scripts/setup.sh
 
 [positional-arguments]
-ci *args: setup
-    @ROC=.tools/roc/roc .tools/roc/roc lib/roc-config/build.roc config/main.roc build/ci
-    @build/ci "$@"
+config *args: setup
+    @ROC=.tools/roc/roc .tools/roc/roc lib/roc-config/build.roc config/main.roc build/roc-config
+    @build/roc-config "$@"
 
 build: setup
     @.tools/roc/roc scripts/build.roc
