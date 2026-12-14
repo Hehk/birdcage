@@ -11,7 +11,10 @@
           pname = "zig";
           version = "0.17.1";
           src = pkgs.fetchurl {
-            url = "https://ziglang.org/download/${version}/zig-x86_64-linux-${version}.tar.xz";
+            urls = [
+              "https://pkg.hexops.org/zig/zig-x86_64-linux-${version}.tar.xz"
+              "https://ziglang.org/download/${version}/zig-x86_64-linux-${version}.tar.xz"
+            ];
             hash = "sha256-NYGGPjy8/Q/ODvxoLOfp6T2pZmipd3kdNWom0qfpsXo=";
           };
           patches = [ ./scripts/zig-0.17.1-uring.patch ];
