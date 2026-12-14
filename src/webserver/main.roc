@@ -1,4 +1,4 @@
-app [main!] { core: "../core/main.roc", pf: platform "../../platform/main.roc" }
+app [main!] { core: "../core/main.roc", pf: platform "../../platform/webserver/main.roc" }
 
 import Config
 import Sessions
@@ -160,13 +160,13 @@ serve! = || {
 					},
 				) {
 					Ok({}) => {}
-					Err(detail) => Stderr.line!("Could not schedule startup recovery: ${detail}")
+					Err(detail) => Stderr.line!("Could not schedule startup recovery: ${Str.inspect(detail)}")
 				}
 			}
 			0
 		}
 		Err(detail) => {
-			Stderr.line!("Web server: ${detail}")
+			Stderr.line!("Web server: ${Str.inspect(detail)}")
 			1
 		}
 	}

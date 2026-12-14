@@ -4,6 +4,7 @@ const abi = h.abi;
 const c = @import("native");
 const Unit = abi.SqliteCloseResult;
 const Id = abi.SqliteOpenResult;
+const StatementUnit = abi.SqliteBind_textResult;
 const Stmt = struct { ptr: *c.sqlite3_stmt, row: bool = false };
 // A BUSY retry yields without a transaction. Other tasks can use the
 // connection, but cannot close it while a retry holds its pointer.
@@ -17,27 +18,28 @@ fn insert(map: anytype, value: anytype) u64 {
     map.put(h.A, id, value) catch @panic("out of memory");
     return id;
 }
-fn invalid(comptime T: type, comptime tag: abi.SqliteBind_textErrTag) T {
-    return h.fail(T, abi.SqliteBind_textErr{
+fn invalid(comptime T: type, comptime tag: @FieldType(h.Error(T), "tag")) T {
+    return h.fail(T, .{
         .tag = tag,
         .payload = undefined,
     });
 }
 fn failure(comptime T: type, code: c_int, msg: []const u8) T {
-    return h.fail(T, abi.SqliteBind_textErr{
+    const info = abi.SqliteOpenErr{ .code = code, .detail = h.str(msg) };
+    if (T == Id) return h.fail(T, info);
+    return h.fail(T, .{
         .tag = .SqliteError,
-        .payload = .{ .sqlite_error = .{ .code = code, .detail = h.str(msg) } },
+        .payload = .{ .sqlite_error = info },
     });
 }
 fn status(comptime T: type, code: c_int) T {
     return failure(T, code, std.mem.span(c.sqlite3_errstr(code)));
 }
-fn unit(code: c_int) Unit {
-    return if (code == c.SQLITE_OK) h.ok(Unit, .{}) else status(Unit, code);
+fn unit(comptime T: type, code: c_int) T {
+    return if (code == c.SQLITE_OK) h.ok(T, .{}) else status(T, code);
 }
-export fn roc_sqlite_version() abi.SqliteVersionResult {
-    const version = std.mem.span(c.sqlite3_libversion());
-    return h.ok(abi.SqliteVersionResult, h.str(version));
+export fn roc_sqlite_version() h.Str {
+    return h.str(std.mem.span(c.sqlite3_libversion()));
 }
 export fn roc_sqlite_open(path: h.Str) Id {
     defer path.decref(&h.host);
@@ -77,10 +79,10 @@ fn retryBusy(id: u64, sql: [*:0]const u8) Unit {
     while (true) {
         const rc = c.sqlite3_exec(db, sql, null, null, null);
         if (rc != c.SQLITE_BUSY and rc != c.SQLITE_BUSY_RECOVERY) {
-            return unit(rc);
+            return unit(Unit, rc);
         }
         const left = std.Io.Clock.awake.now(h.io).durationTo(deadline);
-        if (left.nanoseconds <= 0) return unit(rc);
+        if (left.nanoseconds <= 0) return unit(Unit, rc);
         const delay_ns = @min(left.nanoseconds, 10 * std.time.ns_per_ms);
         h.io.sleep(.fromNanoseconds(delay_ns), .awake) catch unreachable;
     }
@@ -91,7 +93,7 @@ export fn roc_sqlite_close(id: u64) Unit {
     if (waiting.contains(id)) return status(Unit, c.SQLITE_BUSY);
     const rc = c.sqlite3_close(db);
     if (rc == c.SQLITE_OK) _ = connections.remove(id);
-    return unit(rc);
+    return unit(Unit, rc);
 }
 export fn roc_sqlite_exec(id: u64, sql: h.Str) Unit {
     defer sql.decref(&h.host);
@@ -100,7 +102,7 @@ export fn roc_sqlite_exec(id: u64, sql: h.Str) Unit {
     const s = h.cstr(sql.asSlice()) catch return status(Unit, c.SQLITE_MISUSE);
     defer h.A.free(s);
     const rc = c.sqlite3_exec(db, s.ptr, null, null, null);
-    if (rc == c.SQLITE_OK) return unit(rc);
+    if (rc == c.SQLITE_OK) return unit(Unit, rc);
     return failure(Unit, rc, std.mem.span(c.sqlite3_errmsg(db)));
 }
 export fn roc_sqlite_prepare(id: u64, sql: h.Str) abi.SqlitePrepareResult {
@@ -123,12 +125,12 @@ export fn roc_sqlite_prepare(id: u64, sql: h.Str) abi.SqlitePrepareResult {
     }
     return h.ok(T, insert(&statements, Stmt{ .ptr = stmt.? }));
 }
-export fn roc_sqlite_bind_text(id: u64, index: i32, text: h.Str) Unit {
+export fn roc_sqlite_bind_text(id: u64, index: i32, text: h.Str) StatementUnit {
     defer text.decref(&h.host);
     const stmt = statements.get(id) orelse
-        return invalid(Unit, .InvalidStatement);
+        return invalid(StatementUnit, .InvalidStatement);
     const s = text.asSlice();
-    return unit(c.sqlite3_bind_text64(
+    return unit(StatementUnit, c.sqlite3_bind_text64(
         stmt.ptr,
         index,
         s.ptr,
@@ -167,9 +169,9 @@ export fn roc_sqlite_column_text(
     if (!std.unicode.utf8ValidateSlice(s)) return status(T, c.SQLITE_MISMATCH);
     return h.ok(T, h.str(s));
 }
-export fn roc_sqlite_finalize(id: u64) Unit {
+export fn roc_sqlite_finalize(id: u64) StatementUnit {
     const stmt = statements.get(id) orelse
-        return invalid(Unit, .InvalidStatement);
+        return invalid(StatementUnit, .InvalidStatement);
     _ = statements.remove(id);
-    return unit(c.sqlite3_finalize(stmt.ptr));
+    return unit(StatementUnit, c.sqlite3_finalize(stmt.ptr));
 }

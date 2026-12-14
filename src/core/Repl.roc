@@ -5,16 +5,16 @@ import pf.Process
 import pf.Sandbox
 import pf.Stderr
 import pf.Wasm
-import "../../codemode-platform/router/main.roc" as router_main : Str
-import "../../codemode-platform/router/Tools.roc" as router_tools : Str
-import "../../codemode-platform/worker/main.roc" as worker_main : Str
-import "../../codemode-platform/worker/Tools.roc" as worker_tools : Str
+import "../../platform/repl/router/main.roc" as router_main : Str
+import "../../platform/repl/router/Tools.roc" as router_tools : Str
+import "../../platform/repl/worker/main.roc" as worker_main : Str
+import "../../platform/repl/worker/Tools.roc" as worker_tools : Str
 import wire.ToolRequest
 import Session
 import Storage
 import Uuid
 
-Codemode := { agent : [Worker(Str, (Str => Try({}, Str))), Router(Str, (Str => Try({}, Str)))], storage : Storage }.{
+Repl := { agent : [Worker(Str, (Str => Try({}, Str))), Router(Str, (Str => Try({}, Str)))], storage : Storage }.{
 	Outcome : Try(Str, Str)
 	RunError : [CompilationFailure(Str), RunFailure(Str)]
 	Agent : [Router, Worker]
@@ -37,29 +37,34 @@ Codemode := { agent : [Worker(Str, (Str => Try({}, Str))), Router(Str, (Str => T
 		result
 	}
 
-	dispatch! : Codemode, ToolRequest.Request => Try(Str, Str)
+	dispatch! : Repl, ToolRequest.Request => Try(Str, Str)
 	dispatch! = |runtime, request| {
-		Codemode.{ storage, agent } = runtime
+		Repl.{ storage, agent } = runtime
 		workspace = session_paths(runtime).workspace
 		router = match agent {
 			Router(source, wake!) => Ok((source, wake!))
 			Worker(_, _) => Err("Missing router source message")
 		}
 		match request {
-			Read({ path }) => File.read_beneath!(workspace, path, 16384)
+			Read({ path }) => File.read_beneath!(workspace, path, 16384).map_err(read_error)
 			Write({ path, content }) => {
-				File.replace_beneath!(workspace, path, content)?
+				File.replace_beneath!(workspace, path, content).map_err(write_error)?
 				Ok("Wrote ${path}")
 			}
 			Edit({ path, oldText, newText }) => {
-				contents = File.read_beneath!(workspace, path, 65536)?
+				contents = File.read_beneath!(workspace, path, 65536).map_err(read_error)?
 				updated = replace_unique(contents, oldText, newText)?
-				File.replace_beneath!(workspace, path, updated)?
+				File.replace_beneath!(workspace, path, updated).map_err(write_error)?
 				Ok("Edited ${path}")
 			}
 			Bash(command) => {
 				# Reserve room for the exit status and truncation marker in the Wasm reply.
-				{ status, output, truncated } = Sandbox.bash!(workspace, command, 16384 - 64)?
+				{ status, output, truncated } = Sandbox.bash!(workspace, command, 16384 - 64).map_err(
+					|error| match error {
+						InvalidCommand => "EmbeddedNul"
+						SandboxUnavailable(detail) | ExecutionFailed(detail) => detail
+					},
+				)?
 				suffix = if truncated {
 					"\n[output truncated]"
 				} else {
@@ -99,20 +104,20 @@ Codemode := { agent : [Worker(Str, (Str => Try({}, Str))), Router(Str, (Str => T
 	}
 
 	# Replay a synced outcome; retry an effect if it has no synced outcome.
-	run! : Codemode, Str, Str => Try(Outcome, Str)
+	run! : Repl, Str, Str => Try(Outcome, Str)
 	run! = |runtime, event_id, source| {
-		Codemode.{ agent, .. } = runtime
+		Repl.{ agent, .. } = runtime
 		if !event_id.split_on("-").all(|part| (U64.from_str(part) ?? 0) > 0) {
-			return Err("Invalid codemode event ID")
+			return Err("Invalid REPL event ID")
 		}
 		hash = Hash.sha256!(source.to_utf8())
-		directory = "${session_paths(runtime).codemode}/${event_id}-${hash}"
-		File.create_dir_all_synced!(directory).map_err(|e| "Create codemode directory: ${e.detail}")?
-		journal = "${directory}/codemode.jsonl"
-		artifact = "${directory}/codemode.wasm"
+		directory = "${session_paths(runtime).repl}/${event_id}-${hash}"
+		File.create_dir_all_synced!(directory).map_err(|e| "Create REPL directory: ${Str.inspect(e)}")?
+		journal = "${directory}/repl.jsonl"
+		artifact = "${directory}/repl.wasm"
 		bundle = match File.read_synced_bytes!(artifact, bundle_limit) {
 			Ok(saved) => saved
-			Err({ kind: NotFound, .. }) => match pin!(
+			Err(NotFound) => match pin!(
 				match agent {
 					Router(_, _) => Router
 					Worker(_, _) => Worker
@@ -125,11 +130,11 @@ Codemode := { agent : [Worker(Str, (Str => Try({}, Str))), Router(Str, (Str => T
 				Err(CompilationFailure(detail)) => return Ok(Err(detail))
 				Err(RunFailure(detail)) => return Err(detail)
 			}
-			Err(error) => return Err("Read Wasm bundle: ${error.detail}")
+			Err(error) => return Err("Read Wasm bundle: ${Str.inspect(error)}")
 		}
 		recorded = load_journal!(journal)?
 		var $index = 0.U64
-		var $step = Wasm.eval!(bundle, { namespace: "birdcage_v1", name: "call_tool" })?
+		var $step = Wasm.eval!(bundle, { namespace: "birdcage_v1", name: "call_tool" }).map_err(Str.inspect)?
 		while True {
 			match $step {
 				Done(outcome) => {
@@ -147,7 +152,7 @@ Codemode := { agent : [Worker(Str, (Str => Try({}, Str))), Router(Str, (Str => T
 						}
 					}
 					$index = $index + 1
-					$step = Wasm.resume!(resume, reply)?
+					$step = Wasm.resume!(resume, reply).map_err(Str.inspect)?
 				}
 			}
 		}
@@ -160,24 +165,43 @@ notify! = |wake!, id| match wake!(id) {
 	Err(detail) => Stderr.line!("Could not wake ${id}: ${detail}")
 }
 
-session_paths : Codemode -> Session.Paths
-session_paths = |Codemode.{ agent, storage }| match agent {
+session_paths : Repl -> Session.Paths
+session_paths = |Repl.{ agent, storage }| match agent {
 	Router(_, _) => Session.paths(storage, Storage.router_session.id)
 	Worker(id, _) => Session.paths(storage, id)
+}
+
+# Pinned programs can branch on the original tool error strings.
+read_error : File.ReadBeneathError -> Str
+read_error = |error| match error {
+	NotFound => "No such file or directory"
+	PermissionDenied => "Permission denied"
+	InvalidPath => "InvalidPath"
+	InvalidUtf8 => "InvalidUtf8"
+	FileTooBig => "StreamTooLong"
+	ReadFailed(detail) => detail
+}
+
+write_error : File.ReplaceBeneathError -> Str
+write_error = |error| match error {
+	ParentNotFound => "No such file or directory"
+	PermissionDenied => "Permission denied"
+	InvalidPath => "InvalidPath"
+	WriteFailed(detail) => detail
 }
 
 load_journal! = |path| {
 	bytes = match File.read_synced_bytes!(path, journal_limit) {
 		Ok(saved) => saved
-		Err({ kind: NotFound, .. }) => {
+		Err(NotFound) => {
 			_ = append_file!(path, "")?
 			[]
 		}
-		Err(error) => return Err("Read journal: ${error.detail}")
+		Err(error) => return Err("Read journal: ${Str.inspect(error)}")
 	}
 	{ retained, recorded } = recover_history(bytes)?
 	if retained < bytes.len() {
-		_ = File.shrink_synced!(path, retained).map_err(|error| "Trim journal tail: ${error.detail}")?
+		_ = File.shrink_synced!(path, retained).map_err(|error| "Trim journal tail: ${Str.inspect(error)}")?
 	}
 	Ok(recorded)
 }
@@ -188,26 +212,25 @@ journal_limit = 8 * 1024 * 1024
 bundle_limit : U64
 bundle_limit = 1024 * 1024
 
-pin! : Codemode.Agent, Str, Str, Str => Try(List(U8), Codemode.RunError)
+pin! : Repl.Agent, Str, Str, Str => Try(List(U8), Repl.RunError)
 pin! = |agent, artifact, journal, source| {
 	match File.read_synced_bytes!(journal, journal_limit) {
-		Err({ kind: NotFound, .. }) => {
-			bundle = Codemode.compile!(agent, source).map_err(
+		Err(NotFound) => {
+			bundle = Repl.compile!(agent, source).map_err(
 				|error| match error {
 					CompilationFailure(detail) => CompilationFailure(detail)
 					CompilerUnavailable(detail) => RunFailure(detail)
 				},
 			)?
-			_ = File.create_synced!(artifact, bundle).map_err(|error| RunFailure("Pin Wasm bundle: ${error.detail}"))?
+			_ = File.create_synced!(artifact, bundle).map_err(|error| RunFailure("Pin Wasm bundle: ${Str.inspect(error)}"))?
 			Ok(bundle)
 		}
 		Ok(_) => Err(RunFailure("Journal exists without its Wasm bundle"))
-		Err(error) => Err(RunFailure("Read journal: ${error.detail}"))
+		Err(error) => Err(RunFailure("Read journal: ${Str.inspect(error)}"))
 	}
 }
 
-io_error : File.Error -> Codemode.CompileError
-io_error = |e| CompilerUnavailable(e.detail)
+io_error = |error| CompilerUnavailable(Str.inspect(error))
 
 app_source : Str -> Str
 app_source = |body| {
@@ -215,19 +238,19 @@ app_source = |body| {
 	"app [main!] { pf: platform \"platform/main.roc\" }\nimport pf.Tools\nmain! = |_input| {\n    ${indented}\n}\n"
 }
 
-build! : Codemode.Agent, Str, Str, U64 => Try(List(U8), Codemode.CompileError)
+build! : Repl.Agent, Str, Str, U64 => Try(List(U8), Repl.CompileError)
 build! = |agent, source, dir, deadline| {
 	(main, tools) = match agent {
 		Router => (router_main, router_tools)
 		Worker => (worker_main, worker_tools)
 	}
 	roc = File.real_path!(".tools/roc/roc").map_err(io_error)?
-	bridge = File.real_path!("build/codemode/wasm-host.o").map_err(io_error)?
+	bridge = File.real_path!("build/repl/wasm-host.o").map_err(io_error)?
 	File.create_dir_all!("${dir}/platform").map_err(io_error)?
 	File.write!("${dir}/platform/main.roc", main.to_utf8()).map_err(io_error)?
 	File.write!("${dir}/platform/Tools.roc", tools.to_utf8()).map_err(io_error)?
-	File.write!("${dir}/codemode.roc", app_source(source).to_utf8()).map_err(io_error)?
-	build = command!(dir, deadline, [roc, "build", "--jobs=1", "--no-cache", "--opt=dev", "--target=wasm32", "--output=script.a", "codemode.roc"])?
+	File.write!("${dir}/repl.roc", app_source(source).to_utf8()).map_err(io_error)?
+	build = command!(dir, deadline, [roc, "build", "--jobs=1", "--no-cache", "--opt=dev", "--target=wasm32", "--output=script.a", "repl.roc"])?
 	match build.status {
 		0 => {}
 		1 | 2 => {
@@ -246,7 +269,7 @@ build! = |agent, source, dir, deadline| {
 	}
 	bytes = match File.read_bytes!("${dir}/guest.wasm", bundle_limit) {
 		Ok(bundle) => bundle
-		Err({ kind: FileTooBig, .. }) => return Err(CompilationFailure("Compiled bundle too large"))
+		Err(FileTooBig) => return Err(CompilationFailure("Compiled bundle too large"))
 		Err(e) => return Err(io_error(e))
 	}
 	if bytes.take_first(8) != [0, 97, 115, 109, 1, 0, 0, 0] {
@@ -272,7 +295,7 @@ command! = |dir, deadline, argv| {
 			file_bytes: 32 * 1024 * 1024,
 			output_bytes: 4096,
 		},
-	).map_err(|e| CompilerUnavailable(e))?
+	).map_err(|e| CompilerUnavailable(Str.inspect(e)))?
 	if result.status == 124 {
 		return Err(CompilerUnavailable("Compilation timed out"))
 	}
@@ -280,7 +303,7 @@ command! = |dir, deadline, argv| {
 }
 
 append_file! = |path, line| {
-	File.append_synced!(path, line, journal_limit).map_err(|error| "Append journal: ${error.detail}")
+	File.append_synced!(path, line, journal_limit).map_err(|error| "Append journal: ${Str.inspect(error)}")
 }
 
 resolve! = |raw, recorded, path, runtime| match recorded {
@@ -293,7 +316,7 @@ resolve! = |raw, recorded, path, runtime| match recorded {
 	}
 }
 
-recover_history : List(U8) -> Try({ retained : U64, recorded : List(Codemode.Outcome) }, Str)
+recover_history : List(U8) -> Try({ retained : U64, recorded : List(Repl.Outcome) }, Str)
 recover_history = |bytes| {
 	var $end = bytes.len()
 	while $end > 0 {
@@ -308,7 +331,7 @@ recover_history = |bytes| {
 	Ok({ retained: $end, recorded })
 }
 
-parse_history : Str -> Try(List(Codemode.Outcome), Str)
+parse_history : Str -> Try(List(Repl.Outcome), Str)
 parse_history = |history| {
 	if history.is_empty() {
 		return Ok([])
@@ -331,7 +354,7 @@ parse_history = |history| {
 	Ok($outcomes)
 }
 
-encode_line : Codemode.Outcome -> Str
+encode_line : Repl.Outcome -> Str
 encode_line = |outcome| {
 	row : { v : U8, ok : Bool, text : Str }
 	row = match outcome {

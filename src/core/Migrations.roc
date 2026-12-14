@@ -2,8 +2,8 @@ import pf.Sqlite
 
 Migrations := [].{
 	Target : [Latest, DownTo(U64)]
-	Action : [Sql(Str), Rebuild(Str), Run(Sqlite.Connection => Try({}, Sqlite.Error))]
-	Entry : { number : U64, name : Str, up : Action, down : [Sql(Str), Rebuild(Str), Run(Sqlite.Connection => Try({}, Sqlite.Error)), Irreversible(Str)] }
+	Action : [Sql(Str), Rebuild(Str), Run(Sqlite.Connection => Try({}, Sqlite.ConnectionError))]
+	Entry : { number : U64, name : Str, up : Action, down : [Sql(Str), Rebuild(Str), Run(Sqlite.Connection => Try({}, Sqlite.ConnectionError)), Irreversible(Str)] }
 	Applied : { number : Str, name : Str }
 	Change : { number : U64, name : Str, direction : [Up, Down], action : Action }
 

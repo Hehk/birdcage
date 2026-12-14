@@ -6,7 +6,7 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 	sessions_directory : Storage -> Str
 	sessions_directory = |Storage.{ directory, .. }| directory
 
-	Error : [DatabaseFailed(Sqlite.Error), EmptyInstruction, NotFound, SourceNotFound, InputUnavailable, UnexpectedRow, UnknownEvent(Str), MigrationFailed(Str)]
+	Error : [DatabaseFailed(Sqlite.Failure), InvalidConnection, InvalidStatement, EmptyInstruction, NotFound, SourceNotFound, InputUnavailable, UnexpectedRow, UnknownEvent(Str), MigrationFailed(Str)]
 	Message : { role : Str, content : Str }
 	SessionInfo : { id : Str, kind : Str, title : Str, auto_title : Str, created_at : Str, updated_at : Str, deleted_at : Str, summary : Str }
 	SessionCursor : { activity : Str, id : Str }
@@ -27,11 +27,11 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 	ChatMessage : { role : Str, content : Str, session_id ?: Str }
 	Candidate : { id : Str, title : Str, summary : Str, opening : Str, latest_outcome : Str, active_instruction : Str }
 
-	close! = |Storage.{ db, .. }| Sqlite.close!(db).map_err(|error| DatabaseFailed(error))
+	close! = |Storage.{ db, .. }| Sqlite.close!(db).map_err(connection_error)
 
 	open! : Str, Migrations.Target => Try(Storage, Error)
 	open! = |directory, target| {
-		db = Sqlite.open!("${directory}/sessions.sqlite3").map_err(|error| DatabaseFailed(error))?
+		db = Sqlite.open!("${directory}/sessions.sqlite3").map_err(|SqliteError(info)| DatabaseFailed(info))?
 		match initialize!(db, target) {
 			Ok({}) => Ok(Storage.{ db, directory })
 			Err(error) => {
@@ -385,9 +385,9 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 		UnexpectedRow => "Unexpected SQLite row"
 		UnknownEvent(kind) => "Unexpected turn event: ${kind}"
 		MigrationFailed(detail) => detail
-		DatabaseFailed(InvalidConnection) => "Invalid SQLite connection"
-		DatabaseFailed(InvalidStatement) => "Invalid SQLite statement"
-		DatabaseFailed(SqliteError({ code, detail })) => "SQLite ${Str.inspect(code)}: ${detail}"
+		InvalidConnection => "Invalid SQLite connection"
+		InvalidStatement => "Invalid SQLite statement"
+		DatabaseFailed({ code, detail }) => "SQLite ${Str.inspect(code)}: ${detail}"
 	}
 }
 
@@ -640,19 +640,19 @@ initialize! = |db, target| {
 		return Err(MigrationFailed("Unsupported unversioned database. Stop the server, move the entire sessions directory aside, and start with a fresh directory."))
 	}
 	changes = Migrations.plan(MigrationRegistry.entries, applied, target).map_err(|why| MigrationFailed(why))?
-	Sqlite.enable_wal!(db).map_err(|error| DatabaseFailed(error))?
-	Sqlite.exec!(db, "PRAGMA foreign_keys = ON").map_err(|error| DatabaseFailed(error))?
+	Sqlite.enable_wal!(db).map_err(connection_error)?
+	exec!(db, "PRAGMA foreign_keys = ON")?
 	for change in changes {
 		rebuild = match change.action {
 			Rebuild(_) => True
 			_ => False
 		}
 		if rebuild {
-			Sqlite.exec!(db, "PRAGMA foreign_keys = OFF").map_err(|error| DatabaseFailed(error))?
+			exec!(db, "PRAGMA foreign_keys = OFF")?
 		}
 		transaction!(db, || apply_change!(db, change)).map_err(|error| MigrationFailed("Migration ${Str.inspect(change.number)} ${change.name} (${Str.inspect(change.direction)}): ${Storage.error_message(error)}"))?
 		if rebuild {
-			Sqlite.exec!(db, "PRAGMA foreign_keys = ON").map_err(|error| DatabaseFailed(error))?
+			exec!(db, "PRAGMA foreign_keys = ON")?
 		}
 	}
 	Ok({})
@@ -664,7 +664,7 @@ apply_change! = |db, change| {
 		Sql(sql) | Rebuild(sql) => Sqlite.exec!(db, sql)
 		Run(run!) => run!(db)
 	}
-	result.map_err(|error| DatabaseFailed(error))?
+	result.map_err(connection_error)?
 	params = [Str.inspect(change.number), change.name]
 	match change.direction {
 		Up => execute!(db, "INSERT INTO schema_migrations (number, name) VALUES (?1, ?2)", params)?
@@ -678,21 +678,33 @@ apply_change! = |db, change| {
 	}
 }
 
+connection_error : Sqlite.ConnectionError -> Storage.Error
+connection_error = |error| match error {
+	InvalidConnection => InvalidConnection
+	SqliteError(info) => DatabaseFailed(info)
+}
+
+statement_error : Sqlite.StatementError -> Storage.Error
+statement_error = |error| match error {
+	InvalidStatement => InvalidStatement
+	SqliteError(info) => DatabaseFailed(info)
+}
+
+exec! : Sqlite.Connection, Str => Try({}, Storage.Error)
+exec! = |db, sql| Sqlite.exec!(db, sql).map_err(connection_error)
+
 # BEGIN may yield while waiting for a writer lock. Once it succeeds, the body must use only non-yielding SQLite effects.
 transaction! : Sqlite.Connection, (() => Try(a, Storage.Error)) => Try(a, Storage.Error)
 transaction! = |db, action!| {
-	Sqlite.begin_immediate!(db).map_err(|error| DatabaseFailed(error))?
+	Sqlite.begin_immediate!(db).map_err(connection_error)?
 	result = match action!() {
-		Ok(value) => match Sqlite.exec!(db, "COMMIT") {
-			Ok({}) => Ok(value)
-			Err(error) => Err(DatabaseFailed(error))
-		}
+		Ok(value) => exec!(db, "COMMIT").map_ok(|_| value)
 		Err(error) => Err(error)
 	}
 	match result {
 		Ok(value) => Ok(value)
 		Err(error) => {
-			Sqlite.exec!(db, "ROLLBACK").map_err(|rollback| DatabaseFailed(rollback))?
+			exec!(db, "ROLLBACK")?
 			Err(error)
 		}
 	}
@@ -700,12 +712,12 @@ transaction! = |db, action!| {
 
 with_statement! : Sqlite.Connection, Str, List(Str), (Sqlite.Statement => Try(a, Storage.Error)) => Try(a, Storage.Error)
 with_statement! = |db, sql, params, action!| {
-	statement = Sqlite.prepare!(db, sql).map_err(|error| DatabaseFailed(error))?
+	statement = Sqlite.prepare!(db, sql).map_err(connection_error)?
 	result = use_statement!(statement, params, action!)
 	finalized = Sqlite.finalize!(statement)
 	match result {
 		Ok(value) => {
-			finalized.map_err(|error| DatabaseFailed(error))?
+			finalized.map_err(statement_error)?
 			Ok(value)
 		}
 		Err(error) => Err(error)
@@ -716,7 +728,7 @@ use_statement! : Sqlite.Statement, List(Str), (Sqlite.Statement => Try(a, Storag
 use_statement! = |statement, params, action!| {
 	var $index = 1
 	for param in params {
-		Sqlite.bind_text!(statement, $index, param).map_err(|error| DatabaseFailed(error))?
+		Sqlite.bind_text!(statement, $index, param).map_err(statement_error)?
 		$index = $index + 1
 	}
 	action!(statement)
@@ -728,7 +740,7 @@ execute! = |db, sql, params| with_statement!(
 	sql,
 	params,
 	|statement| {
-		step = Sqlite.step!(statement).map_err(|error| DatabaseFailed(error))?
+		step = Sqlite.step!(statement).map_err(statement_error)?
 		match step {
 			Done => Ok({})
 			Row => Err(UnexpectedRow)
@@ -743,7 +755,7 @@ query_rows! : Sqlite.Connection, Str, List(Str), (Sqlite.Statement => Try(a, Sto
 query_rows! = |db, sql, params, read_row!| with_statement!(db, sql, params, |statement| rows!(statement, read_row!, []))
 
 column! : Sqlite.Statement, I32 => Try(Str, Storage.Error)
-column! = |statement, index| Sqlite.column_text!(statement, index).map_err(|error| DatabaseFailed(error))
+column! = |statement, index| Sqlite.column_text!(statement, index).map_err(statement_error)
 
 insert_id! : Sqlite.Connection, Str, List(Str) => Try(Str, Storage.Error)
 insert_id! = |db, sql, params| match query!(db, sql, params)? {
@@ -753,7 +765,7 @@ insert_id! = |db, sql, params| match query!(db, sql, params)? {
 
 rows! : Sqlite.Statement, (Sqlite.Statement => Try(a, Storage.Error)), List(a) => Try(List(a), Storage.Error)
 rows! = |statement, read_row!, rows| {
-	step = Sqlite.step!(statement).map_err(|error| DatabaseFailed(error))?
+	step = Sqlite.step!(statement).map_err(statement_error)?
 	match step {
 		Done => Ok(rows)
 		Row => {
