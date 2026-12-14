@@ -2,8 +2,8 @@ import config.Config
 import config.Yaml
 
 Github := [].{
-	Workflow : { name : Str, on : List(Event), jobs : Dict(JobId, Job) }
-	Event : [Push, PullRequest]
+	Workflow : { name : Str, on : Triggers, concurrency : [Unlimited, CancelPrevious(Str)], jobs : Dict(JobId, Job) }
+	Triggers : { push : [Never, All, Branch(Str)], pull_request : Bool }
 	Job : { runs_on : [UbuntuLatest, Ubuntu2404], timeout : [Default, Minutes(U16)], steps : List(Step) }
 	Step : [Run(Str), Uses({ action : Str, ref : Str, inputs : List((Str, Yaml)) })]
 	Rule : Workflow -> List(Config.Issue)
@@ -76,7 +76,7 @@ Github := [].{
 validate : Github.Workflow -> List(Config.Issue)
 validate = |ci| {
 	var $issues = []
-	if ci.on.is_empty() {
+	if ci.on.push == Never and !ci.on.pull_request {
 		$issues = $issues.append(Error("workflow has no triggers"))
 	}
 	if ci.jobs.is_empty() {
@@ -97,14 +97,19 @@ id_char : U8 -> Bool
 id_char = |c| id_start(c) or c == '-' or (c >= '0' and c <= '9')
 
 yaml : Github.Workflow -> Str
-yaml = |ci| Yaml.encode(
-	Map([
+yaml = |ci| {
+	fields = [
 		("name", Text(ci.name)),
-		("on", Seq(ci.on.map(event_yaml))),
+		("on", triggers_yaml(ci.on)),
 		("permissions", Map([("contents", Text("read"))])),
-		("jobs", Map(ci.jobs.to_list().map(|(id, job)| (id.to_str(), job_yaml(job))))),
-	]),
-)
+	]
+	with_concurrency = match ci.concurrency {
+		Unlimited => fields
+		CancelPrevious(group) => fields.append(("concurrency", Map([("group", Text(group)), ("cancel-in-progress", Flag(True))])))
+	}
+	jobs = ci.jobs.to_list().map(|(id, job)| (id.to_str(), job_yaml(job)))
+	Yaml.encode(Map(with_concurrency.append(("jobs", Map(jobs)))))
+}
 
 is_sha : Str -> Bool
 is_sha = |ref| {
@@ -112,10 +117,14 @@ is_sha = |ref| {
 	bytes.len() == 40 and bytes.all(|c| (c >= 'a' and c <= 'f') or (c >= '0' and c <= '9'))
 }
 
-event_yaml : Github.Event -> Yaml
-event_yaml = |event| match event {
-	Push => Text("push")
-	PullRequest => Text("pull_request")
+triggers_yaml : Github.Triggers -> Yaml
+triggers_yaml = |triggers| {
+	push = match triggers.push {
+		Never => []
+		All => [("push", Map([]))]
+		Branch(name) => [("push", Map([("branches", Seq([Text(name)]))]))]
+	}
+	Map(if (triggers.pull_request) push.append(("pull_request", Map([]))) else push)
 }
 
 job_yaml : Github.Job -> Yaml
@@ -143,7 +152,7 @@ step_yaml = |step| match step {
 
 expect {
 	job = { runs_on: UbuntuLatest, timeout: Default, steps: [Github.checkout("v7"), Run("just test")] }
-	workflow = { name: "CI", on: [Push], jobs: Dict.single("test", job) }
+	workflow = { name: "CI", on: { push: All, pull_request: False }, concurrency: Unlimited, jobs: Dict.single("test", job) }
 	file = Github.workflow(workflow)
 	file.content().contains("actions/checkout@v7") and file.issues() == [Error("test: actions/checkout@v7 is not pinned to a commit"), Warning("test: no job timeout")]
 }
@@ -152,7 +161,7 @@ expect {
 	pinned = Github.checkout("a".repeat(40))
 	unpinned = Github.uses("example/setup", "z".repeat(40))
 	job = { runs_on: UbuntuLatest, timeout: Minutes(5), steps: [pinned, unpinned] }
-	workflow = { name: "CI", on: [Push], jobs: Dict.single("test", job) }
+	workflow = { name: "CI", on: { push: Never, pull_request: True }, concurrency: Unlimited, jobs: Dict.single("test", job) }
 	rules = [Github.require_job_timeout(Error), Github.require_pinned_actions(Warning)]
 	match Github.workflow_with_rules(workflow, rules).issues() {
 		[Warning(message)] => message.contains("example/setup")
@@ -162,12 +171,12 @@ expect {
 
 expect {
 	job = { runs_on: UbuntuLatest, timeout: Default, steps: [] }
-	ci = { name: "CI", on: [], jobs: Dict.single("lint", job) }
+	ci = { name: "CI", on: { push: Never, pull_request: False }, concurrency: Unlimited, jobs: Dict.single("lint", job) }
 	file = Github.workflow_with_rules(ci, [])
 	file.content().contains("steps: []") and file.issues() == [Error("workflow has no triggers"), Error("lint: no steps")]
 }
 
-expect Github.workflow({ name: "CI", on: [Push], jobs: Dict.empty() }).issues() == [Error("workflow has no jobs")]
+expect Github.workflow({ name: "CI", on: { push: All, pull_request: False }, concurrency: Unlimited, jobs: Dict.empty() }).issues() == [Error("workflow has no jobs")]
 
 expect Github.JobId.parse("") == Err(Empty)
 expect ["0test", "-lint", "é"].all(|raw| Github.JobId.parse(raw) == Err(InvalidStart))

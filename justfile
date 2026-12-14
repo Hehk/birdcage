@@ -27,7 +27,7 @@ test: build
 fmt: setup
     @.tools/roc/roc scripts/fmt.roc
 
-lint: build
+lint: setup
     @.tools/roc/roc scripts/lint.roc
 
 clean:
