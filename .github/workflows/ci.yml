@@ -24,7 +24,7 @@ jobs:
         with:
           primary-key: "nix-default-${{ hashFiles('flake.nix', 'flake.lock', 'scripts/*.patch') }}"
           paths: "~/.cache/zig\nbuild/zig-cache"
-      - run: "nix develop .#default -c just test"
+      - run: "nix develop .#default -c env ZIG_DEBUG_CMD=1 just test"
   lint:
     runs-on: "ubuntu-24.04"
     timeout-minutes: 30
