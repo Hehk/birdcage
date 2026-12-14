@@ -16,6 +16,8 @@ ci = || {
 		steps: [
 			Github.checkout("3d3c42e5aac5ba805825da76410c181273ba90b1"), # v7.0.1
 			Github.uses("cachix/install-nix-action", "382a9ed9481c7c1f94f68b72ef105b3417c73877"), # v32.1.0
+			# The cache restores with sudo. Keep the parent directories of Zig's caches writable by the runner.
+			Run("mkdir -p ~/.cache build"),
 			Uses({
 				action: "nix-community/cache-nix-action",
 				ref: "7df957e333c1e5da7721f60227dbba6d06080569", # v7.0.2

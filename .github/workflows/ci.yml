@@ -19,6 +19,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: "cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877"
+      - run: "mkdir -p ~/.cache build"
       - uses: "nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569"
         with:
           primary-key: "nix-default-${{ hashFiles('flake.nix', 'flake.lock', 'scripts/*.patch') }}"
@@ -32,6 +33,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: "cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877"
+      - run: "mkdir -p ~/.cache build"
       - uses: "nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569"
         with:
           primary-key: "nix-tools-${{ hashFiles('flake.nix', 'flake.lock', 'scripts/*.patch') }}"
@@ -45,6 +47,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: "cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877"
+      - run: "mkdir -p ~/.cache build"
       - uses: "nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569"
         with:
           primary-key: "nix-tools-${{ hashFiles('flake.nix', 'flake.lock', 'scripts/*.patch') }}"
