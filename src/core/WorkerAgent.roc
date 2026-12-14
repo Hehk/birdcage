@@ -15,7 +15,7 @@ WorkerAgent := [].{
 		initial_metadata : (Str => Try(Metadata, Str)),
 	}
 
-	live : Storage, Str, Str, (Str => Try({}, Str)) -> Effects
+	live : Storage, Str, Str, (I64 => Try({}, Str)) -> Effects
 	live = |storage, openai_api_key, session_id, wake_router!| {
 		model: |input| AgentIO.request!(openai_api_key, worker_tools, input),
 		tool: |call| AgentIO.run_tool!(Repl.{ agent: Worker(session_id, wake_router!), storage }, call),
@@ -27,23 +27,24 @@ WorkerAgent := [].{
 	# Reserve a task before claiming. An open turn already has a drainer (or needs recovery).
 	wake! : Storage, Str, Effects => Try({}, Str)
 	wake! = |storage, id, effects| {
-		for event_id in storage.next_runnable_input!(id).map_err(Storage.error_message)? {
-			result = Task.after!(
-				|| storage.claim_input!({ session_id: id, event_id }),
-				|claimed| {
-					match drain!(storage, id, claimed, effects) {
-						Ok({}) => {}
-						Err(detail) => Stderr.line!("Worker ${id}: ${detail}")
-					}
-				},
-			)
-			match result {
-				Ok(_) | Err(PrepareFailed(InputUnavailable)) => {}
-				Err(PrepareFailed(error)) => return Err(Storage.error_message(error))
-				Err(Rejected(detail)) => return Err("Could not schedule worker ${id}: ${Str.inspect(detail)}")
-			}
+		input = match storage.next_runnable_input!(id).map_err(Storage.error_message)? {
+			None => return Ok({})
+			Some(row) => row
 		}
-		Ok({})
+		result = Task.after!(
+			|| storage.claim_input!(input),
+			|claimed| {
+				match drain!(storage, id, claimed, effects) {
+					Ok({}) => {}
+					Err(detail) => Stderr.line!("Worker ${id}: ${detail}")
+				}
+			},
+		)
+		match result {
+			Ok(_) | Err(PrepareFailed(InputUnavailable)) => Ok({})
+			Err(PrepareFailed(error)) => Err(Storage.error_message(error))
+			Err(Rejected(detail)) => Err("Could not schedule worker ${id}: ${Str.inspect(detail)}")
+		}
 	}
 
 	resume! : Storage, Str, Storage.ClaimedInput, Effects => Try({}, Str)
@@ -57,9 +58,9 @@ WorkerAgent := [].{
 		events = storage.turn_events!(turn).map_err(Storage.error_message)?
 		AgentIO.drive!(
 			AgentTurn.init(messages, events),
-			effects.model,
-			effects.tool,
 			{
+				model: effects.model,
+				tool: effects.tool,
 				messages: || storage.consume_messages!(id, turn),
 				accept: |block| storage.accept_block!(id, turn, block.items),
 				save: |call, output| storage.finish_call!(id, turn, call, output),
@@ -76,12 +77,12 @@ drain! = |storage, id, first, effects| {
 		start_initial_metadata!(storage, id, $claimed, effects)
 		WorkerAgent.resume!(storage, id, $claimed, effects)?
 		$claimed = match storage.next_runnable_input!(id).map_err(Storage.error_message)? {
-			[event_id] => match storage.claim_input!({ session_id: id, event_id }) {
+			None => return Ok({})
+			Some(input) => match storage.claim_input!(input) {
 				Ok(claimed) => claimed
 				Err(InputUnavailable) => return Ok({})
 				Err(error) => return Err(Storage.error_message(error))
 			}
-			_ => return Ok({})
 		}
 	}
 }

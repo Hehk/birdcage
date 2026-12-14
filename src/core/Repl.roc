@@ -14,7 +14,7 @@ import Session
 import Storage
 import Uuid
 
-Repl := { agent : [Worker(Str, (Str => Try({}, Str))), Router(Str, (Str => Try({}, Str)))], storage : Storage }.{
+Repl := { agent : [Worker(Str, (I64 => Try({}, Str))), Router(I64, (Str => Try({}, Str)))], storage : Storage }.{
 	Outcome : Try(Str, Str)
 	RunError : [CompilationFailure(Str), RunFailure(Str)]
 	Agent : [Router, Worker]
@@ -72,18 +72,18 @@ Repl := { agent : [Worker(Str, (Str => Try({}, Str))), Router(Str, (Str => Try({
 				}
 				Ok("exit status: ${status.to_str()}\n${output}${suffix}")
 			}
-			SessionsList => storage.search_sessions!("").map_ok(bounded_rows).map_err(Storage.error_message)
-			SessionsSearch(query) => storage.search_sessions!(query).map_ok(bounded_rows).map_err(Storage.error_message)
+			SessionsList => storage.search_sessions!("").map_ok(candidate_rows).map_err(Storage.error_message)
+			SessionsSearch(query) => storage.search_sessions!(query).map_ok(candidate_rows).map_err(Storage.error_message)
 			SessionsRead(id, offset, count) => if count == 0 or count > 20 {
 				Err("Expected a turn count from 1 to 20")
 			} else {
-				storage.read_turns!(id, offset, count).map_ok(bounded_rows).map_err(Storage.error_message)
+				storage.read_turns!(id, offset, count).map_ok(|rows| bounded_rows(rows.map(|{ turn_id, kind, content }| { turn_id: turn_id.to_str(), kind, content }))).map_err(Storage.error_message)
 			}
 			SendSummary(summary) => match agent {
 				Worker(id, wake!) => {
 					message = storage.queue_summary!(id, summary).map_err(Storage.error_message)?
 					notify!(wake!, message)
-					Ok(message)
+					Ok(message.to_str())
 				}
 				Router(_, _) => Err("Only workers can send summaries")
 			}
@@ -162,7 +162,7 @@ Repl := { agent : [Worker(Str, (Str => Try({}, Str))), Router(Str, (Str => Try({
 # The message is already durable. A missed wake leaves it queued for recovery.
 notify! = |wake!, id| match wake!(id) {
 	Ok({}) => {}
-	Err(detail) => Stderr.line!("Could not wake ${id}: ${detail}")
+	Err(detail) => Stderr.line!("Could not wake ${Str.inspect(id)}: ${detail}")
 }
 
 session_paths : Repl -> Session.Paths
@@ -374,6 +374,26 @@ expect recover_history("{}\npartial".to_utf8()) == Err("Invalid journal line")
 expect recover_history([0xe9, 10]) == Err("Invalid UTF-8 in journal")
 expect parse_history("{}\n") == Err("Invalid journal line")
 expect parse_history("${encode_line(Ok("a"))}\n") == Err("Invalid journal line")
+
+candidate_rows : List(Storage.Candidate) -> Str
+candidate_rows = |rows| {
+	text = |value| match value {
+		None => ""
+		Some(content) => content
+	}
+	bounded_rows(
+		rows.map(
+			|row| {
+				id: row.id,
+				title: row.title,
+				summary: row.summary,
+				opening: text(row.opening),
+				latest_outcome: text(row.latest_outcome),
+				active_instruction: text(row.active_instruction),
+			},
+		),
+	)
+}
 
 bounded_rows : List(a) -> Str where [a.Json.Encodable([])]
 bounded_rows = |matches| {

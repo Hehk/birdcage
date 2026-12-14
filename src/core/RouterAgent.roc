@@ -10,14 +10,15 @@ RouterAgent := [].{
 	run! : Storage, (Str => Try({}, Str)), AgentIO.Model => Try({}, Str)
 	run! = |storage, wake!, model!| {
 		while True {
-			{ id, message } = match storage.next_route!().map_err(Storage.error_message)? {
-				[first] => first
-				_ => return Ok({})
+			{ id, role, content } = match storage.next_route!().map_err(Storage.error_message)? {
+				Some(first) => first
+				None => return Ok({})
 			}
+			message = { role, content }
 			log = storage.router_log!(id).map_err(Storage.error_message)?
 			recent_chat = storage.recent_chat!(id).map_err(Storage.error_message)?
 			initial = RouterLog.resume(
-				id,
+				id.to_str(),
 				[
 					{ role: "developer", content: instructions },
 					{ role: "user", content: Json.to_str({ message, recent_chat }) },
@@ -27,14 +28,14 @@ RouterAgent := [].{
 			runtime = Repl.{ agent: Router(id, wake!), storage }
 			AgentIO.drive!(
 				initial,
-				model!,
-				|call| AgentIO.run_tool!(runtime, call),
 				{
+					model: model!,
+					tool: |call| AgentIO.run_tool!(runtime, call),
 					messages: || storage.consume_router_messages!(id).map_ok(|batch| batch.map(RouterLog.message_text)),
-					accept: |block| storage.accept_router_block!(id, Json.to_str(block.replies), RouterLog.events_for(id, block)),
+					accept: |block| storage.accept_router_block!(id, Json.to_str(block.replies), RouterLog.call_ids(id.to_str(), block)),
 					save: |call, output| storage.finish_router_call!(id, call.call_id, output),
 					finish: |text| storage.try_finish_route!(id, text),
-					fail: |detail| storage.fail_route!(id, "Routing stopped for message ${id}: ${detail}"),
+					fail: |detail| storage.fail_route!(id, "Routing stopped for message ${id.to_str()}: ${detail}"),
 				},
 			)?
 		}

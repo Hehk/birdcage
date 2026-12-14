@@ -6,7 +6,9 @@ import Storage
 AgentIO := [].{
 	Model : List(OpenAI.InputItem) => Try(List(OpenAI.Reply), OpenAI.Error)
 	Tool : AgentTurn.Call => Try(Str, Str)
-	Log : {
+	Runtime : {
+		model : Model,
+		tool : Tool,
 		messages : (() => Try(List(Str), Storage.Error)),
 		accept : (AgentTurn.Block => Try(Storage.BlockResult, Storage.Error)),
 		save : (AgentTurn.Call, Str => Try({}, Storage.Error)),
@@ -14,31 +16,41 @@ AgentIO := [].{
 		fail : (Str => Try({}, Storage.Error)),
 	}
 
-	drive! : (AgentTurn.State, AgentTurn.Cmd), Model, Tool, Log => Try({}, Str)
-	drive! = |initial, model!, tool!, log| {
-		messages! = log.messages
-		accept! = log.accept
-		save! = log.save
-		finish! = log.finish
-		fail! = log.fail
-		var $next = initial
-		while True {
-			(state, cmd) = $next
-			action = match cmd {
-				CheckMessages => Messages(messages!().map_err(Storage.error_message)?)
-				RequestModel(input) => ModelReplied(model!(input).map_err(OpenAI.error_message))
-				AcceptBlock(block) => BlockChecked(accept!(block).map_err(Storage.error_message)?)
-				RunTool(call) => ToolCompleted(tool!(call))
-				SaveResult(call, output) => {
-					save!(call, output).map_err(Storage.error_message)?
-					ResultSaved({ call_event_id: call.event_id, output })
-				}
-				TryFinish(text) => FinishAttempted(finish!(text).map_err(Storage.error_message)?)
-				Fail(detail) => return fail!(detail).map_err(Storage.error_message)
-				LeaveOpen(detail) => return Err(detail)
-				Done => return Ok({})
+	drive! : AgentTurn.State, Runtime => Try({}, Str)
+	drive! = |initial, runtime| {
+		var $state = initial
+		while $state.phase != Done {
+			action = perform!(runtime, $state)?
+			$state = AgentTurn.update($state, action)
+		}
+		Ok({})
+	}
+
+	perform! : Runtime, AgentTurn.State => Try(AgentTurn.Action, Str)
+	perform! = |runtime, state| {
+		messages! = runtime.messages
+		model! = runtime.model
+		accept! = runtime.accept
+		tool! = runtime.tool
+		save! = runtime.save
+		finish! = runtime.finish
+		fail! = runtime.fail
+		match state.phase {
+			CheckingMessages | CheckingAfterFailure(_) => Ok(Messages(messages!().map_err(Storage.error_message)?))
+			AwaitingModel => Ok(ModelReplied(model!(state.conversation.input).map_err(OpenAI.error_message)))
+			CommittingBlock(block) => Ok(BlockChecked(accept!(block).map_err(Storage.error_message)?))
+			RunningTool(call) => Ok(ToolCompleted(tool!(call)))
+			CommittingResult(call, output) => {
+				save!(call, output).map_err(Storage.error_message)?
+				Ok(ResultSaved)
 			}
-			$next = AgentTurn.update(state, action)
+			Finishing(text) => Ok(FinishAttempted(finish!(text).map_err(Storage.error_message)?))
+			CommittingFailure(detail) => {
+				fail!(detail).map_err(Storage.error_message)?
+				Ok(FailureSaved)
+			}
+			LeaveOpen(detail) => Err(detail)
+			Done => Err("Cannot perform a finished turn")
 		}
 	}
 
@@ -57,8 +69,12 @@ AgentIO := [].{
 
 	run_tool! : Repl, AgentTurn.Call => Try(Str, Str)
 	run_tool! = |runtime, call| {
+		event_id = match call.event_id {
+			WorkerCall(id) => id.to_str()
+			RouterCall(id) => id
+		}
 		result = match repl_source(call.arguments) {
-			Ok(source) => runtime.run!(call.event_id, source)?
+			Ok(source) => runtime.run!(event_id, source)?
 			Err(detail) => Err(detail)
 		}
 		match result {

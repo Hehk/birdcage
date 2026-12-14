@@ -6,24 +6,24 @@ RouterLog := [].{
 	message_text : Storage.Message -> Str
 	message_text = |message| Json.to_str({ message: message })
 
-	resume : Str, List(Storage.Message), List(Storage.RouterEvent) -> Try((AgentTurn.State, AgentTurn.Cmd), Str)
+	resume : Str, List(Storage.Message), List(Storage.RouterEvent) -> Try(AgentTurn.State, Str)
 	resume = |source, messages, log| {
-		var $step = AgentTurn.init(messages, [])
+		var $state = AgentTurn.init(messages, [])
 		for entry in log {
-			(state, _) = $step
-			events = decode(source, state, entry)?
-			$step = AgentTurn.advance(state, events)
-			match $step {
-				(_, LeaveOpen(detail)) => return Err(detail)
+			conversation = $state.conversation
+			events = decode(source, conversation, entry)?
+			$state = AgentTurn.advance(conversation, events)
+			match $state.phase {
+				LeaveOpen(detail) => return Err(detail)
 				_ => {}
 			}
 		}
-		Ok($step)
+		Ok($state)
 	}
 
-	# The REPL journal is addressed by source-round, with a suffix only for multi-call blocks.
-	events_for : Str, AgentTurn.Block -> List(Storage.TurnEvent)
-	events_for = |source, block| {
+	# REPL journals use source-round, with a suffix only for multi-call blocks.
+	call_ids : Str, AgentTurn.Block -> List(Storage.CallId)
+	call_ids = |source, block| {
 		var $count = 0.U64
 		for item in block.items {
 			match item {
@@ -34,50 +34,38 @@ RouterLog := [].{
 			}
 		}
 		base = "${source}-${block.round.to_str()}"
-		var $index = 0.U64
-		var $events = []
-		for item in block.items {
-			event = match item {
-				Assistant(text) => Assistant(text)
-				Answer(text) => Answer(text)
-				Reasoning(json) => Reasoning(json)
-				Call(call) => {
-					$index = $index + 1
-					id = if $count == 1 {
-						base
-					} else {
-						"${base}-${$index.to_str()}"
-					}
-					Call(id, call)
-				}
-			}
-			$events = $events.append(event)
+		if $count == 1 {
+			return [RouterCall(base)]
 		}
-		$events
+		var $ids = []
+		while $ids.len() < $count {
+			$ids = $ids.append(RouterCall("${base}-${($ids.len() + 1).to_str()}"))
+		}
+		$ids
 	}
 }
 
-decode : Str, AgentTurn.State, Storage.RouterEvent -> Try(List(Storage.TurnEvent), Str)
-decode = |source, state, entry| match entry {
+decode : Str, AgentTurn.Conversation, Storage.RouterEvent -> Try(List(Storage.TurnEvent), Str)
+decode = |source, conversation, entry| match entry {
 	ModelResponse(content) => {
-		if !state.calls.is_empty() or state.outcome != Pending or state.round >= AgentTurn.round_limit {
+		if !conversation.calls.is_empty() or conversation.answer != Pending or conversation.round >= AgentTurn.round_limit {
 			return Err("Unexpected router response")
 		}
 		replies = Json.parse(content).map_err(|_| "Invalid router response")?
-		block = AgentTurn.block(state.round + 1, Ok(replies))?
-		Ok(RouterLog.events_for(source, block))
+		block = AgentTurn.block(conversation.round + 1, Ok(replies))?
+		AgentTurn.committed_events(block, RouterLog.call_ids(source, block))
 	}
 	ToolResult(content) => {
 		result : Try({ call_id : Str, output : Str }, _)
 		result = Json.parse(content)
 		{ call_id, output } = result.map_err(|_| "Invalid router result")?
-		match state.calls {
+		match conversation.calls {
 			[call, ..] if call.call_id == call_id => Ok([ToolResult({ call_event_id: call.event_id, output })])
 			_ => Err("Unexpected router tool result")
 		}
 	}
 	Inbox(content) => {
-		if !state.calls.is_empty() {
+		if !conversation.calls.is_empty() {
 			return Err("Unexpected router messages")
 		}
 		messages : Try(List(Storage.Message), _)
@@ -93,9 +81,14 @@ expect {
 	response = ModelResponse(Json.to_str(replies))
 	result = ToolResult(Json.to_str({ call_id: "a", output: "sent" }))
 	match (RouterLog.resume("42", [], [response]), RouterLog.resume("42", [], [response, result])) {
-		(Ok((_, RunTool(call))), Ok((saved, CheckMessages))) => {
-			(_, next) = AgentTurn.update(saved, Messages([]))
-			call.event_id == "42-1" and next == RequestModel(replies.map(OpenAI.replay_item).append(OpenAI.tool_output("a", "sent")))
+		(Ok(calling), Ok(saved)) => {
+			saving = AgentTurn.update(calling, ToolCompleted(Ok("sent")))
+			live = AgentTurn.update(saving, ResultSaved)
+			next = AgentTurn.update(saved, Messages([]))
+			match calling.phase {
+				RunningTool(call) => call.event_id == RouterCall("42-1") and live == saved and next.phase == AwaitingModel and next.conversation.input == replies.map(OpenAI.replay_item).append(OpenAI.tool_output("a", "sent"))
+				_ => False
+			}
 		}
 		_ => False
 	}
@@ -113,7 +106,7 @@ expect {
 	run_b = RouterLog.resume("42", [], [response, first])
 	wrong_order = RouterLog.resume("42", [], [response, second])
 	match (run_a, run_b, wrong_order) {
-		(Ok((_, RunTool(left))), Ok((_, RunTool(right))), Err(_)) => left.event_id == "42-1-1" and left.call_id == "a" and right.event_id == "42-1-2" and right.call_id == "b"
+		(Ok({ phase: RunningTool(left), .. }), Ok({ phase: RunningTool(right), .. }), Err(_)) => left.event_id == RouterCall("42-1-1") and left.call_id == "a" and right.event_id == RouterCall("42-1-2") and right.call_id == "b"
 		_ => False
 	}
 }
@@ -123,29 +116,21 @@ expect {
 	correction = RouterLog.message_text({ role: "user", content: "only the parser" })
 	call = { name: "repl", call_id: "assign", arguments: "{}" }
 	match RouterLog.resume("42", [opening], []) {
-		Ok((initial, CheckMessages)) => {
-			(ready, _) = AgentTurn.update(initial, Messages([]))
-			(proposed, accept) = AgentTurn.update(ready, ModelReplied(Ok([ToolCall(call)])))
-			(interrupted, refresh) = AgentTurn.update(proposed, BlockChecked(Superseded))
-			(_, retry) = AgentTurn.update(interrupted, Messages([correction]))
-			match (accept, refresh, retry) {
-				(AcceptBlock(_), CheckMessages, RequestModel(input)) => input == [OpenAI.message_item(opening), OpenAI.message_item({ role: "user", content: correction })]
-				_ => False
-			}
+		Ok(initial) => {
+			ready = AgentTurn.update(initial, Messages([]))
+			proposed = AgentTurn.update(ready, ModelReplied(Ok([ToolCall(call)])))
+			interrupted = AgentTurn.update(proposed, BlockChecked(Superseded))
+			retry = AgentTurn.update(interrupted, Messages([correction]))
+			retry.phase == AwaitingModel and retry.conversation.input == [OpenAI.message_item(opening), OpenAI.message_item({ role: "user", content: correction })]
 		}
-		_ => False
+		Err(_) => False
 	}
 }
 
 expect {
-	replies : List(OpenAI.Reply)
-	replies = []
-	match RouterLog.resume("42", [], [ModelResponse(Json.to_str(replies))]) {
-		Ok((answered, CheckMessages)) => {
-			(_, finish) = AgentTurn.update(answered, Messages([]))
-			finish == TryFinish("")
-		}
-		_ => False
+	match RouterLog.resume("42", [], [ModelResponse("[]")]) {
+		Ok(answered) => AgentTurn.update(answered, Messages([])).phase == Finishing("")
+		Err(_) => False
 	}
 }
 
@@ -157,12 +142,12 @@ expect {
 	summary = { role: "worker", content: "finished" }
 	inbox = Inbox(Json.to_str([correction, summary]))
 	match (RouterLog.resume("42", [], [response]), RouterLog.resume("42", [], [response, inbox])) {
-		(Ok((answered, CheckMessages)), Ok((resumed, CheckMessages))) => {
-			(_, finish) = AgentTurn.update(answered, Messages([]))
-			(_, live) = AgentTurn.update(answered, Messages([RouterLog.message_text(correction), RouterLog.message_text(summary)]))
-			(_, retry) = AgentTurn.update(resumed, Messages([]))
-			match retry {
-				RequestModel([_, _, user, worker]) => finish == TryFinish("all queued") and retry == live and user.?content == Ok(Json.to_str({ message: correction })) and worker.?content == Ok(Json.to_str({ message: summary }))
+		(Ok(answered), Ok(resumed)) => {
+			finish = AgentTurn.update(answered, Messages([]))
+			live = AgentTurn.update(answered, Messages([RouterLog.message_text(correction), RouterLog.message_text(summary)]))
+			retry = AgentTurn.update(resumed, Messages([]))
+			match retry.conversation.input {
+				[_, _, user, worker] => finish.phase == Finishing("all queued") and retry == live and user.?content == Ok(Json.to_str({ message: correction })) and worker.?content == Ok(Json.to_str({ message: summary }))
 				_ => False
 			}
 		}
@@ -174,13 +159,13 @@ expect {
 	call = { name: "repl", call_id: "a", arguments: "{}" }
 	bad : List(OpenAI.Reply)
 	bad = [ToolCall(call), ToolCall(call)]
-	(initial, _) = AgentTurn.init([], [])
-	(ready, _) = AgentTurn.update(initial, Messages([]))
-	(failed, refresh) = AgentTurn.update(ready, ModelReplied(Ok(bad)))
-	(_, failure) = AgentTurn.update(failed, Messages([]))
+	initial = AgentTurn.init([], [])
+	ready = AgentTurn.update(initial, Messages([]))
+	failed = AgentTurn.update(ready, ModelReplied(Ok(bad)))
+	failure = AgentTurn.update(failed, Messages([]))
 	replayed = RouterLog.resume("42", [], [ModelResponse(Json.to_str(bad))])
-	match (refresh, failure, replayed) {
-		(CheckMessages, Fail(_), Err(_)) => True
+	match (failed.phase, failure.phase, replayed) {
+		(CheckingAfterFailure(_), CommittingFailure(_), Err(_)) => True
 		_ => False
 	}
 }
@@ -197,9 +182,9 @@ expect {
 	last = RouterLog.resume("42", [], $log.append(response))
 	limit = RouterLog.resume("42", [], $log.append(response).append(result))
 	match (last, limit) {
-		(Ok((_, RunTool(call))), Ok((saved, CheckMessages))) => {
-			(_, cmd) = AgentTurn.update(saved, Messages([]))
-			call.event_id == "42-64" and cmd == Fail("Agent turn round limit reached")
+		(Ok({ phase: RunningTool(call), .. }), Ok(saved)) => {
+			next = AgentTurn.update(saved, Messages([]))
+			call.event_id == RouterCall("42-64") and next.phase == CommittingFailure("Agent turn round limit reached")
 		}
 		_ => False
 	}

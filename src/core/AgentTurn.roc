@@ -3,64 +3,69 @@ import Storage
 
 AgentTurn := [].{
 	Call : Storage.PendingCall
-	State : {
+	State : { conversation : Conversation, phase : Phase }
+	Conversation : {
 		input : List(OpenAI.InputItem),
 		calls : List(Call),
 		round : U64,
-		outcome : [Pending, Answer(Str), Failed(Str)],
+		answer : [Pending, Answer(Str)],
 	}
 	Block : { round : U64, replies : List(OpenAI.Reply), items : List(Storage.BlockItem) }
+	Phase : [
+		CheckingMessages,
+		CheckingAfterFailure(Str),
+		AwaitingModel,
+		CommittingBlock(Block),
+		RunningTool(Call),
+		CommittingResult(Call, Str),
+		Finishing(Str),
+		CommittingFailure(Str),
+		Done,
+		LeaveOpen(Str),
+	]
 	Action : [
 		Messages(List(Str)),
 		ModelReplied(Try(List(OpenAI.Reply), Str)),
 		BlockChecked(Storage.BlockResult),
 		ToolCompleted(Try(Str, Str)),
-		ResultSaved({ call_event_id : Str, output : Str }),
+		ResultSaved,
 		FinishAttempted(Bool),
-	]
-	Cmd : [
-		CheckMessages,
-		RequestModel(List(OpenAI.InputItem)),
-		AcceptBlock(Block),
-		RunTool(Call),
-		SaveResult(Call, Str),
-		TryFinish(Str),
-		Done,
-		Fail(Str),
-		LeaveOpen(Str),
+		FailureSaved,
 	]
 
 	round_limit : U64
 	round_limit = 64
 
-	init : List(Storage.Message), List(Storage.TurnEvent) -> (State, Cmd)
-	init = |messages, events| advance({ input: messages.map(OpenAI.message_item), calls: [], round: 0, outcome: Pending }, events)
+	init : List(Storage.Message), List(Storage.TurnEvent) -> State
+	init = |messages, events| advance({ input: messages.map(OpenAI.message_item), calls: [], round: 0, answer: Pending }, events)
 
-	update : State, Action -> (State, Cmd)
-	update = |state, action| match action {
-		Messages(texts) => {
-			ready = with_messages(state, texts)
-			cmd = match ready.outcome {
-				Answer(text) => TryFinish(text)
-				Failed(detail) => Fail(detail)
-				Pending if ready.round >= round_limit => Fail("Agent turn round limit reached")
-				Pending => RequestModel(ready.input)
+	update : State, Action -> State
+	update = |state, action| match (state.phase, action) {
+		(CheckingAfterFailure(detail), Messages([])) => { ..state, phase: CommittingFailure(detail) }
+		(CheckingMessages, Messages(texts)) | (CheckingAfterFailure(_), Messages(texts)) => {
+			conversation = with_messages(state.conversation, texts)
+			phase = match conversation.answer {
+				Answer(text) => Finishing(text)
+				Pending if conversation.round >= round_limit => CommittingFailure("Agent turn round limit reached")
+				Pending => AwaitingModel
 			}
-			(ready, cmd)
+			{ conversation, phase }
 		}
-		ModelReplied(response) => match block(state.round + 1, response) {
-			Ok(proposal) => (state, AcceptBlock(proposal))
-			Err(detail) => ({ ..state, outcome: Failed(detail) }, CheckMessages)
+		(AwaitingModel, ModelReplied(response)) => match block(state.conversation.round + 1, response) {
+			Ok(proposal) => { ..state, phase: CommittingBlock(proposal) }
+			Err(detail) => { ..state, phase: CheckingAfterFailure(detail) }
 		}
-		BlockChecked(Superseded) | FinishAttempted(False) => (state, CheckMessages)
-		BlockChecked(Accepted(events)) => advance(state, events)
-		ToolCompleted(Err(detail)) => (state, LeaveOpen(detail))
-		ToolCompleted(Ok(output)) => match state.calls {
-			[call, ..] => (state, SaveResult(call, output))
-			[] => (state, LeaveOpen("Tool result without its pending call"))
+		(CommittingBlock(_), BlockChecked(Superseded)) | (Finishing(_), FinishAttempted(False)) => { ..state, phase: CheckingMessages }
+		(CommittingBlock(proposal), BlockChecked(Accepted(ids))) => match committed_events(proposal, ids) {
+			Ok(events) => advance(state.conversation, events)
+			Err(detail) => { ..state, phase: LeaveOpen(detail) }
 		}
-		ResultSaved(result) => advance(state, [ToolResult(result)])
-		FinishAttempted(True) => (state, Done)
+		(RunningTool(_), ToolCompleted(Err(detail))) => { ..state, phase: LeaveOpen(detail) }
+		(RunningTool(call), ToolCompleted(Ok(output))) => { ..state, phase: CommittingResult(call, output) }
+		(CommittingResult(call, output), ResultSaved) => advance(state.conversation, [ToolResult({ call_event_id: call.event_id, output })])
+		(Finishing(_), FinishAttempted(True)) | (CommittingFailure(_), FailureSaved) => { ..state, phase: Done }
+		(Done, _) | (LeaveOpen(_), _) => state
+		_ => { ..state, phase: LeaveOpen("Unexpected action for current turn phase") }
 	}
 
 	block : U64, Try(List(OpenAI.Reply), Str) -> Try(Block, Str)
@@ -106,179 +111,193 @@ AgentTurn := [].{
 		})
 	}
 
-	advance : State, List(Storage.TurnEvent) -> (State, Cmd)
-	advance = |state, events| match apply(state, events) {
-		Err(detail) => (state, LeaveOpen(detail))
+	committed_events : Block, List(Storage.CallId) -> Try(List(Storage.TurnEvent), Str)
+	committed_events = |proposal, ids| {
+		var $remaining = ids
+		var $events = []
+		for item in proposal.items {
+			event = match item {
+				Assistant(text) => Assistant(text)
+				Answer(text) => Answer(text)
+				Reasoning(json) => Reasoning(json)
+				Call(call) => match $remaining {
+					[] => return Err("Missing committed tool call ID")
+					[id, .. as rest] => {
+						$remaining = rest
+						Call(id, call)
+					}
+				}
+			}
+			$events = $events.append(event)
+		}
+		if !$remaining.is_empty() {
+			return Err("Unexpected committed tool call ID")
+		}
+		Ok($events)
+	}
+
+	advance : Conversation, List(Storage.TurnEvent) -> State
+	advance = |conversation, events| match apply(conversation, events) {
+		Err(detail) => { conversation, phase: LeaveOpen(detail) }
 		Ok(next) => match next.calls {
-			[call, ..] => (next, RunTool(call))
-			[] => (next, CheckMessages)
+			[call, ..] => { conversation: next, phase: RunningTool(call) }
+			[] => { conversation: next, phase: CheckingMessages }
 		}
 	}
 }
 
-apply : AgentTurn.State, List(Storage.TurnEvent) -> Try(AgentTurn.State, Str)
+apply : AgentTurn.Conversation, List(Storage.TurnEvent) -> Try(AgentTurn.Conversation, Str)
 apply = |initial, events| {
-	var $state = initial
+	var $conversation = initial
 	for event in events {
-		state = $state
-		$state = match event {
-			Message(text) => with_messages(state, [text])
+		prior = $conversation
+		$conversation = match event {
+			Message(text) => with_messages(prior, [text])
 			Reasoning(json) => {
 				item = Json.parse(json).map_err(|_| "Invalid reasoning event")?
-				{ ..state, input: state.input.append(OpenAI.replay_item(Reasoning(item))) }
+				{ ..prior, input: prior.input.append(OpenAI.replay_item(Reasoning(item))) }
 			}
-			Assistant(text) => { ..state, input: state.input.append(OpenAI.replay_item(Text(text))), outcome: Pending }
+			Assistant(text) => { ..prior, input: prior.input.append(OpenAI.replay_item(Text(text))), answer: Pending }
 			Answer(text) => {
-				input = state.input.append(OpenAI.replay_item(Text(text)))
-				match state.outcome {
-					Answer(prior) => { ..state, input, outcome: Answer(prior.concat(text)) }
-					_ => { ..state, input, outcome: Answer(text), round: state.round + 1 }
+				input = prior.input.append(OpenAI.replay_item(Text(text)))
+				match prior.answer {
+					Answer(prefix) => { ..prior, input, answer: Answer(prefix.concat(text)) }
+					Pending => { ..prior, input, answer: Answer(text), round: prior.round + 1 }
 				}
 			}
 			Call(event_id, call) => {
-				..state,
-				calls: state.calls.append({ name: call.name, call_id: call.call_id, arguments: call.arguments, event_id }),
-				input: state.input.append(OpenAI.replay_item(ToolCall(call))),
-				round: if state.calls.is_empty() {
-					state.round + 1
+				..prior,
+				calls: prior.calls.append({ name: call.name, call_id: call.call_id, arguments: call.arguments, event_id }),
+				input: prior.input.append(OpenAI.replay_item(ToolCall(call))),
+				round: if prior.calls.is_empty() {
+					prior.round + 1
 				} else {
-					state.round
+					prior.round
 				},
 			}
 			Finished(_) => return Err("Cannot resume a finished turn")
-			ToolResult({ call_event_id, output }) => match state.calls {
-				[call, .. as rest] if call.event_id == call_event_id => { ..state, calls: rest, input: state.input.append(OpenAI.tool_output(call.call_id, output)) }
+			ToolResult({ call_event_id, output }) => match prior.calls {
+				[call, .. as rest] if call.event_id == call_event_id => { ..prior, calls: rest, input: prior.input.append(OpenAI.tool_output(call.call_id, output)) }
 				_ => return Err("Tool result without its pending call")
 			}
 		}
 	}
-	Ok($state)
+	Ok($conversation)
 }
 
-with_messages : AgentTurn.State, List(Str) -> AgentTurn.State
-with_messages = |state, texts| {
+with_messages : AgentTurn.Conversation, List(Str) -> AgentTurn.Conversation
+with_messages = |conversation, texts| {
 	if texts.is_empty() {
-		return state
+		return conversation
 	}
 	messages = texts.map(|content| OpenAI.message_item({ role: "user", content }))
-	{ ..state, input: state.input.concat(messages), outcome: Pending }
+	{ ..conversation, input: conversation.input.concat(messages), answer: Pending }
 }
 
 user = |content| OpenAI.message_item({ role: "user", content })
 
 expect {
 	call = { name: "repl", call_id: "a", arguments: "{}" }
-	(initial, check) = AgentTurn.init([], [Message("start")])
-	(ready, request) = AgentTurn.update(initial, Messages([]))
-	(proposed, accept) = AgentTurn.update(ready, ModelReplied(Ok([ToolCall(call)])))
-	(superseded, refresh) = AgentTurn.update(proposed, BlockChecked(Superseded))
-	(_, retry) = AgentTurn.update(superseded, Messages(["stop"]))
+	initial = AgentTurn.init([], [Message("start")])
+	ready = AgentTurn.update(initial, Messages([]))
+	proposed = AgentTurn.update(ready, ModelReplied(Ok([ToolCall(call)])))
+	superseded = AgentTurn.update(proposed, BlockChecked(Superseded))
+	retry = AgentTurn.update(superseded, Messages(["stop"]))
 
-	check == CheckMessages and request == RequestModel([user("start")]) and
-		accept == AcceptBlock({ round: 1, replies: [ToolCall(call)], items: [Call(call)] }) and refresh == CheckMessages and
-			retry == RequestModel([user("start"), user("stop")])
+	initial.phase == CheckingMessages and ready.phase == AwaitingModel and
+		proposed.conversation == ready.conversation and superseded == initial and
+			retry.phase == AwaitingModel and retry.conversation.input == [user("start"), user("stop")]
 }
 
 expect {
 	a = { name: "repl", call_id: "a", arguments: "{}" }
 	b = { name: "repl", call_id: "b", arguments: "{}" }
-	first = { name: "repl", call_id: "a", arguments: "{}", event_id: "10" }
-	second = { name: "repl", call_id: "b", arguments: "{}", event_id: "11" }
+	first = { name: "repl", call_id: "a", arguments: "{}", event_id: WorkerCall(10) }
+	second = { name: "repl", call_id: "b", arguments: "{}", event_id: WorkerCall(11) }
 	replies : List(OpenAI.Reply)
 	replies = [Text("Checking"), ToolCall(a), ToolCall(b)]
-	accepted : List(Storage.TurnEvent)
-	accepted = [Assistant("Checking"), Call("10", a), Call("11", b)]
-	result_a = { call_event_id: "10", output: "one" }
-	result_b = { call_event_id: "11", output: "two" }
+	initial = AgentTurn.init([], [])
+	ready = AgentTurn.update(initial, Messages([]))
+	proposed = AgentTurn.update(ready, ModelReplied(Ok(replies)))
+	calling_a = AgentTurn.update(proposed, BlockChecked(Accepted([WorkerCall(10), WorkerCall(11)])))
+	saving_a = AgentTurn.update(calling_a, ToolCompleted(Ok("one")))
+	calling_b = AgentTurn.update(saving_a, ResultSaved)
 
-	(initial, check) = AgentTurn.init([], [])
-	(ready, request) = AgentTurn.update(initial, Messages([]))
-	(proposed, accept) = AgentTurn.update(ready, ModelReplied(Ok(replies)))
-	(calling_a, run_a) = AgentTurn.update(proposed, BlockChecked(Accepted(accepted)))
-	(saving_a, save_a) = AgentTurn.update(calling_a, ToolCompleted(Ok("one")))
-	(calling_b, run_b) = AgentTurn.update(saving_a, ResultSaved(result_a))
-
-	(resumed, run_after_restart) = AgentTurn.init([], accepted.append(ToolResult(result_a)))
-	(saving_b, save_b) = AgentTurn.update(resumed, ToolCompleted(Ok("two")))
-	(completed, refresh) = AgentTurn.update(saving_b, ResultSaved(result_b))
-	(_, next) = AgentTurn.update(completed, Messages([]))
+	resumed = AgentTurn.init([], [Assistant("Checking"), Call(WorkerCall(10), a), Call(WorkerCall(11), b), ToolResult({ call_event_id: WorkerCall(10), output: "one" })])
+	saving_b = AgentTurn.update(resumed, ToolCompleted(Ok("two")))
+	completed = AgentTurn.update(saving_b, ResultSaved)
+	next = AgentTurn.update(completed, Messages([]))
 
 	input = replies.map(OpenAI.replay_item).append(OpenAI.tool_output("a", "one")).append(OpenAI.tool_output("b", "two"))
-	started = check == CheckMessages and request == RequestModel([]) and accept == AcceptBlock({ round: 1, replies, items: [Assistant("Checking"), Call(a), Call(b)] })
-	ordered = run_a == RunTool(first) and save_a == SaveResult(first, "one") and run_b == RunTool(second)
-	recovered = resumed == calling_b and run_after_restart == run_b
-	started and ordered and recovered and save_b == SaveResult(second, "two") and refresh == CheckMessages and next == RequestModel(input)
+	accepted = proposed.phase == CommittingBlock({ round: 1, replies, items: [Assistant("Checking"), Call(a), Call(b)] }) and calling_a.phase == RunningTool(first)
+	ordered = saving_a.phase == CommittingResult(first, "one") and saving_a.conversation == calling_a.conversation and calling_b.phase == RunningTool(second)
+	recovered = resumed == calling_b and saving_b.phase == CommittingResult(second, "two")
+	accepted and ordered and recovered and completed.phase == CheckingMessages and next.phase == AwaitingModel and next.conversation.input == input
 }
 
 expect {
 	call = { name: "repl", call_id: "a", arguments: "{}" }
-	(calling, run) = AgentTurn.init([], [Call("10", call)])
-	(_, interrupted) = AgentTurn.update(calling, ToolCompleted(Err("journal unavailable")))
-	match run {
-		RunTool(_) => interrupted == LeaveOpen("journal unavailable")
-		_ => False
-	}
+	calling = AgentTurn.init([], [Call(WorkerCall(10), call)])
+	interrupted = AgentTurn.update(calling, ToolCompleted(Err("journal unavailable")))
+	interrupted.phase == LeaveOpen("journal unavailable") and interrupted.conversation == calling.conversation
 }
 
 expect {
-	log = [Call("10", { name: "repl", call_id: "a", arguments: "{}" }), ToolResult({ call_event_id: "11", output: "wrong" })]
-	(_, cmd) = AgentTurn.init([], log)
-	match cmd {
+	log = [Call(WorkerCall(10), { name: "repl", call_id: "a", arguments: "{}" }), ToolResult({ call_event_id: WorkerCall(11), output: "wrong" })]
+	match AgentTurn.init([], log).phase {
 		LeaveOpen(_) => True
 		_ => False
 	}
 }
 
 expect {
-	(initial, check) = AgentTurn.init([], [])
-	(ready, request) = AgentTurn.update(initial, Messages([]))
-	(failed, refresh) = AgentTurn.update(ready, ModelReplied(Err("offline")))
+	initial = AgentTurn.init([], [])
+	ready = AgentTurn.update(initial, Messages([]))
+	failed = AgentTurn.update(ready, ModelReplied(Err("offline")))
 
-	(_, failure) = AgentTurn.update(failed, Messages([]))
-	(_, retry) = AgentTurn.update(failed, Messages(["retry"]))
+	failure = AgentTurn.update(failed, Messages([]))
+	done = AgentTurn.update(failure, FailureSaved)
+	retry = AgentTurn.update(failed, Messages(["retry"]))
 
-	check == CheckMessages and request == RequestModel([]) and refresh == CheckMessages and
-		failure == Fail("offline") and retry == RequestModel([user("retry")])
+	failed.phase == CheckingAfterFailure("offline") and failure.phase == CommittingFailure("offline") and done.phase == Done and
+		retry.phase == AwaitingModel and retry.conversation.input == [user("retry")]
 }
 
 expect {
 	replies : List(OpenAI.Reply)
 	replies = [Text("all"), Text(" done")]
-	(initial, check) = AgentTurn.init([], [])
-	(ready, request) = AgentTurn.update(initial, Messages([]))
-	(proposed, accept) = AgentTurn.update(ready, ModelReplied(Ok(replies)))
-	(answered, refresh) = AgentTurn.update(proposed, BlockChecked(Accepted([Answer("all"), Answer(" done")])))
-	(finishing, finish) = AgentTurn.update(answered, Messages([]))
-	(_, done) = AgentTurn.update(finishing, FinishAttempted(True))
+	initial = AgentTurn.init([], [])
+	ready = AgentTurn.update(initial, Messages([]))
+	proposed = AgentTurn.update(ready, ModelReplied(Ok(replies)))
+	answered = AgentTurn.update(proposed, BlockChecked(Accepted([])))
+	finishing = AgentTurn.update(answered, Messages([]))
+	done = AgentTurn.update(finishing, FinishAttempted(True))
 
-	check == CheckMessages and request == RequestModel([]) and
-		accept == AcceptBlock({ round: 1, replies, items: [Answer("all"), Answer(" done")] }) and refresh == CheckMessages and
-			finish == TryFinish("all done") and done == Done
+	proposed.phase == CommittingBlock({ round: 1, replies, items: [Answer("all"), Answer(" done")] }) and
+		answered == AgentTurn.init([], [Answer("all"), Answer(" done")]) and finishing.phase == Finishing("all done") and done.phase == Done
 }
 
 expect {
-	(answered, check) = AgentTurn.init([], [Answer("old")])
-	(finishing, finish) = AgentTurn.update(answered, Messages([]))
-	(interrupted, refresh) = AgentTurn.update(finishing, FinishAttempted(False))
-	(_, retry) = AgentTurn.update(interrupted, Messages(["more"]))
+	answered = AgentTurn.init([], [Answer("old")])
+	finishing = AgentTurn.update(answered, Messages([]))
+	interrupted = AgentTurn.update(finishing, FinishAttempted(False))
+	retry = AgentTurn.update(interrupted, Messages(["more"]))
 
-	check == CheckMessages and finish == TryFinish("old") and refresh == CheckMessages and
-		retry == RequestModel([OpenAI.replay_item(Text("old")), user("more")])
+	interrupted == answered and retry.phase == AwaitingModel and retry.conversation.input == [OpenAI.replay_item(Text("old")), user("more")]
 }
 
 expect {
 	reasoning : OpenAI.ReasoningItem
 	reasoning = { id: "r", encrypted_content: "secret", summary: [] }
 	encoded = Json.to_str(reasoning)
-	(initial, check) = AgentTurn.init([], [])
-	(ready, request) = AgentTurn.update(initial, Messages([]))
-	(_, accept) = AgentTurn.update(ready, ModelReplied(Ok([Reasoning(reasoning)])))
+	initial = AgentTurn.init([], [])
+	ready = AgentTurn.update(initial, Messages([]))
+	proposal = AgentTurn.update(ready, ModelReplied(Ok([Reasoning(reasoning)])))
+	accepted = AgentTurn.update(proposal, BlockChecked(Accepted([])))
+	resumed = AgentTurn.init([], [Reasoning(encoded), Answer("")])
+	finish = AgentTurn.update(resumed, Messages([]))
 
-	(resumed, refresh) = AgentTurn.init([], [Reasoning(encoded), Answer("")])
-	(_, finish) = AgentTurn.update(resumed, Messages([]))
-
-	check == CheckMessages and request == RequestModel([]) and
-		accept == AcceptBlock({ round: 1, replies: [Reasoning(reasoning)], items: [Reasoning(encoded), Answer("")] }) and refresh == CheckMessages and finish == TryFinish("")
+	accepted == resumed and finish.phase == Finishing("")
 }
 
 expect {
@@ -286,9 +305,29 @@ expect {
 	while $events.len() < 128 {
 		$events = $events.append(Message("continue")).append(Answer("ok"))
 	}
-	(last_round, check) = AgentTurn.init([], $events)
-	(_, finish) = AgentTurn.update(last_round, Messages([]))
-	(_, limit) = AgentTurn.update(last_round, Messages(["again"]))
+	last_round = AgentTurn.init([], $events)
+	finish = AgentTurn.update(last_round, Messages([]))
+	limit = AgentTurn.update(last_round, Messages(["again"]))
+	finish.phase == Finishing("ok") and limit.phase == CommittingFailure("Agent turn round limit reached")
+}
 
-	check == CheckMessages and finish == TryFinish("ok") and limit == Fail("Agent turn round limit reached")
+expect {
+	initial = AgentTurn.init([], [Message("hello")])
+	premature = AgentTurn.update(initial, FinishAttempted(True))
+	match premature.phase {
+		LeaveOpen(_) => premature.conversation == initial.conversation
+		_ => False
+	}
+}
+
+expect {
+	call = { name: "repl", call_id: "a", arguments: "{}" }
+	ready = AgentTurn.update(AgentTurn.init([], []), Messages([]))
+	proposed = AgentTurn.update(ready, ModelReplied(Ok([ToolCall(call)])))
+	missing = AgentTurn.update(proposed, BlockChecked(Accepted([])))
+	extra = AgentTurn.update(proposed, BlockChecked(Accepted([WorkerCall(1), WorkerCall(2)])))
+	match (missing.phase, extra.phase) {
+		(LeaveOpen(_), LeaveOpen(_)) => missing.conversation == ready.conversation and extra.conversation == ready.conversation
+		_ => False
+	}
 }
