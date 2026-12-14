@@ -6,7 +6,7 @@ pub fn build(b: *std.Build) void {
     requirePkg(b, pkg_config, "sqlite3", "3.53.0");
 
     const native = b.addTranslateC(.{
-        .root_source_file = b.path("platform/native.h"),
+        .root_source_file = b.path("platform/webserver/native.h"),
         .target = b.graph.host,
         .optimize = .Debug,
     });
@@ -22,7 +22,7 @@ pub fn build(b: *std.Build) void {
     const host = b.addObject(.{
         .name = "birdcage-host",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("platform/host.zig"),
+            .root_source_file = b.path("platform/webserver/host.zig"),
             .target = b.graph.host,
             .link_libc = true,
             .pic = true,
@@ -66,7 +66,7 @@ fn wasmtimeApi(b: *std.Build) *std.Build.Module {
 fn addWasmTests(b: *std.Build, api: *std.Build.Module, libs: []const u8) void {
     const step = b.step("test-wasm", "Test the Wasm runtime");
     const tests = b.createModule(.{
-        .root_source_file = b.path("platform/wasm_runtime.zig"),
+        .root_source_file = b.path("platform/webserver/wasm_runtime.zig"),
         .target = b.graph.host,
         .link_libc = true,
         .imports = &.{.{ .name = "wasmtime", .module = api }},
@@ -90,17 +90,17 @@ fn rocBindings(b: *std.Build, platform: std.Build.LazyPath, inputs: []const std.
 
 fn wasmBridge(b: *std.Build) std.Build.LazyPath {
     // Both platforms have the same entrypoint and wire ABI; one bridge serves both.
-    const platform = b.path("repl-platform/worker/main.roc");
+    const platform = b.path("platform/repl/worker/main.roc");
     const inputs = [_]std.Build.LazyPath{
         platform,
-        b.path("repl-platform/worker/Tools.roc"),
+        b.path("platform/repl/worker/Tools.roc"),
     };
     const bindings = rocBindings(b, platform, &inputs);
 
     const bridge = b.addObject(.{
         .name = "repl-wasm-bridge",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("repl-platform/bridge.zig"),
+            .root_source_file = b.path("platform/repl/bridge.zig"),
             .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding }),
             .optimize = .small,
             .imports = &.{.{ .name = "abi", .module = b.createModule(.{ .root_source_file = bindings }) }},

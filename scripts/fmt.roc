@@ -8,6 +8,6 @@ main! = |args| {
 	} else {
 		[]
 	}
-	Cmd.call!(".tools/roc/roc", ["fmt"].concat(check).concat(["src", "platform", "repl-platform", "scripts"]))?
-	Cmd.call!("zig", ["fmt"].concat(check).concat(["platform", "repl-platform"]))
+	Cmd.call!(".tools/roc/roc", ["fmt"].concat(check).concat(["src", "platform", "scripts"]))?
+	Cmd.call!("zig", ["fmt"].concat(check).concat(["platform"]))
 }

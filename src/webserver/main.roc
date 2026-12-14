@@ -1,4 +1,4 @@
-app [main!] { core: "../core/main.roc", pf: platform "../../platform/main.roc" }
+app [main!] { core: "../core/main.roc", pf: platform "../../platform/webserver/main.roc" }
 
 import Config
 import Sessions
