@@ -2,11 +2,41 @@ import config.Config
 import config.Yaml
 
 Github := [].{
-	Workflow : { name : Str, on : List(Event), jobs : Dict(Str, Job) }
+	Workflow : { name : Str, on : List(Event), jobs : Dict(JobId, Job) }
 	Event : [Push, PullRequest]
 	Job : { runs_on : [UbuntuLatest, Ubuntu2404], timeout : [Default, Minutes(U16)], steps : List(Step) }
 	Step : [Run(Str), Uses({ action : Str, ref : Str, inputs : List((Str, Yaml)) })]
 	Rule : Workflow -> List(Config.Issue)
+
+	JobId :: { value : Str }.{
+		parse : Str -> Try(JobId, [Empty, InvalidStart, InvalidChar])
+		parse = |value| {
+			match value.to_utf8() {
+				[] => Err(Empty)
+				[first, ..] if !id_start(first) => Err(InvalidStart)
+				[_, .. as rest] if !rest.all(id_char) => Err(InvalidChar)
+				_ => Ok(JobId.{ value })
+			}
+		}
+
+		from_quote : Str -> Try(JobId, [BadQuotedBytes(Str)])
+		from_quote = |value| parse(value).map_err(
+			|problem| match problem {
+				Empty => BadQuotedBytes("A job ID cannot be empty.")
+				InvalidStart => BadQuotedBytes("A job ID must start with an ASCII letter or underscore.")
+				InvalidChar => BadQuotedBytes("A job ID can only contain ASCII letters, digits, underscores and hyphens.")
+			},
+		)
+
+		to_str : JobId -> Str
+		to_str = |id| id.value
+
+		is_eq : JobId, JobId -> Bool
+		is_eq = |a, b| a.value == b.value
+
+		to_hash : JobId, Hasher -> Hasher
+		to_hash = |id, hasher| id.value.to_hash(hasher)
+	}
 
 	checkout : Str -> Step
 	checkout = |ref| Uses({ action: "actions/checkout", ref, inputs: [("persist-credentials", Flag(False))] })
@@ -28,7 +58,7 @@ Github := [].{
 	require_pinned_actions = |severity| |ci| ci.jobs.to_list().join_map(
 		|(id, job)| job.steps.join_map(
 			|step| match step {
-				Uses({ action, ref, .. }) if !is_sha(ref) => [Config.issue(severity, "${id}: ${action}@${ref} is not pinned to a commit")]
+				Uses({ action, ref, .. }) if !is_sha(ref) => [Config.issue(severity, "${id.to_str()}: ${action}@${ref} is not pinned to a commit")]
 				_ => []
 			},
 		),
@@ -37,7 +67,7 @@ Github := [].{
 	require_job_timeout : Config.Severity -> Rule
 	require_job_timeout = |severity| |ci| ci.jobs.to_list().join_map(
 		|(id, job)| match job.timeout {
-			Default => [Config.issue(severity, "${id}: no job timeout")]
+			Default => [Config.issue(severity, "${id.to_str()}: no job timeout")]
 			Minutes(_) => []
 		},
 	)
@@ -53,24 +83,18 @@ validate = |ci| {
 		$issues = $issues.append(Error("workflow has no jobs"))
 	}
 	for (id, job) in ci.jobs.to_list() {
-		if !valid_job_id(id) {
-			$issues = $issues.append(Error("invalid job ID: ${id}"))
-		}
 		if job.steps.is_empty() {
-			$issues = $issues.append(Error("${id}: no steps"))
+			$issues = $issues.append(Error("${id.to_str()}: no steps"))
 		}
 	}
 	$issues
 }
 
-valid_job_id : Str -> Bool
-valid_job_id = |id| {
-	letter = |c| (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or c == '_'
-	match id.to_utf8() {
-		[] => False
-		[first, .. as rest] => letter(first) and rest.all(|c| letter(c) or c == '-' or (c >= '0' and c <= '9'))
-	}
-}
+id_start : U8 -> Bool
+id_start = |c| (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or c == '_'
+
+id_char : U8 -> Bool
+id_char = |c| id_start(c) or c == '-' or (c >= '0' and c <= '9')
 
 yaml : Github.Workflow -> Str
 yaml = |ci| Yaml.encode(
@@ -78,7 +102,7 @@ yaml = |ci| Yaml.encode(
 		("name", Text(ci.name)),
 		("on", Seq(ci.on.map(event_yaml))),
 		("permissions", Map([("contents", Text("read"))])),
-		("jobs", Map(ci.jobs.to_list().map(|(id, job)| (id, job_yaml(job))))),
+		("jobs", Map(ci.jobs.to_list().map(|(id, job)| (id.to_str(), job_yaml(job))))),
 	]),
 )
 
@@ -138,9 +162,22 @@ expect {
 
 expect {
 	job = { runs_on: UbuntuLatest, timeout: Default, steps: [] }
-	ci = { name: "CI", on: [], jobs: Dict.single("0invalid", job) }
+	ci = { name: "CI", on: [], jobs: Dict.single("lint", job) }
 	file = Github.workflow_with_rules(ci, [])
-	file.content().contains("steps: []") and file.issues() == [Error("workflow has no triggers"), Error("invalid job ID: 0invalid"), Error("0invalid: no steps")]
+	file.content().contains("steps: []") and file.issues() == [Error("workflow has no triggers"), Error("lint: no steps")]
 }
 
 expect Github.workflow({ name: "CI", on: [Push], jobs: Dict.empty() }).issues() == [Error("workflow has no jobs")]
+
+expect Github.JobId.parse("") == Err(Empty)
+expect ["0test", "-lint", "é"].all(|raw| Github.JobId.parse(raw) == Err(InvalidStart))
+expect ["a.b", "test job", "test/", "café"].all(|raw| Github.JobId.parse(raw) == Err(InvalidChar))
+
+expect {
+	jobs : Dict(Github.JobId, Str)
+	jobs = Dict.single("_Build-2", "build")
+	match Github.JobId.parse("_Build-2") {
+		Ok(id) => id.to_str() == "_Build-2" and jobs.get(id) == Ok("build")
+		Err(_) => False
+	}
+}
