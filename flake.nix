@@ -4,14 +4,17 @@
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
 
   outputs = { nixpkgs, ... }: {
-    devShells.x86_64-linux.default =
+    devShells.x86_64-linux =
       let
         pkgs = nixpkgs.legacyPackages.x86_64-linux;
         zig = pkgs.stdenvNoCC.mkDerivation rec {
           pname = "zig";
           version = "0.17.1";
           src = pkgs.fetchurl {
-            url = "https://ziglang.org/download/${version}/zig-x86_64-linux-${version}.tar.xz";
+            urls = [
+              "https://pkg.hexops.org/zig/zig-x86_64-linux-${version}.tar.xz"
+              "https://ziglang.org/download/${version}/zig-x86_64-linux-${version}.tar.xz"
+            ];
             hash = "sha256-NYGGPjy8/Q/ODvxoLOfp6T2pZmipd3kdNWom0qfpsXo=";
           };
           patches = [ ./scripts/zig-0.17.1-uring.patch ];
@@ -40,23 +43,21 @@
             ln -s "$dir/smolvm" $out/bin/smolvm
           '';
         };
-      in
-      pkgs.mkShell {
-        WASMTIME_INCLUDE = "${pkgs.wasmtime.dev}/include";
-        WASMTIME_LIB = "${pkgs.wasmtime.lib}/lib";
-        packages = with pkgs; [
-          smolvm
-          zig
-          pkg-config
-          sqlite
-          just
-          (curl.override { c-aresSupport = true; })
-          gnutar
-          gzip
-          coreutils
-          util-linux.bin
-          diffutils
-        ];
+        tools = with pkgs; [ zig just gnutar gzip coreutils util-linux.bin diffutils ];
+      in {
+        tools = pkgs.mkShell {
+          packages = tools ++ [ pkgs.curl ];
+        };
+        default = pkgs.mkShell {
+          WASMTIME_INCLUDE = "${pkgs.wasmtime.dev}/include";
+          WASMTIME_LIB = "${pkgs.wasmtime.lib}/lib";
+          packages = tools ++ (with pkgs; [
+            smolvm
+            pkg-config
+            sqlite
+            (curl.override { c-aresSupport = true; })
+          ]);
+        };
       };
   };
 }
