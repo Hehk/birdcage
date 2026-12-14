@@ -1,8 +1,47 @@
 import AgentTurn
 import Repl
 import OpenAI
+import Storage
 
 AgentIO := [].{
+	Model : List(OpenAI.InputItem) => Try(List(OpenAI.Reply), OpenAI.Error)
+	Tool : AgentTurn.Call => Try(Str, Str)
+	Log : {
+		messages : (() => Try(List(Str), Storage.Error)),
+		accept : (AgentTurn.Block => Try(Storage.BlockResult, Storage.Error)),
+		save : (AgentTurn.Call, Str => Try({}, Storage.Error)),
+		finish : (Str => Try(Bool, Storage.Error)),
+		fail : (Str => Try({}, Storage.Error)),
+	}
+
+	drive! : (AgentTurn.State, AgentTurn.Cmd), Model, Tool, Log => Try({}, Str)
+	drive! = |initial, model!, tool!, log| {
+		messages! = log.messages
+		accept! = log.accept
+		save! = log.save
+		finish! = log.finish
+		fail! = log.fail
+		var $next = initial
+		while True {
+			(state, cmd) = $next
+			action = match cmd {
+				CheckMessages => Messages(messages!().map_err(Storage.error_message)?)
+				RequestModel(input) => ModelReplied(model!(input).map_err(OpenAI.error_message))
+				AcceptBlock(block) => BlockChecked(accept!(block).map_err(Storage.error_message)?)
+				RunTool(call) => ToolCompleted(tool!(call))
+				SaveResult(call, output) => {
+					save!(call, output).map_err(Storage.error_message)?
+					ResultSaved({ call_event_id: call.event_id, output })
+				}
+				TryFinish(text) => FinishAttempted(finish!(text).map_err(Storage.error_message)?)
+				Fail(detail) => return fail!(detail).map_err(Storage.error_message)
+				LeaveOpen(detail) => return Err(detail)
+				Done => return Ok({})
+			}
+			$next = AgentTurn.update(state, action)
+		}
+	}
+
 	request! = |key, tools, input| OpenAI.request!(
 		key,
 		{

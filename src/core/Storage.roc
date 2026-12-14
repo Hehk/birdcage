@@ -41,7 +41,7 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 		}
 	}
 
-	RouterEvent : [ModelResponse(Str), ToolResult(Str)]
+	RouterEvent : [ModelResponse(Str), ToolResult(Str), Inbox(Str)]
 	router_log! : Storage, Str => Try(List(RouterEvent), Error)
 	router_log! = |Storage.{ db, .. }, source| query_rows!(
 		db,
@@ -51,19 +51,43 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 			match column!(stmt, 0)? {
 				"model_response" => Ok(ModelResponse(column!(stmt, 1)?))
 				"tool_result" => Ok(ToolResult(column!(stmt, 1)?))
+				"inbox" => Ok(Inbox(column!(stmt, 1)?))
 				kind => Err(UnknownEvent(kind))
 			}
 		},
 	)
 
-	append_router_event! : Storage, Str, RouterEvent => Try({}, Error)
-	append_router_event! = |Storage.{ db, .. }, source, event| {
-		(kind, content) = match event {
-			ModelResponse(text) => ("model_response", text)
-			ToolResult(text) => ("tool_result", text)
-		}
-		execute!(db, "INSERT INTO chat_events(role, content, source_chat_event_id, router_turn_kind, created_at) VALUES ('model', ?1, ?2, ?3, ${utc_now_sql})", [content, source, kind])
-	}
+	consume_router_messages! : Storage, Str => Try(List(Message), Error)
+	consume_router_messages! = |Storage.{ db, .. }, source| transaction!(
+		db,
+		|| {
+			pending = query_rows!(db, router_inbox_sql, [source], read_route!)?
+			messages = pending.map(|entry| entry.message)
+			if !pending.is_empty() {
+				for entry in pending {
+					execute!(db, "UPDATE chat_events SET routed=1, source_chat_event_id=?1, router_turn_kind=CASE WHEN role='user' THEN 'message_received' ELSE router_turn_kind END WHERE id=?2", [source, entry.id])?
+				}
+				# A message may arrive during a tool call. Replay it where it was consumed, after the result.
+				append_router_event!(db, source, "inbox", Json.to_str(messages))?
+			}
+			Ok(messages)
+		},
+	)
+
+	accept_router_block! : Storage, Str, Str, List(TurnEvent) => Try(BlockResult, Error)
+	accept_router_block! = |Storage.{ db, .. }, source, response, events| transaction!(
+		db,
+		|| {
+			if router_has_messages!(db, source)? {
+				Ok(Superseded)
+			} else {
+				append_router_event!(db, source, "model_response", response)?
+				Ok(Accepted(events))
+			}
+		},
+	)
+
+	finish_router_call! = |Storage.{ db, .. }, source, call_id, output| append_router_event!(db, source, "tool_result", Json.to_str({ call_id, output }))
 
 	QueuedInput : { session_id : Str, event_id : Str }
 	ClaimedInput : { turn_id : Str, text : Str }
@@ -102,16 +126,13 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 		},
 	)
 
-	unrouted_content! = |Storage.{ db, .. }, source| query_rows!(
-		db,
-		"SELECT role, content FROM chat_events WHERE role IN ('user','worker') AND routed=0 AND id=?1",
-		[source],
-		|stmt| {
-			role = column!(stmt, 0)?
-			content = column!(stmt, 1)?
-			Ok({ role, content })
-		},
-	)
+	route_pending! = |Storage.{ db, .. }, source| {
+		pending = query!(db, "SELECT id FROM chat_events WHERE id=?1 AND role IN ('user','worker') AND routed=0", [source])?
+		Ok(!pending.is_empty())
+	}
+
+	next_route! : Storage => Try(List({ id : Str, message : Message }), Error)
+	next_route! = |Storage.{ db, .. }| query_rows!(db, "SELECT id, role, content FROM chat_events WHERE role IN ('user','worker') AND routed=0 ORDER BY id LIMIT 1", [], read_route!)
 
 	source_inputs! : Storage, Str => Try(List(QueuedInput), Error)
 	source_inputs! = |Storage.{ db, .. }, source| query_rows!(
@@ -135,18 +156,20 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 
 	send_input! = |Storage.{ db, .. }, source, session, text| transaction!(db, || insert_input!(db, session, text, source))
 
-	finish_route! = |Storage.{ db, .. }, source, reply| transaction!(
+	try_finish_route! : Storage, Str, Str => Try(Bool, Error)
+	try_finish_route! = |Storage.{ db, .. }, source, reply| transaction!(
 		db,
 		|| {
-			match query!(db, "SELECT routed FROM chat_events WHERE id=?1 AND role IN ('user','worker')", [source])? {
-				["1"] => return Ok({})
-				["0"] => {}
-				_ => return Err(SourceNotFound)
+			if router_has_messages!(db, source)? {
+				Ok(False)
+			} else {
+				finish_route!(db, source, reply)?
+				Ok(True)
 			}
-			execute!(db, "INSERT INTO chat_events (role, content, source_chat_event_id, router_turn_kind, created_at) VALUES ('assistant', ?1, ?2, 'turn_finished', ${utc_now_sql})", [reply, source])?
-			execute!(db, "UPDATE chat_events SET routed = 1 WHERE id = ?1", [source])
 		},
 	)
+
+	fail_route! = |Storage.{ db, .. }, source, detail| transaction!(db, || finish_route!(db, source, detail))
 
 	next_runnable_input! = |Storage.{ db, .. }, session| query!(db, "${open_turns_sql} SELECT event_id FROM worker_session_events WHERE session_id=?1 AND kind='message_received' AND parent_id IS NULL AND turn_id IS NULL AND NOT EXISTS (SELECT 1 FROM open_turns WHERE session_id=?1) ORDER BY event_id LIMIT 1", [session])
 
@@ -440,7 +463,7 @@ router_events_sql = Str.join_with(
 	[
 		"SELECT id, CASE WHEN router_turn_kind IS NOT NULL THEN router_turn_kind WHEN worker_outcome_event_id IS NOT NULL THEN 'worker_update'",
 		"  WHEN source_chat_event_id IS NOT NULL THEN 'router_reply' ELSE role END, content,",
-		"  '', CASE router_turn_kind WHEN 'turn_started' THEN id WHEN 'turn_finished' THEN source_chat_event_id ELSE '' END, coalesce(source_chat_event_id, ''), coalesce(worker_outcome_event_id, ''), '', '', '', created_at, ''",
+		"  '', CASE WHEN router_turn_kind='turn_started' THEN id ELSE coalesce(source_chat_event_id, '') END, coalesce(source_chat_event_id, ''), coalesce(worker_outcome_event_id, ''), '', '', '', created_at, ''",
 		"FROM chat_events WHERE id > ?1 ORDER BY id LIMIT ?2",
 	],
 	"\n",
@@ -472,6 +495,42 @@ read_audit_event! = |statement| {
 	created_at = column!(statement, 10)?
 	tool_call_event_id = column!(statement, 11)?
 	Ok({ id, kind, content, parent_id, turn_id, source_chat_event_id, worker_outcome_event_id, tool_call_event_id, tool, call_id, arguments, created_at })
+}
+
+# Older databases can have several interrupted routes. Never absorb a source with its own log.
+router_inbox_sql : Str
+router_inbox_sql = Str.join_with(
+	[
+		"SELECT c.id, c.role, c.content FROM chat_events c",
+		"WHERE c.id > ?1 AND c.role IN ('user','worker') AND c.routed=0",
+		"AND NOT EXISTS (SELECT 1 FROM chat_events e WHERE e.source_chat_event_id=c.id AND e.role='model')",
+		"ORDER BY c.id",
+	],
+	"\n",
+)
+
+read_route! = |stmt| {
+	id = column!(stmt, 0)?
+	role = column!(stmt, 1)?
+	content = column!(stmt, 2)?
+	Ok({ id, message: { role, content } })
+}
+
+router_has_messages! = |db, source| {
+	pending = query!(db, "${router_inbox_sql} LIMIT 1", [source])?
+	Ok(!pending.is_empty())
+}
+
+append_router_event! = |db, source, kind, content| execute!(db, "INSERT INTO chat_events(role, content, source_chat_event_id, router_turn_kind, created_at) VALUES ('model', ?1, ?2, ?3, ${utc_now_sql})", [content, source, kind])
+
+finish_route! = |db, source, reply| {
+	match query!(db, "SELECT routed FROM chat_events WHERE id=?1 AND role IN ('user','worker')", [source])? {
+		["1"] => return Ok({})
+		["0"] => {}
+		_ => return Err(SourceNotFound)
+	}
+	execute!(db, "INSERT INTO chat_events (role, content, source_chat_event_id, router_turn_kind, created_at) VALUES ('assistant', ?1, ?2, 'turn_finished', ${utc_now_sql})", [reply, source])?
+	execute!(db, "UPDATE chat_events SET routed = 1 WHERE id = ?1", [source])
 }
 
 insert_user_message! : Sqlite.Connection, Str => Try(Str, Storage.Error)

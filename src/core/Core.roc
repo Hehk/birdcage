@@ -83,13 +83,10 @@ Core := [].{
 	recoverable_sources! = |storage| storage.recoverable_sources!().map_err(Storage.error_message)
 
 	process_message! : Storage, Str, Str => {}
-	process_message! = |storage, key, id| Task.exclusive!(
-		"router-${id}",
-		|| match route!(storage, key, id) {
-			Ok({}) => {}
-			Err(detail) => Stderr.line!("Message ${id}: ${detail}")
-		},
-	)
+	process_message! = |storage, key, id| match route!(storage, key, id) {
+		Ok({}) => {}
+		Err(detail) => Stderr.line!("Message ${id}: ${detail}")
+	}
 }
 
 worker_effects : Storage, Str, Str -> WorkerAgent.Effects
@@ -102,7 +99,18 @@ route! = |storage, openai_api_key, id| {
 	for input in storage.source_inputs!(id).map_err(Storage.error_message)? {
 		wake!(input.session_id)?
 	}
-	RouterAgent.run!(storage, id, wake!, RouterAgent.live(openai_api_key))
+	if !storage.route_pending!(id).map_err(Storage.error_message)? {
+		return Ok({})
+	}
+	# Serialize the drainer, not submissions or direct worker wakes.
+	Task.exclusive!(
+		"router",
+		|| match RouterAgent.run!(storage, wake!, RouterAgent.live(openai_api_key)) {
+			Ok({}) => {}
+			Err(detail) => Stderr.line!("Router: ${detail}")
+		},
+	)
+	Ok({})
 }
 
 session_error : Storage.Error -> Core.SessionError

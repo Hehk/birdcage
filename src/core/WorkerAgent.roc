@@ -2,7 +2,6 @@ import pf.Task
 import pf.Stderr
 import AgentIO
 import AgentTurn
-import WorkerTurn
 import OpenAI
 import Session
 import Storage
@@ -11,8 +10,8 @@ import "../../platform/repl/worker/Tools.roc" as worker_tools : Str
 
 WorkerAgent := [].{
 	Effects : {
-		model : (List(OpenAI.InputItem) => Try(List(OpenAI.Reply), OpenAI.Error)),
-		tool : (AgentTurn.Call => Try(Str, Str)),
+		model : AgentIO.Model,
+		tool : AgentIO.Tool,
 		initial_metadata : (Str => Try(Metadata, Str)),
 	}
 
@@ -50,32 +49,24 @@ WorkerAgent := [].{
 	resume! : Storage, Str, Storage.ClaimedInput, Effects => Try({}, Str)
 	resume! = |storage, id, claimed, effects| {
 		turn = claimed.turn_id
+		fail! = |detail| storage.fail_worker_turn!(turn, "Session ${id} failed: ${detail}")
 		messages = match Session.continue!(storage, id, turn) {
 			Ok(history) => history
-			Err(error) => return fail_turn!(storage, id, turn, continue_session_message(id, error))
+			Err(error) => return fail!(continue_session_message(id, error)).map_err(Storage.error_message)
 		}
 		events = storage.turn_events!(turn).map_err(Storage.error_message)?
-		model! = effects.model
-		tool! = effects.tool
-		var $next = WorkerTurn.init(messages, events)
-		while True {
-			(state, cmd) = $next
-			action = match cmd {
-				CheckMessages => Messages(storage.consume_messages!(id, turn).map_err(Storage.error_message)?)
-				RequestModel(input) => ModelReplied(model!(input).map_err(OpenAI.error_message))
-				AcceptBlock(items) => BlockChecked(storage.accept_block!(id, turn, items).map_err(Storage.error_message)?)
-				RunTool(call) => ToolCompleted(tool!(call))
-				SaveResult(call, output) => {
-					storage.finish_call!(id, turn, call, output).map_err(Storage.error_message)?
-					ResultSaved({ call_event_id: call.event_id, output })
-				}
-				TryFinish(text) => FinishAttempted(storage.try_finish_turn!(id, turn, text).map_err(Storage.error_message)?)
-				Fail(detail) => return fail_turn!(storage, id, turn, detail)
-				LeaveOpen(detail) => return Err(detail)
-				Done => return Ok({})
-			}
-			$next = WorkerTurn.update(state, action)
-		}
+		AgentIO.drive!(
+			AgentTurn.init(messages, events),
+			effects.model,
+			effects.tool,
+			{
+				messages: || storage.consume_messages!(id, turn),
+				accept: |block| storage.accept_block!(id, turn, block.items),
+				save: |call, output| storage.finish_call!(id, turn, call, output),
+				finish: |text| storage.try_finish_turn!(id, turn, text),
+				fail: fail!,
+			},
+		)
 	}
 }
 
@@ -171,8 +162,6 @@ decode_metadata = |replies| {
 
 expect decode_metadata([Text("{\"title\":\" Trip \",\"summary\":\"Plan a hike\"}")]) == Ok({ title: "Trip", summary: "Plan a hike" })
 expect decode_metadata([Text("{\"title\":\"Trip\",\"summary\":\" \"}")]) == Err("Empty session metadata")
-
-fail_turn! = |storage, id, turn, detail| storage.fail_worker_turn!(turn, "Session ${id} failed: ${detail}").map_err(Storage.error_message)
 
 continue_session_message = |id, error| match error {
 	InvalidSessionId => "Invalid session ID"
