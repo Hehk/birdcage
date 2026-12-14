@@ -1,8 +1,8 @@
 platform "roc-config"
 	requires {
-		main : Files
+		main : Config
 	}
-	exposes [Files, Yaml]
+	exposes [Config, Yaml]
 	packages {}
 	provides { "roc_main": render }
 	targets: {
@@ -12,7 +12,7 @@ platform "roc-config"
 		},
 	}
 
-import Files
+import Config
 import Yaml
 
 render : {} -> { files : List({ path : Str, content : Str }), issues : List({ message : Str, fatal : Bool }) }

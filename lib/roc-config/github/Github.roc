@@ -1,4 +1,4 @@
-import config.Files
+import config.Config
 import config.Yaml
 
 Github := [].{
@@ -6,7 +6,7 @@ Github := [].{
 	Event : [Push, PullRequest]
 	Job : { runs_on : [UbuntuLatest, Ubuntu2404], timeout : [Default, Minutes(U16)], steps : List(Step) }
 	Step : [Run(Str), Uses({ action : Str, ref : Str, inputs : List((Str, Yaml)) })]
-	Rule : Workflow -> List(Files.Issue)
+	Rule : Workflow -> List(Config.Issue)
 
 	checkout : Str -> Step
 	checkout = |ref| Uses({ action: "actions/checkout", ref, inputs: [("persist-credentials", Flag(False))] })
@@ -14,37 +14,73 @@ Github := [].{
 	uses : Str, Str -> Step
 	uses = |action, ref| Uses({ action, ref, inputs: [] })
 
-	validate : Workflow, List(Rule) -> List(Files.Issue)
-	validate = |workflow, rules| rules.join_map(|rule| rule(workflow))
+	workflow : Workflow -> Config.File
+	workflow = |ci| workflow_with_rules(ci, [require_pinned_actions(Error), require_job_timeout(Warning)])
 
-	require_pinned_actions : Files.Severity -> Rule
-	require_pinned_actions = |severity| |workflow| workflow.jobs.to_list().join_map(
+	workflow_with_rules : Workflow, List(Rule) -> Config.File
+	workflow_with_rules = |ci, rules| {
+		Config.text(yaml(ci))
+			.report(validate(ci))
+			.report(rules.join_map(|rule| rule(ci)))
+	}
+
+	require_pinned_actions : Config.Severity -> Rule
+	require_pinned_actions = |severity| |ci| ci.jobs.to_list().join_map(
 		|(id, job)| job.steps.join_map(
 			|step| match step {
-				Uses({ action, ref, .. }) if !is_sha(ref) => [Files.issue(severity, "${id}: ${action}@${ref} is not pinned to a commit")]
+				Uses({ action, ref, .. }) if !is_sha(ref) => [Config.issue(severity, "${id}: ${action}@${ref} is not pinned to a commit")]
 				_ => []
 			},
 		),
 	)
 
-	require_job_timeout : Files.Severity -> Rule
-	require_job_timeout = |severity| |workflow| workflow.jobs.to_list().join_map(
+	require_job_timeout : Config.Severity -> Rule
+	require_job_timeout = |severity| |ci| ci.jobs.to_list().join_map(
 		|(id, job)| match job.timeout {
-			Default => [Files.issue(severity, "${id}: no job timeout")]
+			Default => [Config.issue(severity, "${id}: no job timeout")]
 			Minutes(_) => []
 		},
 	)
-
-	yaml : Workflow -> Str
-	yaml = |workflow| Yaml.encode(
-		Map([
-			("name", Text(workflow.name)),
-			("on", Seq(workflow.on.map(event_yaml))),
-			("permissions", Map([("contents", Text("read"))])),
-			("jobs", Map(workflow.jobs.to_list().map(|(id, job)| (id, job_yaml(job))))),
-		]),
-	)
 }
+
+validate : Github.Workflow -> List(Config.Issue)
+validate = |ci| {
+	var $issues = []
+	if ci.on.is_empty() {
+		$issues = $issues.append(Error("workflow has no triggers"))
+	}
+	if ci.jobs.is_empty() {
+		$issues = $issues.append(Error("workflow has no jobs"))
+	}
+	for (id, job) in ci.jobs.to_list() {
+		if !valid_job_id(id) {
+			$issues = $issues.append(Error("invalid job ID: ${id}"))
+		}
+		if job.steps.is_empty() {
+			$issues = $issues.append(Error("${id}: no steps"))
+		}
+	}
+	$issues
+}
+
+valid_job_id : Str -> Bool
+valid_job_id = |id| {
+	letter = |c| (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or c == '_'
+	match id.to_utf8() {
+		[] => False
+		[first, .. as rest] => letter(first) and rest.all(|c| letter(c) or c == '-' or (c >= '0' and c <= '9'))
+	}
+}
+
+yaml : Github.Workflow -> Str
+yaml = |ci| Yaml.encode(
+	Map([
+		("name", Text(ci.name)),
+		("on", Seq(ci.on.map(event_yaml))),
+		("permissions", Map([("contents", Text("read"))])),
+		("jobs", Map(ci.jobs.to_list().map(|(id, job)| (id, job_yaml(job))))),
+	]),
+)
 
 is_sha : Str -> Bool
 is_sha = |ref| {
@@ -84,8 +120,8 @@ step_yaml = |step| match step {
 expect {
 	job = { runs_on: UbuntuLatest, timeout: Default, steps: [Github.checkout("v7"), Run("just test")] }
 	workflow = { name: "CI", on: [Push], jobs: Dict.single("test", job) }
-	rules = [Github.require_pinned_actions(Error), Github.require_job_timeout(Warning)]
-	Github.validate(workflow, rules) == [Error("test: actions/checkout@v7 is not pinned to a commit"), Warning("test: no job timeout")]
+	file = Github.workflow(workflow)
+	file.content().contains("actions/checkout@v7") and file.issues() == [Error("test: actions/checkout@v7 is not pinned to a commit"), Warning("test: no job timeout")]
 }
 
 expect {
@@ -94,8 +130,17 @@ expect {
 	job = { runs_on: UbuntuLatest, timeout: Minutes(5), steps: [pinned, unpinned] }
 	workflow = { name: "CI", on: [Push], jobs: Dict.single("test", job) }
 	rules = [Github.require_job_timeout(Error), Github.require_pinned_actions(Warning)]
-	match Github.validate(workflow, rules) {
+	match Github.workflow_with_rules(workflow, rules).issues() {
 		[Warning(message)] => message.contains("example/setup")
 		_ => False
 	}
 }
+
+expect {
+	job = { runs_on: UbuntuLatest, timeout: Default, steps: [] }
+	ci = { name: "CI", on: [], jobs: Dict.single("0invalid", job) }
+	file = Github.workflow_with_rules(ci, [])
+	file.content().contains("steps: []") and file.issues() == [Error("workflow has no triggers"), Error("invalid job ID: 0invalid"), Error("0invalid: no steps")]
+}
+
+expect Github.workflow({ name: "CI", on: [Push], jobs: Dict.empty() }).issues() == [Error("workflow has no jobs")]
