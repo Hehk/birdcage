@@ -33,10 +33,11 @@ Core := [].{
 	list_sessions! : Storage, SessionCursor, U64 => Try(List({ session : SessionInfo, activity : Str }), SessionError)
 	list_sessions! = |storage, after, limit| storage.list_sessions!(after, limit.to_str()).map_err(session_error)
 
-	session_detail! : Storage, Str, Str, U64 => Try({ session : SessionInfo, events : List(AuditEvent) }, SessionError)
+	session_detail! : Storage, Str, I64, U64 => Try({ session : SessionInfo, events : List(AuditEvent) }, SessionError)
 	session_detail! = |storage, id, after, limit| {
 		session = storage.session_info!(id).map_err(session_error)?
-		events = storage.session_events!(id, after, limit.to_str()).map_err(session_error)?
+		page_size = limit.to_i64_try().map_err(|_| SessionStorageFailed("Invalid session event limit"))?
+		events = storage.session_events!(id, after, page_size).map_err(session_error)?
 		Ok({ session, events })
 	}
 

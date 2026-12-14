@@ -4,59 +4,49 @@ Queries := [].{
 	Command : { sql : Str, params : List(Cell) }
 	Query(mode, row) : { mode : mode, sql : Str, params : List(Cell), parse : List(Cell) -> Try(row, [DecodeFailed(Str)]) }
 
-	router_events : { after_id : I64, page_size : I64 } -> Query([Many], { id : Str, kind : Str, content : Str, parent_id : Str, turn_id : Str, source_chat_event_id : Str, worker_outcome_event_id : Str, tool_call_event_id : Str, tool : Str, call_id : Str, arguments : Str, created_at : Str })
+	router_events : { after_id : I64, page_size : I64 } -> Query([Many], { id : I64, role : Str, router_turn_kind : [Null, Value(Str)], content : Str, source_chat_event_id : [Null, Value(I64)], worker_outcome_event_id : [Null, Value(I64)], created_at : Str })
 	router_events = |args| {
 		sql =
-			\\SELECT CAST(id AS TEXT) AS id,
-			\\       CAST(CASE
-			\\           WHEN router_turn_kind IS NOT NULL THEN router_turn_kind
-			\\           WHEN worker_outcome_event_id IS NOT NULL THEN 'worker_update'
-			\\           WHEN source_chat_event_id IS NOT NULL THEN 'router_reply'
-			\\           ELSE role
-			\\       END AS TEXT) AS kind,
-			\\       content,
-			\\       '' AS parent_id,
-			\\       CAST(CASE router_turn_kind
-			\\           WHEN 'turn_started' THEN id
-			\\           WHEN 'turn_finished' THEN source_chat_event_id
-			\\           ELSE ''
-			\\       END AS TEXT) AS turn_id,
-			\\       CAST(coalesce(source_chat_event_id, '') AS TEXT) AS source_chat_event_id,
-			\\       CAST(coalesce(worker_outcome_event_id, '') AS TEXT) AS worker_outcome_event_id,
-			\\       '' AS tool_call_event_id,
-			\\       '' AS tool,
-			\\       '' AS call_id,
-			\\       '' AS arguments,
-			\\       created_at
+			\\SELECT id, role, router_turn_kind, content, source_chat_event_id, worker_outcome_event_id, created_at
 			\\FROM chat_events
 			\\WHERE id > ?1
-			\\ORDER BY chat_events.id LIMIT ?2
+			\\ORDER BY id LIMIT ?2
 		{
 			sql,
 			params: [Integer(args.after_id), Integer(args.page_size)],
 			mode: Many,
 			parse: |row| match row {
-				[Text(v0), Text(v1), Text(v2), Text(v3), Text(v4), Text(v5), Text(v6), Text(v7), Text(v8), Text(v9), Text(v10), Text(v11)] => Ok({ id: v0, kind: v1, content: v2, parent_id: v3, turn_id: v4, source_chat_event_id: v5, worker_outcome_event_id: v6, tool_call_event_id: v7, tool: v8, call_id: v9, arguments: v10, created_at: v11 })
+				[Integer(v0), Text(v1), v2, Text(v3), v4, v5, Text(v6)] => Ok({
+					id: v0,
+					role: v1,
+					router_turn_kind: match v2 {
+						Null => Null
+						Text(x) => Value(x)
+						_ => return Err(DecodeFailed("router_events.router_turn_kind"))
+					},
+					content: v3,
+					source_chat_event_id: match v4 {
+						Null => Null
+						Integer(x) => Value(x)
+						_ => return Err(DecodeFailed("router_events.source_chat_event_id"))
+					},
+					worker_outcome_event_id: match v5 {
+						Null => Null
+						Integer(x) => Value(x)
+						_ => return Err(DecodeFailed("router_events.worker_outcome_event_id"))
+					},
+					created_at: v6,
+				})
 				_ => Err(DecodeFailed("router_events"))
 			},
 		}
 	}
 
-	worker_events : { session : Str, after_id : I64, page_size : I64 } -> Query([Many], { id : Str, kind : Str, content : Str, parent_id : Str, turn_id : Str, source_chat_event_id : Str, worker_outcome_event_id : Str, tool_call_event_id : Str, tool : Str, call_id : Str, arguments : Str, created_at : Str })
+	worker_events : { session : Str, after_id : I64, page_size : I64 } -> Query([Many], { id : I64, kind : Str, content : [Null, Value(Str)], parent_id : [Null, Value(I64)], turn_id : [Null, Value(I64)], source_chat_event_id : [Null, Value(I64)], tool_call_event_id : [Null, Value(I64)], tool : [Null, Value(Str)], call_id : [Null, Value(Str)], arguments : [Null, Value(Str)], created_at : Str })
 	worker_events = |args| {
 		sql =
-			\\SELECT CAST(event_id AS TEXT) AS id,
-			\\       kind,
-			\\       coalesce(content, '') AS content,
-			\\       CAST(coalesce(parent_id, '') AS TEXT) AS parent_id,
-			\\       CAST(coalesce(turn_id, '') AS TEXT) AS turn_id,
-			\\       CAST(coalesce(source_chat_event_id, '') AS TEXT) AS source_chat_event_id,
-			\\       '' AS worker_outcome_event_id,
-			\\       CAST(coalesce(tool_call_event_id, '') AS TEXT) AS tool_call_event_id,
-			\\       coalesce(tool, '') AS tool,
-			\\       coalesce(call_id, '') AS call_id,
-			\\       coalesce(arguments, '') AS arguments,
-			\\       created_at
+			\\SELECT event_id AS id, kind, content, parent_id, turn_id, source_chat_event_id,
+			\\       tool_call_event_id, tool, call_id, arguments, created_at
 			\\FROM worker_session_events
 			\\WHERE session_id = ?1 AND event_id > ?2
 			\\ORDER BY event_id LIMIT ?3
@@ -65,7 +55,51 @@ Queries := [].{
 			params: [Text(args.session), Integer(args.after_id), Integer(args.page_size)],
 			mode: Many,
 			parse: |row| match row {
-				[Text(v0), Text(v1), Text(v2), Text(v3), Text(v4), Text(v5), Text(v6), Text(v7), Text(v8), Text(v9), Text(v10), Text(v11)] => Ok({ id: v0, kind: v1, content: v2, parent_id: v3, turn_id: v4, source_chat_event_id: v5, worker_outcome_event_id: v6, tool_call_event_id: v7, tool: v8, call_id: v9, arguments: v10, created_at: v11 })
+				[Integer(v0), Text(v1), v2, v3, v4, v5, v6, v7, v8, v9, Text(v10)] => Ok({
+					id: v0,
+					kind: v1,
+					content: match v2 {
+						Null => Null
+						Text(x) => Value(x)
+						_ => return Err(DecodeFailed("worker_events.content"))
+					},
+					parent_id: match v3 {
+						Null => Null
+						Integer(x) => Value(x)
+						_ => return Err(DecodeFailed("worker_events.parent_id"))
+					},
+					turn_id: match v4 {
+						Null => Null
+						Integer(x) => Value(x)
+						_ => return Err(DecodeFailed("worker_events.turn_id"))
+					},
+					source_chat_event_id: match v5 {
+						Null => Null
+						Integer(x) => Value(x)
+						_ => return Err(DecodeFailed("worker_events.source_chat_event_id"))
+					},
+					tool_call_event_id: match v6 {
+						Null => Null
+						Integer(x) => Value(x)
+						_ => return Err(DecodeFailed("worker_events.tool_call_event_id"))
+					},
+					tool: match v7 {
+						Null => Null
+						Text(x) => Value(x)
+						_ => return Err(DecodeFailed("worker_events.tool"))
+					},
+					call_id: match v8 {
+						Null => Null
+						Text(x) => Value(x)
+						_ => return Err(DecodeFailed("worker_events.call_id"))
+					},
+					arguments: match v9 {
+						Null => Null
+						Text(x) => Value(x)
+						_ => return Err(DecodeFailed("worker_events.arguments"))
+					},
+					created_at: v10,
+				})
 				_ => Err(DecodeFailed("worker_events"))
 			},
 		}

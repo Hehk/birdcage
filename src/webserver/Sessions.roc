@@ -10,6 +10,18 @@ NullableText := [Missing, Text(Str)].{
 		Text(value)
 	}
 
+	from_id : [Null, Value(I64)] -> NullableText
+	from_id = |value| match value {
+		Null => Missing
+		Value(id) => Text(id.to_str())
+	}
+
+	from_text : [Null, Value(Str)] -> NullableText
+	from_text = |value| match value {
+		Null => Missing
+		Value(text) => from_empty(text)
+	}
+
 	encoder_for = |encoding| |value, state| match value {
 		Missing => Json.encode_null(encoding, state)
 		Text(text) => Json.encode_str(encoding, text, state)
@@ -64,7 +76,7 @@ Sessions := [].{
 		}
 		match Core.session_detail!(storage, id, after, limit + 1) {
 			Ok({ session, events }) => {
-				page = paginate(events, limit, |event| event.id)
+				page = paginate(events, limit, |event| event.id.to_str())
 				HttpServer.json(
 					Json.to_str({
 						session: session_json(session),
@@ -115,17 +127,20 @@ session_json = |session| {
 }
 
 event_json = |event| {
-	id: event.id,
+	id: event.id.to_str(),
 	kind: event.kind,
-	content: event.content,
-	parent_id: NullableText.from_empty(event.parent_id),
-	turn_id: NullableText.from_empty(event.turn_id),
-	source_chat_event_id: NullableText.from_empty(event.source_chat_event_id),
-	worker_outcome_event_id: NullableText.from_empty(event.worker_outcome_event_id),
-	tool: NullableText.from_empty(event.tool),
-	call_id: NullableText.from_empty(event.call_id),
-	tool_call_event_id: NullableText.from_empty(event.tool_call_event_id),
-	arguments: NullableText.from_empty(event.arguments),
+	content: match event.content {
+		Null => ""
+		Value(text) => text
+	},
+	parent_id: NullableText.from_id(event.parent_id),
+	turn_id: NullableText.from_id(event.turn_id),
+	source_chat_event_id: NullableText.from_id(event.source_chat_event_id),
+	worker_outcome_event_id: NullableText.from_id(event.worker_outcome_event_id),
+	tool: NullableText.from_text(event.tool),
+	call_id: NullableText.from_text(event.call_id),
+	tool_call_event_id: NullableText.from_id(event.tool_call_event_id),
+	arguments: NullableText.from_text(event.arguments),
 	created_at: event.created_at,
 }
 
@@ -197,16 +212,16 @@ list_cursor = |cursor| {
 	}
 }
 
-event_cursor : Str -> Try(Str, [InvalidPage])
+event_cursor : Str -> Try(I64, [InvalidPage])
 event_cursor = |cursor| {
 	if cursor.is_empty() {
-		return Ok("0")
+		return Ok(0)
 	}
 	value = I64.from_str(cursor).map_err(|_| InvalidPage)?
 	if value < 1 {
 		Err(InvalidPage)
 	} else {
-		Ok(value.to_str())
+		Ok(value)
 	}
 }
 

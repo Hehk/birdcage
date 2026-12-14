@@ -12,18 +12,19 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 	Message : { role : Str, content : Str }
 	SessionInfo : { id : Str, kind : Str, title : Str, auto_title : Str, created_at : Str, updated_at : Str, deleted_at : Str, summary : Str }
 	SessionCursor : { activity : Str, id : Str }
+	Nullable(a) : [Null, Value(a)]
 	AuditEvent : {
-		id : Str,
+		id : I64,
 		kind : Str,
-		content : Str,
-		parent_id : Str,
-		turn_id : Str,
-		source_chat_event_id : Str,
-		worker_outcome_event_id : Str,
-		tool_call_event_id : Str,
-		tool : Str,
-		call_id : Str,
-		arguments : Str,
+		content : Nullable(Str),
+		parent_id : Nullable(I64),
+		turn_id : Nullable(I64),
+		source_chat_event_id : Nullable(I64),
+		worker_outcome_event_id : Nullable(I64),
+		tool_call_event_id : Nullable(I64),
+		tool : Nullable(Str),
+		call_id : Nullable(Str),
+		arguments : Nullable(Str),
 		created_at : Str,
 	}
 	ChatMessage : { role : Str, content : Str, session_id ?: Str }
@@ -328,14 +329,14 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 		},
 	)
 
-	session_events! : Storage, Str, Str, Str => Try(List(AuditEvent), Error)
-	session_events! = |Storage.{ db, .. }, id, after, limit| {
-		after_id = number(after)?
-		page_size = number(limit)?
+	session_events! : Storage, Str, I64, I64 => Try(List(AuditEvent), Error)
+	session_events! = |Storage.{ db, .. }, id, after_id, page_size| {
 		if id == router_session.id {
-			Database.many!(db, Queries.router_events({ after_id, page_size }))
+			rows = Database.many!(db, Queries.router_events({ after_id, page_size }))?
+			Ok(rows.map(router_audit_event))
 		} else {
-			Database.many!(db, Queries.worker_events({ session: id, after_id, page_size }))
+			rows = Database.many!(db, Queries.worker_events({ session: id, after_id, page_size }))?
+			Ok(rows.map(worker_audit_event))
 		}
 	}
 
@@ -392,6 +393,49 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 		InvalidStatement => "Invalid SQLite statement"
 		DatabaseFailed({ code, detail }) => "SQLite ${Str.inspect(code)}: ${detail}"
 	}
+}
+
+router_audit_event = |{ id, role, router_turn_kind, content, source_chat_event_id, worker_outcome_event_id, created_at }| {
+	kind = match router_turn_kind {
+		Value(name) => name
+		Null if worker_outcome_event_id != Null => "worker_update"
+		Null if source_chat_event_id != Null => "router_reply"
+		Null => role
+	}
+	turn_id = match router_turn_kind {
+		Value("turn_started") => Value(id)
+		Value("turn_finished") => source_chat_event_id
+		_ => Null
+	}
+	{
+		id,
+		kind,
+		content: Value(content),
+		parent_id: Null,
+		turn_id,
+		source_chat_event_id,
+		worker_outcome_event_id,
+		tool_call_event_id: Null,
+		tool: Null,
+		call_id: Null,
+		arguments: Null,
+		created_at,
+	}
+}
+
+worker_audit_event = |{ id, kind, content, parent_id, turn_id, source_chat_event_id, tool_call_event_id, tool, call_id, arguments, created_at }| {
+	id,
+	kind,
+	content,
+	parent_id,
+	turn_id,
+	source_chat_event_id,
+	worker_outcome_event_id: Null,
+	tool_call_event_id,
+	tool,
+	call_id,
+	arguments,
+	created_at,
 }
 
 chat_message : { role : Str, content : Str, session_id : [Null, Value(Str)] } -> Storage.ChatMessage
