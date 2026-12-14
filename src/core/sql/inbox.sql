@@ -7,7 +7,7 @@ RETURNING event_id;
 SELECT e.session_id, e.event_id FROM worker_session_events AS e
 WHERE e.session_id = sqlc.arg(session) AND e.kind = 'message_received'
   AND e.parent_id IS NULL AND e.turn_id IS NULL
-  AND NOT EXISTS (SELECT 1 FROM open_worker_turns AS active WHERE active.session_id = e.session_id)
+  AND NOT EXISTS (SELECT 1 FROM open_worker_turns AS active WHERE active.session_id = sqlc.arg(session))
 ORDER BY event_id LIMIT 1;
 
 -- name: claim_input :one
