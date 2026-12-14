@@ -2,34 +2,21 @@ import pf.HttpServer
 import pf.Stderr
 import core.Core
 
-NullableText := [Missing, Text(Str)].{
-	from_empty : Str -> NullableText
-	from_empty = |value| if value.is_empty() {
-		Missing
-	} else {
-		Text(value)
+JsonText := { value : Core.Option(Str) }.{
+	from_id : Core.Option(I64) -> JsonText
+	from_id = |id| match id {
+		None => JsonText.{ value: None }
+		Some(n) => JsonText.{ value: Some(n.to_str()) }
 	}
 
-	from_id : [Null, Value(I64)] -> NullableText
-	from_id = |value| match value {
-		Null => Missing
-		Value(id) => Text(id.to_str())
-	}
-
-	from_text : [Null, Value(Str)] -> NullableText
-	from_text = |value| match value {
-		Null => Missing
-		Value(text) => from_empty(text)
-	}
-
-	encoder_for = |encoding| |value, state| match value {
-		Missing => Json.encode_null(encoding, state)
-		Text(text) => Json.encode_str(encoding, text, state)
+	encoder_for = |encoding| |JsonText.{ value }, state| match value {
+		None | Some("") => Json.encode_null(encoding, state)
+		Some(text) => Json.encode_str(encoding, text, state)
 	}
 
 	parser_for = |encoding| |state| match Json.parse_null(encoding, state) {
-		Ok(rest) => Ok({ value: Missing, rest })
-		Err(_) => Json.parse_str(encoding, state).map_ok(|{ value, rest }| { value: Text(value), rest })
+		Ok(rest) => Ok({ value: JsonText.{ value: None }, rest })
+		Err(_) => Json.parse_str(encoding, state).map_ok(|{ value, rest }| { value: JsonText.{ value: Some(value) }, rest })
 	}
 }
 
@@ -59,7 +46,7 @@ Sessions := [].{
 						"${activity}.${session.id}"
 					},
 				)
-				HttpServer.json(Json.to_str({ items: page.items.map(|row| session_json(row.session)), next_cursor: page.next_cursor }))
+				HttpServer.json(Json.to_str({ items: page.items.map(|row| session_json(row.session)), next_cursor: JsonText.{ value: page.next_cursor } }))
 			}
 			Err(error) => session_failure!(error)
 		}
@@ -80,7 +67,7 @@ Sessions := [].{
 				HttpServer.json(
 					Json.to_str({
 						session: session_json(session),
-						events: { items: page.items.map(event_json), next_cursor: page.next_cursor },
+						events: { items: page.items.map(event_json), next_cursor: JsonText.{ value: page.next_cursor } },
 					}),
 				)
 			}
@@ -118,39 +105,39 @@ session_failure! = |error| match error {
 session_json = |session| {
 	id: session.id,
 	kind: session.kind,
-	title: NullableText.from_empty(session.title),
-	auto_title: NullableText.from_empty(session.auto_title),
-	summary: NullableText.from_empty(session.summary),
-	created_at: NullableText.from_empty(session.created_at),
-	updated_at: NullableText.from_empty(session.updated_at),
-	deleted_at: NullableText.from_empty(session.deleted_at),
+	title: JsonText.{ value: Some(session.title) },
+	auto_title: JsonText.{ value: Some(session.auto_title) },
+	summary: JsonText.{ value: Some(session.summary) },
+	created_at: JsonText.{ value: Some(session.created_at) },
+	updated_at: JsonText.{ value: Some(session.updated_at) },
+	deleted_at: JsonText.{ value: Some(session.deleted_at) },
 }
 
 event_json = |event| {
 	id: event.id.to_str(),
 	kind: event.kind,
 	content: match event.content {
-		Null => ""
-		Value(text) => text
+		None => ""
+		Some(text) => text
 	},
-	parent_id: NullableText.from_id(event.parent_id),
-	turn_id: NullableText.from_id(event.turn_id),
-	source_chat_event_id: NullableText.from_id(event.source_chat_event_id),
-	worker_outcome_event_id: NullableText.from_id(event.worker_outcome_event_id),
-	tool: NullableText.from_text(event.tool),
-	call_id: NullableText.from_text(event.call_id),
-	tool_call_event_id: NullableText.from_id(event.tool_call_event_id),
-	arguments: NullableText.from_text(event.arguments),
+	parent_id: JsonText.from_id(event.parent_id),
+	turn_id: JsonText.from_id(event.turn_id),
+	source_chat_event_id: JsonText.from_id(event.source_chat_event_id),
+	worker_outcome_event_id: JsonText.from_id(event.worker_outcome_event_id),
+	tool: JsonText.{ value: event.tool },
+	call_id: JsonText.{ value: event.call_id },
+	tool_call_event_id: JsonText.from_id(event.tool_call_event_id),
+	arguments: JsonText.{ value: event.arguments },
 	created_at: event.created_at,
 }
 
 decode_title : Str -> Try(Str, [InvalidTitle])
 decode_title = |body| {
-	parsed : Try({ title : NullableText }, _)
+	parsed : Try({ title : JsonText }, _)
 	parsed = Json.parse(body)
 	match parsed.map_err(|_| InvalidTitle)? {
-		{ title: Missing } => Ok("")
-		{ title: Text(value) } => {
+		{ title: JsonText.{ value: None } } => Ok("")
+		{ title: JsonText.{ value: Some(value) } } => {
 			title = value.trim()
 			if title.is_empty() {
 				Err(InvalidTitle)
@@ -225,14 +212,14 @@ event_cursor = |cursor| {
 	}
 }
 
-paginate : List(a), U64, (a -> Str) -> { items : List(a), next_cursor : NullableText }
+paginate : List(a), U64, (a -> Str) -> { items : List(a), next_cursor : Core.Option(Str) }
 paginate = |rows, limit, cursor_for| {
 	if rows.len() <= limit {
-		return { items: rows, next_cursor: Missing }
+		return { items: rows, next_cursor: None }
 	}
 	next_cursor = match rows.get(limit - 1) {
-		Ok(last) => Text(cursor_for(last))
-		Err(_) => Missing
+		Ok(last) => Some(cursor_for(last))
+		Err(_) => None
 	}
 	{ items: rows.sublist({ start: 0, len: limit }), next_cursor }
 }

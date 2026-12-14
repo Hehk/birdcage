@@ -12,19 +12,19 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 	Message : { role : Str, content : Str }
 	SessionInfo : { id : Str, kind : Str, title : Str, auto_title : Str, created_at : Str, updated_at : Str, deleted_at : Str, summary : Str }
 	SessionCursor : { activity : Str, id : Str }
-	Nullable(a) : [Null, Value(a)]
+	Option(a) : Queries.Option(a)
 	AuditEvent : {
 		id : I64,
 		kind : Str,
-		content : Nullable(Str),
-		parent_id : Nullable(I64),
-		turn_id : Nullable(I64),
-		source_chat_event_id : Nullable(I64),
-		worker_outcome_event_id : Nullable(I64),
-		tool_call_event_id : Nullable(I64),
-		tool : Nullable(Str),
-		call_id : Nullable(Str),
-		arguments : Nullable(Str),
+		content : Option(Str),
+		parent_id : Option(I64),
+		turn_id : Option(I64),
+		source_chat_event_id : Option(I64),
+		worker_outcome_event_id : Option(I64),
+		tool_call_event_id : Option(I64),
+		tool : Option(Str),
+		call_id : Option(Str),
+		arguments : Option(Str),
 		created_at : Str,
 	}
 	ChatMessage : { role : Str, content : Str, session_id ?: Str }
@@ -114,7 +114,7 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 
 	source_inputs! : Storage, Str => Try(List(QueuedInput), Error)
 	source_inputs! = |Storage.{ db, .. }, source| {
-		rows = Database.many!(db, Queries.source_inputs({ source: Value(number(source)?) }))?
+		rows = Database.many!(db, Queries.source_inputs({ source: Some(number(source)?) }))?
 		Ok(rows.map(|row| { session_id: row.session_id, event_id: row.event_id.to_str() }))
 	}
 
@@ -312,9 +312,9 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 		db,
 		|| {
 			new_title = if title.is_empty() {
-				Null
+				None
 			} else {
-				Value(title)
+				Some(title)
 			}
 			Database.one!(db, Queries.rename_session({ id, title: new_title })).map_ok(worker_session)
 		},
@@ -397,28 +397,28 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 
 router_audit_event = |{ id, role, router_turn_kind, content, source_chat_event_id, worker_outcome_event_id, created_at }| {
 	kind = match router_turn_kind {
-		Value(name) => name
-		Null if worker_outcome_event_id != Null => "worker_update"
-		Null if source_chat_event_id != Null => "router_reply"
-		Null => role
+		Some(name) => name
+		None if worker_outcome_event_id != None => "worker_update"
+		None if source_chat_event_id != None => "router_reply"
+		None => role
 	}
 	turn_id = match router_turn_kind {
-		Value("turn_started") => Value(id)
-		Value("turn_finished") => source_chat_event_id
-		_ => Null
+		Some("turn_started") => Some(id)
+		Some("turn_finished") => source_chat_event_id
+		_ => None
 	}
 	{
 		id,
 		kind,
-		content: Value(content),
-		parent_id: Null,
+		content: Some(content),
+		parent_id: None,
 		turn_id,
 		source_chat_event_id,
 		worker_outcome_event_id,
-		tool_call_event_id: Null,
-		tool: Null,
-		call_id: Null,
-		arguments: Null,
+		tool_call_event_id: None,
+		tool: None,
+		call_id: None,
+		arguments: None,
 		created_at,
 	}
 }
@@ -430,7 +430,7 @@ worker_audit_event = |{ id, kind, content, parent_id, turn_id, source_chat_event
 	parent_id,
 	turn_id,
 	source_chat_event_id,
-	worker_outcome_event_id: Null,
+	worker_outcome_event_id: None,
 	tool_call_event_id,
 	tool,
 	call_id,
@@ -438,10 +438,10 @@ worker_audit_event = |{ id, kind, content, parent_id, turn_id, source_chat_event
 	created_at,
 }
 
-chat_message : { role : Str, content : Str, session_id : [Null, Value(Str)] } -> Storage.ChatMessage
+chat_message : { role : Str, content : Str, session_id : Storage.Option(Str) } -> Storage.ChatMessage
 chat_message = |{ role, content, session_id }| match session_id {
-	Value(id) => { role, content, session_id: id }
-	Null => { role, content }
+	Some(id) => { role, content, session_id: id }
+	None => { role, content }
 }
 
 number : Str -> Try(I64, Storage.Error)
@@ -462,8 +462,8 @@ worker_session = |{ id, title, auto_title, created_at, updated_at, deleted_at, s
 }
 
 or_empty = |value| match value {
-	Null => ""
-	Value(text) => text
+	None => ""
+	Some(text) => text
 }
 
 insert_user_message! : Sqlite.Connection, Str => Try(Str, Storage.Error)

@@ -22,6 +22,7 @@ Core := [].{
 		storage.close!().map_err(Storage.error_message)
 	}
 
+	Option(a) : Storage.Option(a)
 	SessionInfo : Storage.SessionInfo
 	SessionCursor : Storage.SessionCursor
 	AuditEvent : Storage.AuditEvent
