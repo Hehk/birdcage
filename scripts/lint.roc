@@ -6,7 +6,7 @@ import pf.Path
 main! = |_args| {
 	Cmd.call!(".tools/roc/roc", ["scripts/fmt.roc", "--check"])?
 	Cmd.call!(".tools/roc/roc", ["check", "src/webserver/main.roc"])?
-	Cmd.call!(".tools/roc/roc", ["check", "lib/roc-config/build"])?
+	Cmd.call!(".tools/roc/roc", ["check", "lib/roc-config/build.roc"])?
 	for path in Path.list!("scripts")? {
 		if path.display().ends_with(".roc") {
 			Cmd.call!(".tools/roc/roc", ["check", Path.to_os_str(path)])?

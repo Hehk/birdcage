@@ -5,7 +5,7 @@ setup:
 
 [positional-arguments]
 ci *args: setup
-    @PATH="$PWD/.tools/roc:$PATH" ./lib/roc-config/build config/main.roc build/ci
+    @ROC=.tools/roc/roc .tools/roc/roc lib/roc-config/build.roc config/main.roc build/ci
     @build/ci "$@"
 
 build: setup

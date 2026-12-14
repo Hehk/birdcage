@@ -1,4 +1,3 @@
-#!/usr/bin/env roc
 app [main!] { pf: platform "https://github.com/roc-lang/basic-cli/releases/download/0.26.0/GddgvsGjiNXrHFW6au5i5dUDbTs8FinQdrgE2Gqmw53t.tar.zst" }
 
 import pf.Cmd
@@ -8,7 +7,7 @@ import pf.Path
 
 main! = |args| match args {
 	[input, output] => Env.with_temp_dir!(|dir| build!(input, output, dir))
-	_ => Err(Usage("./build APP OUTPUT"))
+	_ => Err(Usage("build.roc APP OUTPUT"))
 }
 
 build! = |input, output, dir| {
