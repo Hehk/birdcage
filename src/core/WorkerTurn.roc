@@ -144,33 +144,19 @@ block = |response| {
 	}
 }
 
-commands : List(Storage.TurnEvent), List(WorkerTurn.Action) -> List(WorkerTurn.Cmd)
-commands = |log, actions| {
-	(initial, first) = WorkerTurn.init([], log)
-	var $state = initial
-	var $cmds = [first]
-	for action in actions {
-		(next, cmd) = WorkerTurn.update($state, action)
-		$state = next
-		$cmds = $cmds.append(cmd)
-	}
-	$cmds
-}
-
 user = |content| OpenAI.message_item({ role: "user", content })
 
 expect {
 	call = { name: "codemode", call_id: "a", arguments: "{}" }
-	commands(
-		[Message("start")],
-		[Messages([]), ModelReplied(Ok([ToolCall(call)])), BlockChecked(Superseded), Messages(["stop"])],
-	) == [
-		CheckMessages,
-		RequestModel([user("start")]),
-		AcceptBlock([Call(call)]),
-		CheckMessages,
-		RequestModel([user("start"), user("stop")]),
-	]
+	(initial, check) = WorkerTurn.init([], [Message("start")])
+	(ready, request) = WorkerTurn.update(initial, Messages([]))
+	(proposed, accept) = WorkerTurn.update(ready, ModelReplied(Ok([ToolCall(call)])))
+	(superseded, refresh) = WorkerTurn.update(proposed, BlockChecked(Superseded))
+	(_, retry) = WorkerTurn.update(superseded, Messages(["stop"]))
+
+	check == CheckMessages and request == RequestModel([user("start")]) and
+		accept == AcceptBlock([Call(call)]) and refresh == CheckMessages and
+			retry == RequestModel([user("start"), user("stop")])
 }
 
 expect {
@@ -182,59 +168,95 @@ expect {
 	replies = [Text("Checking"), ToolCall(a), ToolCall(b)]
 	accepted : List(Storage.TurnEvent)
 	accepted = [Assistant("Checking"), Call("10", a), Call("11", b)]
-	result = { call_event_id: "10", output: "one" }
-	rest = [ToolCompleted(Ok("two")), ResultSaved({ call_event_id: "11", output: "two" }), Messages([])]
+	result_a = { call_event_id: "10", output: "one" }
+	result_b = { call_event_id: "11", output: "two" }
+
+	(initial, check) = WorkerTurn.init([], [])
+	(ready, request) = WorkerTurn.update(initial, Messages([]))
+	(proposed, accept) = WorkerTurn.update(ready, ModelReplied(Ok(replies)))
+	(calling_a, run_a) = WorkerTurn.update(proposed, BlockChecked(Accepted(accepted)))
+	(saving_a, save_a) = WorkerTurn.update(calling_a, ToolCompleted(Ok("one")))
+	(calling_b, run_b) = WorkerTurn.update(saving_a, ResultSaved(result_a))
+
+	(resumed, run_after_restart) = WorkerTurn.init([], accepted.append(ToolResult(result_a)))
+	(saving_b, save_b) = WorkerTurn.update(resumed, ToolCompleted(Ok("two")))
+	(completed, refresh) = WorkerTurn.update(saving_b, ResultSaved(result_b))
+	(_, next) = WorkerTurn.update(completed, Messages([]))
+
 	input = replies.map(OpenAI.replay_item).append(OpenAI.tool_output("a", "one")).append(OpenAI.tool_output("b", "two"))
-	suffix = [RunTool(second), SaveResult(second, "two"), CheckMessages, RequestModel(input)]
-	live = commands([], [Messages([]), ModelReplied(Ok(replies)), BlockChecked(Accepted(accepted)), ToolCompleted(Ok("one")), ResultSaved(result)].concat(rest))
-	resumed = commands(accepted.append(ToolResult(result)), rest)
-	live == [CheckMessages, RequestModel([]), AcceptBlock([Assistant("Checking"), Call(a), Call(b)]), RunTool(first), SaveResult(first, "one")].concat(suffix) and resumed == suffix
+	started = check == CheckMessages and request == RequestModel([]) and accept == AcceptBlock([Assistant("Checking"), Call(a), Call(b)])
+	ordered = run_a == RunTool(first) and save_a == SaveResult(first, "one") and run_b == RunTool(second)
+	recovered = resumed == calling_b and run_after_restart == run_b
+	started and ordered and recovered and save_b == SaveResult(second, "two") and refresh == CheckMessages and next == RequestModel(input)
 }
 
 expect {
 	call = { name: "codemode", call_id: "a", arguments: "{}" }
-	match commands([Call("10", call)], [ToolCompleted(Err("journal unavailable"))]) {
-		[RunTool(_), LeaveOpen("journal unavailable")] => True
+	(calling, run) = WorkerTurn.init([], [Call("10", call)])
+	(_, interrupted) = WorkerTurn.update(calling, ToolCompleted(Err("journal unavailable")))
+	match run {
+		RunTool(_) => interrupted == LeaveOpen("journal unavailable")
 		_ => False
 	}
 }
 
 expect {
 	log = [Call("10", { name: "codemode", call_id: "a", arguments: "{}" }), ToolResult({ call_event_id: "11", output: "wrong" })]
-	match commands(log, []) {
-		[LeaveOpen(_)] => True
+	(_, cmd) = WorkerTurn.init([], log)
+	match cmd {
+		LeaveOpen(_) => True
 		_ => False
 	}
 }
 
 expect {
-	failed = [Messages([]), ModelReplied(Err("offline"))]
-	commands([], failed.append(Messages([]))) == [CheckMessages, RequestModel([]), CheckMessages, Fail("offline")] and
-		commands([], failed.append(Messages(["retry"]))) == [CheckMessages, RequestModel([]), CheckMessages, RequestModel([user("retry")])]
+	(initial, check) = WorkerTurn.init([], [])
+	(ready, request) = WorkerTurn.update(initial, Messages([]))
+	(failed, refresh) = WorkerTurn.update(ready, ModelReplied(Err("offline")))
+
+	(_, failure) = WorkerTurn.update(failed, Messages([]))
+	(_, retry) = WorkerTurn.update(failed, Messages(["retry"]))
+
+	check == CheckMessages and request == RequestModel([]) and refresh == CheckMessages and
+		failure == Fail("offline") and retry == RequestModel([user("retry")])
 }
 
 expect {
-	commands(
-		[],
-		[Messages([]), ModelReplied(Ok([Text("all"), Text(" done")])), BlockChecked(Accepted([Answer("all"), Answer(" done")])), Messages([]), FinishAttempted(True)],
-	) == [CheckMessages, RequestModel([]), AcceptBlock([Answer("all"), Answer(" done")]), CheckMessages, TryFinish("all done"), Done]
+	(initial, check) = WorkerTurn.init([], [])
+	(ready, request) = WorkerTurn.update(initial, Messages([]))
+	(proposed, accept) = WorkerTurn.update(ready, ModelReplied(Ok([Text("all"), Text(" done")])))
+	(answered, refresh) = WorkerTurn.update(proposed, BlockChecked(Accepted([Answer("all"), Answer(" done")])))
+	(finishing, finish) = WorkerTurn.update(answered, Messages([]))
+	(_, done) = WorkerTurn.update(finishing, FinishAttempted(True))
+
+	check == CheckMessages and request == RequestModel([]) and
+		accept == AcceptBlock([Answer("all"), Answer(" done")]) and refresh == CheckMessages and
+			finish == TryFinish("all done") and done == Done
 }
 
 expect {
-	commands([Answer("old")], [Messages([]), FinishAttempted(False), Messages(["more"])]) == [
-		CheckMessages,
-		TryFinish("old"),
-		CheckMessages,
-		RequestModel([OpenAI.replay_item(Text("old")), user("more")]),
-	]
+	(answered, check) = WorkerTurn.init([], [Answer("old")])
+	(finishing, finish) = WorkerTurn.update(answered, Messages([]))
+	(interrupted, refresh) = WorkerTurn.update(finishing, FinishAttempted(False))
+	(_, retry) = WorkerTurn.update(interrupted, Messages(["more"]))
+
+	check == CheckMessages and finish == TryFinish("old") and refresh == CheckMessages and
+		retry == RequestModel([OpenAI.replay_item(Text("old")), user("more")])
 }
 
 expect {
 	reasoning : OpenAI.ReasoningItem
 	reasoning = { id: "r", encrypted_content: "secret", summary: [] }
 	encoded = Json.to_str(reasoning)
-	commands([], [Messages([]), ModelReplied(Ok([Reasoning(reasoning)]))]) == [CheckMessages, RequestModel([]), AcceptBlock([Reasoning(encoded), Answer("")])] and
-		commands([Reasoning(encoded), Answer("")], [Messages([])]) == [CheckMessages, TryFinish("")]
+	(initial, check) = WorkerTurn.init([], [])
+	(ready, request) = WorkerTurn.update(initial, Messages([]))
+	(_, accept) = WorkerTurn.update(ready, ModelReplied(Ok([Reasoning(reasoning)])))
+
+	(resumed, refresh) = WorkerTurn.init([], [Reasoning(encoded), Answer("")])
+	(_, finish) = WorkerTurn.update(resumed, Messages([]))
+
+	check == CheckMessages and request == RequestModel([]) and
+		accept == AcceptBlock([Reasoning(encoded), Answer("")]) and refresh == CheckMessages and finish == TryFinish("")
 }
 
 expect {
@@ -242,6 +264,9 @@ expect {
 	while $events.len() < 128 {
 		$events = $events.append(Message("continue")).append(Answer("ok"))
 	}
-	commands($events, [Messages([])]) == [CheckMessages, TryFinish("ok")] and
-		commands($events, [Messages(["again"])]) == [CheckMessages, Fail("Agent turn round limit reached")]
+	(last_round, check) = WorkerTurn.init([], $events)
+	(_, finish) = WorkerTurn.update(last_round, Messages([]))
+	(_, limit) = WorkerTurn.update(last_round, Messages(["again"]))
+
+	check == CheckMessages and finish == TryFinish("ok") and limit == Fail("Agent turn round limit reached")
 }

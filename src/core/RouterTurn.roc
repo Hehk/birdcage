@@ -108,10 +108,10 @@ identify = |id, round, calls| {
 	$result
 }
 
-start = |log| RouterTurn.init("42", { role: "user", content: "hello" }, [], log)
+opening = { role: "user", content: "hello" }
 
 expect {
-	(initial, request) = start([])
+	(initial, request) = RouterTurn.init("42", opening, [], [])
 	replies : List(OpenAI.Reply)
 	replies = [ToolCall({ name: "codemode", call_id: "a", arguments: "{}" })]
 	(pending, record) = RouterTurn.update(initial, ModelReplied(Ok(replies)))
@@ -120,8 +120,8 @@ expect {
 	(_, next) = RouterTurn.update(saving, Recorded)
 	match (request, record, save) {
 		(RequestModel(input), Record(response), Record(result)) => {
-			(_, after_response) = start([response])
-			(_, after_result) = start([response, result])
+			(_, after_response) = RouterTurn.init("42", opening, [], [response])
+			(_, after_result) = RouterTurn.init("42", opening, [], [response, result])
 			expected = input.concat(replies.map(OpenAI.replay_item)).append(OpenAI.tool_output("a", "sent"))
 			run == RunTool({ name: "codemode", call_id: "a", arguments: "{}", event_id: "42-1" }) and
 				after_response == run and next == RequestModel(expected) and after_result == next
@@ -131,7 +131,7 @@ expect {
 }
 
 expect {
-	(initial, _) = start([])
+	(initial, _) = RouterTurn.init("42", opening, [], [])
 	(_, failed) = RouterTurn.update(initial, ModelReplied(Err("offline")))
 	(pending, _) = RouterTurn.update(initial, ModelReplied(Ok([ToolCall({ name: "codemode", call_id: "a", arguments: "{}" })])))
 	(calling, _) = RouterTurn.update(pending, Recorded)
@@ -147,9 +147,9 @@ expect {
 	response = ModelResponse(Json.to_str(replies))
 	first = ToolResult(Json.to_str({ call_id: "a", output: "one" }))
 	second = ToolResult(Json.to_str({ call_id: "b", output: "two" }))
-	(_, run_a) = start([response])
-	(_, run_b) = start([response, first])
-	(_, wrong_order) = start([response, second])
+	(_, run_a) = RouterTurn.init("42", opening, [], [response])
+	(_, run_b) = RouterTurn.init("42", opening, [], [response, first])
+	(_, wrong_order) = RouterTurn.init("42", opening, [], [response, second])
 	match (run_a, run_b, wrong_order) {
 		(RunTool(left), RunTool(right), LeaveOpen(_)) => left.event_id == "42-1-1" and left.call_id == "a" and right.event_id == "42-1-2" and right.call_id == "b"
 		_ => False
@@ -157,12 +157,12 @@ expect {
 }
 
 expect {
-	(initial, _) = start([])
+	(initial, _) = RouterTurn.init("42", opening, [], [])
 	(pending, record) = RouterTurn.update(initial, ModelReplied(Ok([Text("all"), Text(" queued")])))
 	(_, finish) = RouterTurn.update(pending, Recorded)
 	match record {
 		Record(response) => {
-			(_, resumed) = start([response])
+			(_, resumed) = RouterTurn.init("42", opening, [], [response])
 			finish == Finish("all queued") and resumed == finish
 		}
 		_ => False
@@ -170,7 +170,7 @@ expect {
 }
 
 expect {
-	(initial, _) = start([])
+	(initial, _) = RouterTurn.init("42", opening, [], [])
 	(pending, _) = RouterTurn.update(initial, ModelReplied(Ok([Text(" ")])))
 	(_, finish) = RouterTurn.update(pending, Recorded)
 	finish == Fail("Model returned no terminal answer")
@@ -180,9 +180,9 @@ expect {
 	call = { name: "codemode", call_id: "a", arguments: "{}" }
 	bad : List(OpenAI.Reply)
 	bad = [ToolCall(call), ToolCall(call)]
-	(initial, _) = start([])
+	(initial, _) = RouterTurn.init("42", opening, [], [])
 	(_, live) = RouterTurn.update(initial, ModelReplied(Ok(bad)))
-	(_, replayed) = start([ModelResponse(Json.to_str(bad))])
+	(_, replayed) = RouterTurn.init("42", opening, [], [ModelResponse(Json.to_str(bad))])
 	match (live, replayed) {
 		(Fail(_), LeaveOpen(_)) => True
 		_ => False
@@ -198,8 +198,8 @@ expect {
 	while $log.len() < 126 {
 		$log = $log.append(response).append(result)
 	}
-	(_, last) = start($log.append(response))
-	(_, limit) = start($log.append(response).append(result))
+	(_, last) = RouterTurn.init("42", opening, [], $log.append(response))
+	(_, limit) = RouterTurn.init("42", opening, [], $log.append(response).append(result))
 	match (last, limit) {
 		(RunTool(call), Fail(_)) => call.event_id == "42-64"
 		_ => False
