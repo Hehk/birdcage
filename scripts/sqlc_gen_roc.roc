@@ -73,10 +73,18 @@ emit = |query| {
 	} else {
 		record_type($params)?
 	}
-	sql = Json.to_str(query.text).replace_each("$", "\\$")
-	fields = "sql: ${sql}, params: [${Str.join_with($bindings, ", ")}]"
+	escaped = query.text.replace_each("\\", "\\\\").replace_each("$", "\\$").replace_each("\r", "\\r")
+	sql = escaped.split_on("\n").map(|line| "        \\\\${line}")
+	definition = |output, fields| {
+		\\${name} : ${input} -> ${output}
+		\\${name} = |${args}| {
+		\\    sql =
+		\\${Str.join_with(sql, "\n")}
+		\\    { sql, params: [${Str.join_with($bindings, ", ")}]${fields} }
+		\\}
+	}
 	if mode == "Exec" {
-		return Ok("${name} : ${input} -> Command\n${name} = |${args}| { ${fields} }")
+		return Ok(definition("Command", ""))
 	}
 	if query.columns.is_empty() {
 		return Err("No result columns")
@@ -98,7 +106,7 @@ emit = |query| {
 	}
 	output = record_type($columns)?
 	parse = "|row| match row { [${Str.join_with($pattern, ", ")}] => Ok({ ${Str.join_with($values, ", ")} })\n _ => Err(DecodeFailed(\"${name}\")) }"
-	Ok("${name} : ${input} -> Query([${mode}], ${output})\n${name} = |${args}| { mode: ${mode}, ${fields}, parse: ${parse} }")
+	Ok(definition("Query([${mode}], ${output})", ", mode: ${mode}, parse: ${parse}"))
 }
 
 record_type = |columns| {
