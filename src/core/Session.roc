@@ -22,7 +22,7 @@ Session := [].{
 		Storage.open!(directory, target).map_err(|error| OpenStorageFailed(error))
 	}
 
-	continue! : Storage, Str, Str => Try(List(Storage.Message), [InvalidSessionId, ReadSessionFailed(Storage.Error), CreateWorkspaceFailed(File.DirectoryError)])
+	continue! : Storage, Str, I64 => Try(List(Storage.Message), [InvalidSessionId, ReadSessionFailed(Storage.Error), CreateWorkspaceFailed(File.DirectoryError)])
 	continue! = |storage, id, turn| {
 		if !is_session_id(id) {
 			return Err(InvalidSessionId)

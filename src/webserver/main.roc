@@ -76,7 +76,7 @@ message_response! = |storage, openai_api_key, request| {
 		|id| process!(storage, openai_api_key, id),
 	)
 	match result {
-		Ok(event_id) => HttpServer.plain(202, Json.to_str({ chat_event_id: event_id }))
+		Ok(event_id) => HttpServer.plain(202, Json.to_str({ chat_event_id: event_id.to_str() }))
 		Err(Rejected(_)) => HttpServer.plain(503, "Background queue unavailable")
 		Err(PrepareFailed(UnknownSession)) => HttpServer.plain(404, "Session not found")
 		Err(PrepareFailed(SubmitFailed(detail))) => {

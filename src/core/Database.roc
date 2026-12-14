@@ -22,17 +22,23 @@ Database := [].{
 
 	OneError : [InvalidConnection, InvalidStatement, DatabaseFailed(Sqlite.Failure), DecodeFailed(Str), UnexpectedRow, NotFound]
 	one! : Sqlite.Connection, Query([One], row) => Try(row, OneError)
-	one! = |db, { sql, params, parse, .. }| with_statement!(
+	one! = |db, query| match optional!(db, query)? {
+		Some(row) => Ok(row)
+		None => Err(NotFound)
+	}
+
+	optional! : Sqlite.Connection, Query([One], row) => Try([Some(row), None], [InvalidConnection, InvalidStatement, DatabaseFailed(Sqlite.Failure), DecodeFailed(Str), UnexpectedRow])
+	optional! = |db, { sql, params, parse, .. }| with_statement!(
 		db,
 		sql,
 		params,
 		|statement| {
 			match step!(statement)? {
-				Done => Err(NotFound)
+				Done => Ok(None)
 				Row => {
 					row = read!(statement, parse)?
 					done!(statement)?
-					Ok(row)
+					Ok(Some(row))
 				}
 			}
 		},

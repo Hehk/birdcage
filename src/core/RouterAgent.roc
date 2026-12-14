@@ -7,7 +7,7 @@ import Storage
 RouterAgent := [].{
 	Event : [Response(List(OpenAI.Reply)), Result({ call_id : Str, output : Str })]
 
-	record! : Storage, Str, Event => Try({}, Storage.Error)
+	record! : Storage, I64, Event => Try({}, Storage.Error)
 	record! = |storage, id, event| {
 		match event {
 			Response(replies) => storage.append_router_event!(id, ModelResponse(Json.to_str(replies)))
@@ -18,19 +18,17 @@ RouterAgent := [].{
 	runtime = |storage, source_chat_event_id, wake!| Repl.{ agent: Router(source_chat_event_id, wake!), storage }
 	live = |key| |input| AgentTurn.request!(key, router_tools, input)
 
-	run! : Storage, Str, (Str => Try({}, Str)), (List(OpenAI.InputItem) => Try(List(OpenAI.Reply), OpenAI.Error)) => Try({}, Str)
+	run! : Storage, I64, (Str => Try({}, Str)), (List(OpenAI.InputItem) => Try(List(OpenAI.Reply), OpenAI.Error)) => Try({}, Str)
 	run! = |storage, id, wake!, model!| {
-		pending = storage.unrouted_content!(id).map_err(Storage.error_message)?
-		for message in pending {
-			match drive!(storage, id, message, RouterAgent.runtime(storage, id, wake!), model!) {
-				Ok({}) => {}
-				Err(LeaveTurnOpen(detail)) => return Err(detail)
-				Err(TurnFailed(detail)) => {
-					storage.finish_route!(id, "Routing stopped for message ${id}: ${detail}").map_err(Storage.error_message)?
-				}
-			}
+		message = match storage.unrouted_content!(id).map_err(Storage.error_message)? {
+			None => return Ok({})
+			Some(row) => row
 		}
-		Ok({})
+		match drive!(storage, id, message, RouterAgent.runtime(storage, id, wake!), model!) {
+			Ok({}) => Ok({})
+			Err(LeaveTurnOpen(detail)) => Err(detail)
+			Err(TurnFailed(detail)) => storage.finish_route!(id, "Routing stopped for message ${id.to_str()}: ${detail}").map_err(Storage.error_message)
+		}
 	}
 
 }
@@ -41,9 +39,11 @@ instructions = Str.join_with(
 	"\n",
 )
 
-State : AgentTurn.State
+Call : { call_id : Str, arguments : Str, event_id : Str }
 
-drive! : Storage, Str, { role : Str, content : Str }, Repl, (List(OpenAI.InputItem) => Try(List(OpenAI.Reply), OpenAI.Error)) => Try({}, AgentTurn.Error)
+State : AgentTurn.State(Call)
+
+drive! : Storage, I64, { role : Str, content : Str }, Repl, (List(OpenAI.InputItem) => Try(List(OpenAI.Reply), OpenAI.Error)) => Try({}, AgentTurn.Error)
 drive! = |storage, id, message, runtime, model!| {
 	var $log : List(RouterAgent.Event)
 	var $log = []
@@ -68,7 +68,7 @@ drive! = |storage, id, message, runtime, model!| {
 						saved
 					}
 					[] => {
-						output = AgentTurn.run_tool!(runtime, call).map_err(|detail| LeaveTurnOpen(detail))?
+						output = AgentTurn.run_tool!(runtime, call.event_id, call.arguments).map_err(|detail| LeaveTurnOpen(detail))?
 						fresh = { call_id: call.call_id, output }
 						RouterAgent.record!(storage, id, Result(fresh)).map_err(|e| LeaveTurnOpen(Storage.error_message(e)))?
 						fresh
@@ -100,23 +100,23 @@ drive! = |storage, id, message, runtime, model!| {
 					}
 					_ => return Err(LeaveTurnOpen("Unexpected router response"))
 				}
-				$next = { ..next, calls: identify(id, next.round, next.calls) }
+				$next = AgentTurn.with_calls(next, identify(id, next.round, next.calls))
 			}
 		}
 	}
 }
 
-identify : Str, U64, List(AgentTurn.Call) -> List(AgentTurn.Call)
+identify : I64, U64, List(OpenAI.ToolCall) -> List(Call)
 identify = |id, round, calls| {
 	var $result = []
 	for call in calls {
-		base = "${id}-${round.to_str()}"
+		base = "${id.to_str()}-${round.to_str()}"
 		event_id = if calls.len() == 1 {
 			base
 		} else {
 			"${base}-${($result.len() + 1).to_str()}"
 		}
-		$result = $result.append({ ..call, event_id })
+		$result = $result.append({ call_id: call.call_id, arguments: call.arguments, event_id })
 	}
 	$result
 }

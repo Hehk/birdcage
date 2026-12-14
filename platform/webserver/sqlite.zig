@@ -191,23 +191,6 @@ fn textColumn(stmt: *c.sqlite3_stmt, index: i32) !h.Str {
     if (!std.unicode.utf8ValidateSlice(s)) return error.InvalidUtf8;
     return h.str(s);
 }
-export fn roc_sqlite_column_text(
-    id: u64,
-    index: i32,
-) abi.SqliteColumn_textResult {
-    const T = abi.SqliteColumn_textResult;
-    const stmt = statements.get(id) orelse return invalid(T, .InvalidStatement);
-    if (!stmt.row) return status(T, c.SQLITE_MISUSE);
-    if (index < 0 or index >= c.sqlite3_column_count(stmt.ptr)) {
-        return status(T, c.SQLITE_RANGE);
-    }
-    if (c.sqlite3_column_type(stmt.ptr, index) == c.SQLITE_NULL) {
-        return status(T, c.SQLITE_MISMATCH);
-    }
-    const text = textColumn(stmt.ptr, index) catch |err|
-        return status(T, if (err == error.InvalidUtf8) c.SQLITE_MISMATCH else c.SQLITE_NOMEM);
-    return h.ok(T, text);
-}
 export fn roc_sqlite_finalize(id: u64) StatementUnit {
     const stmt = statements.get(id) orelse
         return invalid(StatementUnit, .InvalidStatement);

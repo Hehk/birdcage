@@ -6,6 +6,27 @@ VALUES (sqlc.arg(id), strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), strftime('%Y-%m-%dT
 SELECT id, title, auto_title, created_at, updated_at, deleted_at, summary
 FROM worker_sessions WHERE id = sqlc.arg(id);
 
+-- name: require_session :one
+SELECT id FROM worker_sessions WHERE id = sqlc.arg(id);
+
+-- name: require_live_session :one
+SELECT id FROM worker_sessions WHERE id = sqlc.arg(id) AND deleted_at IS NULL;
+
+-- name: needs_initial_metadata :one
+SELECT id FROM worker_sessions
+WHERE id = sqlc.arg(session) AND auto_title = '' AND (
+    SELECT min(event_id) FROM worker_session_events
+    WHERE session_id = sqlc.arg(session) AND kind = 'turn_started'
+) = CAST(sqlc.arg(turn) AS INTEGER);
+
+-- name: save_initial_metadata :exec
+UPDATE worker_sessions
+SET auto_title = CASE WHEN auto_title = '' THEN sqlc.arg(title) ELSE auto_title END,
+    summary = CASE WHEN summary = '' THEN sqlc.arg(summary) ELSE summary END,
+    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+WHERE id = sqlc.arg(session)
+  AND ((auto_title = '' AND sqlc.arg(title) != '') OR (summary = '' AND sqlc.arg(summary) != ''));
+
 -- name: rename_session :one
 UPDATE worker_sessions
 SET title = sqlc.narg(title),
@@ -29,7 +50,7 @@ WITH sessions AS (
 )
 SELECT id, title, auto_title, created_at, updated_at, deleted_at, summary, activity
 FROM sessions
-WHERE CAST(sqlc.arg(cursor_id) AS TEXT) = ''
-   OR activity < CAST(sqlc.arg(activity) AS INTEGER)
-   OR (activity = CAST(sqlc.arg(activity) AS INTEGER) AND id > sqlc.arg(cursor_id))
+WHERE activity < CAST(sqlc.arg(activity) AS INTEGER)
+   OR (activity = sqlc.arg(activity) AND id > sqlc.arg(cursor_id))
+   OR sqlc.arg(cursor_id) = ''
 ORDER BY activity DESC, id LIMIT sqlc.arg(page_size);

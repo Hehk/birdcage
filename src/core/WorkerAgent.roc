@@ -10,14 +10,14 @@ import "../../platform/repl/worker/Tools.roc" as worker_tools : Str
 WorkerAgent := [].{
 	Effects : {
 		model : (List(OpenAI.InputItem) => Try(List(OpenAI.Reply), OpenAI.Error)),
-		tool : (AgentTurn.Call => Try(Str, Str)),
+		tool : (Storage.PendingCall => Try(Str, Str)),
 		initial_metadata : (Str => Try(Metadata, Str)),
 	}
 
-	live : Storage, Str, Str, (Str => Try({}, Str)) -> Effects
+	live : Storage, Str, Str, (I64 => Try({}, Str)) -> Effects
 	live = |storage, openai_api_key, session_id, wake_router!| {
 		model: |input| AgentTurn.request!(openai_api_key, worker_tools, input),
-		tool: |call| AgentTurn.run_tool!(Repl.{ agent: Worker(session_id, wake_router!), storage }, call),
+		tool: |call| AgentTurn.run_tool!(Repl.{ agent: Worker(session_id, wake_router!), storage }, call.event_id.to_str(), call.arguments),
 		initial_metadata: |opening| generate_metadata!(openai_api_key, opening),
 	}
 
@@ -26,23 +26,24 @@ WorkerAgent := [].{
 	# Reserve a task before claiming. An open turn already has a drainer (or needs recovery).
 	wake! : Storage, Str, Effects => Try({}, Str)
 	wake! = |storage, id, effects| {
-		for event_id in storage.next_runnable_input!(id).map_err(Storage.error_message)? {
-			result = Task.after!(
-				|| storage.claim_input!({ session_id: id, event_id }),
-				|claimed| {
-					match drain!(storage, id, claimed, effects) {
-						Ok({}) => {}
-						Err(detail) => Stderr.line!("Worker ${id}: ${detail}")
-					}
-				},
-			)
-			match result {
-				Ok(_) | Err(PrepareFailed(InputUnavailable)) => {}
-				Err(PrepareFailed(error)) => return Err(Storage.error_message(error))
-				Err(Rejected(detail)) => return Err("Could not schedule worker ${id}: ${Str.inspect(detail)}")
-			}
+		input = match storage.next_runnable_input!(id).map_err(Storage.error_message)? {
+			None => return Ok({})
+			Some(row) => row
 		}
-		Ok({})
+		result = Task.after!(
+			|| storage.claim_input!(input),
+			|claimed| {
+				match drain!(storage, id, claimed, effects) {
+					Ok({}) => {}
+					Err(detail) => Stderr.line!("Worker ${id}: ${detail}")
+				}
+			},
+		)
+		match result {
+			Ok(_) | Err(PrepareFailed(InputUnavailable)) => Ok({})
+			Err(PrepareFailed(error)) => Err(Storage.error_message(error))
+			Err(Rejected(detail)) => Err("Could not schedule worker ${id}: ${Str.inspect(detail)}")
+		}
 	}
 
 	resume! : Storage, Str, Storage.ClaimedInput, Effects => Try({}, Str)
@@ -68,12 +69,12 @@ drain! = |storage, id, first, effects| {
 		start_initial_metadata!(storage, id, $claimed, effects)
 		WorkerAgent.resume!(storage, id, $claimed, effects)?
 		$claimed = match storage.next_runnable_input!(id).map_err(Storage.error_message)? {
-			[event_id] => match storage.claim_input!({ session_id: id, event_id }) {
+			None => return Ok({})
+			Some(input) => match storage.claim_input!(input) {
 				Ok(claimed) => claimed
 				Err(InputUnavailable) => return Ok({})
 				Err(error) => return Err(Storage.error_message(error))
 			}
-			_ => return Ok({})
 		}
 	}
 }
@@ -165,7 +166,7 @@ continue_session_message = |id, error| match error {
 	CreateWorkspaceFailed(io) => "Could not create workspace for session ${id}: ${Str.inspect(io)}"
 }
 
-State : AgentTurn.State
+State : AgentTurn.State(Storage.PendingCall)
 
 replay : List(Storage.Message), List(Storage.TurnEvent) -> Try(State, Str)
 replay = |messages, events| {
@@ -260,7 +261,7 @@ drive! = |storage, id, claimed, effects, initial| {
 							Ok((items, batch)) => {
 								accepted = storage.accept_block!(id, turn, items).map_err(|e| LeaveTurnOpen(Storage.error_message(e)))?
 								$next = match accepted {
-									Accepted(calls) => { ..batch, calls }
+									Accepted(calls) => AgentTurn.with_calls(batch, calls)
 									Superseded => boundary
 								}
 							}
@@ -279,7 +280,7 @@ drive! = |storage, id, claimed, effects, initial| {
 	}
 }
 
-worker_batch : State, List(OpenAI.Reply) -> Try((List(Storage.BlockItem), State), Str)
+worker_batch : State, List(OpenAI.Reply) -> Try((List(Storage.BlockItem), AgentTurn.Batch), Str)
 worker_batch = |state, replies| {
 	# A completed response can omit text entirely. Replay still needs a terminal event.
 	parts = if replies.all(

@@ -37,7 +37,6 @@ platform "birdcage"
 		"roc_sqlite_begin_immediate": Sqlite.begin_immediate!,
 		"roc_sqlite_bind": Sqlite.bind!,
 		"roc_sqlite_close": Sqlite.close!,
-		"roc_sqlite_column_text": Sqlite.column_text!,
 		"roc_sqlite_enable_wal": Sqlite.enable_wal!,
 		"roc_sqlite_exec": Sqlite.exec!,
 		"roc_sqlite_finalize": Sqlite.finalize!,

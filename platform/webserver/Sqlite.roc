@@ -21,6 +21,5 @@ Sqlite := [].{
 	Step : [Row, Done]
 	step! : Statement => Try(Step, StatementError)
 	row! : Statement => Try(List(Value), StatementError)
-	column_text! : Statement, I32 => Try(Str, StatementError)
 	finalize! : Statement => Try({}, StatementError)
 }
