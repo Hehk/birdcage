@@ -15,13 +15,8 @@ platform "roc-config"
 import Config
 import Yaml
 
-render : {} -> { files : List({ path : Str, content : Str }), issues : List({ message : Str, fatal : Bool }) }
+render : {} -> { files : List({ path : Str, content : Str }), issues : List(Config.Issue) }
 render = |_| {
 	files: main.contents().to_list().map(|(path, content)| { path, content }),
-	issues: main.issues().map(
-		|issue| match issue {
-			Error(message) => { message, fatal: True }
-			Warning(message) => { message, fatal: False }
-		},
-	),
+	issues: main.issues(),
 }

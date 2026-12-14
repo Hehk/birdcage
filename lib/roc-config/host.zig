@@ -28,10 +28,16 @@ export fn main(argc: c_int, argv: [*][*:0]u8) c_int {
             failed = true;
         };
     }
-    for (result.issues.items()) |*issue| {
-        print("{s}: {s}\n", .{ if (issue.fatal) "error" else "warning", issue.message.asSlice() });
-        failed = failed or issue.fatal or deny_warnings;
-    }
+    for (result.issues.items()) |*issue| switch (issue.tag) {
+        .Error => {
+            print("error: {s}\n", .{issue.payload_error().asSlice()});
+            failed = true;
+        },
+        .Warning => {
+            print("warning: {s}\n", .{issue.payload_warning().asSlice()});
+            if (deny_warnings) failed = true;
+        },
+    };
     return @intFromBool(failed);
 }
 
