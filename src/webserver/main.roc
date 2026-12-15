@@ -6,6 +6,7 @@ import pf.Headers
 import pf.HttpServer
 import pf.Mailbox
 import pf.Stderr
+import pf.Task
 import core.Core
 
 decode_message : Str -> Try({ message : Str, session : [Route, Existing(Str)] }, [InvalidMessage])
@@ -80,7 +81,7 @@ message_response! = |inbox, request| {
 
 main! : List(Str) => I32
 main! = |args| match args {
-	[] => serve!()
+	[] => exit_status!(serve!())
 	["migrate", "up"] => migrate!(Latest)
 	["migrate", "down", "--to", version] => {
 		target = match U64.from_str(version) {
@@ -103,51 +104,36 @@ migrate! = |target| {
 		Ok(directory) => Core.migrate!(directory, target)
 		Err(detail) => Err(detail)
 	}
-	match result {
-		Ok({}) => 0
-		Err(detail) => {
-			Stderr.line!(detail)
-			1
-		}
+	exit_status!(result)
+}
+
+exit_status! : Try({}, Str) => I32
+exit_status! = |result| match result {
+	Ok({}) => 0
+	Err(detail) => {
+		Stderr.line!(detail)
+		1
 	}
 }
 
+serve! : () => Try({}, Str)
 serve! = || {
-	Config.{ listen: address, token, openai_api_key, sessions_directory } = match Config.load!() {
-		Ok(value) => value
-		Err(detail) => {
-			Stderr.line!(detail)
-			return 1
-		}
-	}
-	storage = match Core.open_storage!(sessions_directory, Latest) {
-		Ok(value) => value
-		Err(detail) => {
-			Stderr.line!(detail)
-			return 1
-		}
-	}
-	pending = match Core.pending_sessions!(storage) {
-		Ok(ids) => ids
-		Err(detail) => {
-			Stderr.line!(detail)
-			return 1
-		}
-	}
-
+	Config.{ listen: address, token, openai_api_key, sessions_directory } = Config.load!()?
+	storage = Core.open_storage!(sessions_directory, Latest)?
+	pending = Core.pending_sessions!(storage)?
+	listener = HttpServer.bind!(address).map_err(|error| "Web server: ${Str.inspect(error)}")?
 	inbox : Core.Inbox
 	inbox = Mailbox.new!()
-	handler! = |request| respond!(storage, inbox, token, request)
-	match HttpServer.listen!(address, handler!, || inbox.close!()) {
-		Ok({}) => {
-			Stderr.line!("Listening on http://${address}")
-			Core.run!(inbox, storage, openai_api_key, pending)
-			0
-		}
-		Err(detail) => {
+	match Task.run!(|| Core.run!(inbox, storage, openai_api_key, pending)) {
+		Ok({}) => {}
+		Err(error) => {
+			listener.close!()
 			inbox.close!()
-			Stderr.line!("Web server: ${Str.inspect(detail)}")
-			1
+			return Err("Could not start application: ${Str.inspect(error)}")
 		}
 	}
+	Stderr.line!("Listening on http://${address}")
+	result = listener.serve!(|request| respond!(storage, inbox, token, request))
+	inbox.close!()
+	result
 }

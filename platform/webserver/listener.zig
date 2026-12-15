@@ -5,7 +5,11 @@ const net = std.Io.net;
 
 const Callback = h.abi.RocErasedCallable;
 const Header = h.abi.Http_dispatchArg1Headers;
-const T = h.abi.HttpListenerListen_rawResult;
+const Bind = h.abi.HttpListenerBindResult;
+const Serve = h.abi.HttpListenerServe_rawResult;
+
+var listeners: std.AutoHashMapUnmanaged(u64, net.Server) = .empty;
+var next_id: u64 = 0;
 
 fn handle(stream: net.Stream, cb: Callback) !void {
     defer stream.close(h.io);
@@ -112,23 +116,25 @@ fn handle(stream: net.Stream, cb: Callback) !void {
         }},
     });
 }
+
 fn connection(stream: net.Stream, cb: Callback) void {
+    defer h.abi.decrefErasedCallable(cb, &h.host);
     handle(stream, cb) catch |e| {
         std.debug.print("HTTP request: {t}\n", .{e});
     };
 }
-fn serve(listener: net.Server, cb: Callback, on_stop: Callback) void {
-    defer h.abi.roc_deferred(on_stop);
-    var server = listener;
-    defer server.deinit(h.io);
+
+export fn roc_http_serve(id: u64, cb: Callback) Serve {
     defer h.abi.decrefErasedCallable(cb, &h.host);
-    while (true) {
+    var server = listeners.get(id) orelse return h.fail(Serve, h.str("Listener closed"));
+    defer roc_http_close(id);
+    while (listeners.contains(id)) {
         const stream = server.accept(h.io) catch |e| {
-            std.debug.print("HTTP accept: {t}\n", .{e});
-            return;
+            if (!listeners.contains(id)) break;
+            return h.fail(Serve, h.str(@errorName(e)));
         };
         h.abi.increfErasedCallable(cb, 1);
-        task.jobs.submit(.foreground, ownedConnection, .{ stream, cb }) catch {
+        task.jobs.submit(.foreground, connection, .{ stream, cb }) catch {
             h.abi.decrefErasedCallable(cb, &h.host);
             // Don't let a non-reading client block the accept loop.
             const msg = "HTTP/1.1 503 Service Unavailable\r\n" ++
@@ -145,32 +151,27 @@ fn serve(listener: net.Server, cb: Callback, on_stop: Callback) void {
             stream.close(h.io);
         };
     }
+    return h.ok(Serve, .{});
 }
-fn ownedConnection(stream: net.Stream, cb: Callback) void {
-    defer h.abi.decrefErasedCallable(cb, &h.host);
-    connection(stream, cb);
+
+export fn roc_http_close(id: u64) void {
+    var entry = listeners.fetchRemove(id) orelse return;
+    // Closing the fd alone doesn't wake an in-flight io_uring accept.
+    _ = std.os.linux.shutdown(entry.value.socket.handle, std.os.linux.SHUT.RDWR);
+    entry.value.deinit(h.io);
 }
-export fn roc_http_listen(address: h.Str, callback: Callback, on_stop: Callback) T {
+
+export fn roc_http_bind(address: h.Str) Bind {
     defer address.decref(&h.host);
-    const ip = net.IpAddress.parseLiteral(address.asSlice()) catch |e| {
-        h.abi.decrefErasedCallable(callback, &h.host);
-        h.abi.decrefErasedCallable(on_stop, &h.host);
-        return h.fail(T, .{ .tag = .InvalidAddress, .payload = .{ .invalid_address = h.str(@errorName(e)) } });
-    };
+    const ip = net.IpAddress.parseLiteral(address.asSlice()) catch |e|
+        return h.fail(Bind, .{ .tag = .InvalidAddress, .payload = .{ .invalid_address = h.str(@errorName(e)) } });
     // Only bind/listen is synchronous. This std.Io facade cannot start threads.
-    var server = ip.listen(
-        std.Io.Threaded.global_single_threaded.io(),
-        .{ .reuse_address = true },
-    ) catch |e| {
-        h.abi.decrefErasedCallable(callback, &h.host);
-        h.abi.decrefErasedCallable(on_stop, &h.host);
-        return h.fail(T, .{ .tag = .BindFailed, .payload = .{ .bind_failed = h.str(@errorName(e)) } });
-    };
-    task.jobs.submit(.foreground, serve, .{ server, callback, on_stop }) catch |e| {
+    var server = ip.listen(std.Io.Threaded.global_single_threaded.io(), .{ .reuse_address = true }) catch |e|
+        return h.fail(Bind, .{ .tag = .BindFailed, .payload = .{ .bind_failed = h.str(@errorName(e)) } });
+    next_id += 1;
+    listeners.put(h.A, next_id, server) catch |e| {
         server.deinit(h.io);
-        h.abi.decrefErasedCallable(on_stop, &h.host);
-        h.abi.decrefErasedCallable(callback, &h.host);
-        return h.fail(T, .{ .tag = .SchedulingFailed, .payload = .{ .scheduling_failed = h.str(@errorName(e)) } });
+        return h.fail(Bind, .{ .tag = .BindFailed, .payload = .{ .bind_failed = h.str(@errorName(e)) } });
     };
-    return h.ok(T, .{});
+    return h.ok(Bind, next_id);
 }
