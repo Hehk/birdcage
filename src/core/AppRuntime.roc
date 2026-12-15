@@ -16,7 +16,7 @@ AppRuntime := [].{
 	Inbox : Mailbox(App.Action(Mailbox(Receipt)))
 
 	submit! : Inbox, App.Submission => Try({}, [Closed])
-	submit! = |inbox, submission| inbox.cast!(Submit(submission))
+	submit! = |inbox, submission| inbox.send!(Submit(submission))
 
 	# One owner orders deliveries and commits. No model or tool runs on this fiber.
 	run! : Inbox, Storage, Str, List(Str) => {}
@@ -61,8 +61,8 @@ drain! = |inbox, storage, key, initial, effects| {
 				}
 				Some(DeliveryFinished(delivery, result))
 			}
-			Cast(mailbox, value) => {
-				_ = mailbox.cast!(value)
+			Send(mailbox, value) => {
+				_ = mailbox.send!(value)
 				None
 			}
 			Load(id) => {
@@ -126,7 +126,7 @@ send! : AppRuntime.Inbox, Str, AgentSession.Request, AgentSession.Send => AppRun
 send! = |inbox, id, request, message| {
 	reply : Mailbox(AppRuntime.Receipt)
 	reply = Mailbox.new!()
-	result = match inbox.cast!(SendRequested(id, request, message, reply)) {
+	result = match inbox.send!(SendRequested(id, request, message, reply)) {
 		Ok({}) => reply.receive!()
 		Err(Closed) => Err(Closed)
 	}
@@ -162,7 +162,7 @@ perform! = |inbox, storage, key, id, request, job| {
 			ToolCompleted(request, AgentIO.run_tool!(runtime, call))
 		}
 	}
-	match inbox.cast!(SessionAction(id, event)) {
+	match inbox.send!(SessionAction(id, event)) {
 		Ok({}) => {}
 		Err(Closed) => Stderr.line!("Session ${id}: application stopped before job completion")
 	}

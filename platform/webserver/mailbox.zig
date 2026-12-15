@@ -2,10 +2,10 @@ const std = @import("std");
 const linux = std.os.linux;
 const h = @import("common.zig");
 const Box = h.abi.RocBox;
-const Cast = h.abi.MailboxCast_boxedResult;
+const Send = h.abi.MailboxSend_boxedResult;
 const Receive = h.abi.MailboxReceive_boxedResult;
 
-// The event loop is single-threaded, but a blocked cast or receive can outlive close.
+// The event loop is single-threaded, but a blocked send or receive can outlive close.
 var mailboxes: std.AutoHashMapUnmanaged(u64, *Mailbox) = .empty;
 var next_id: u64 = 0;
 
@@ -61,12 +61,12 @@ export fn roc_mailbox_new() u64 {
     return next_id;
 }
 
-export fn roc_mailbox_cast(id: u64, message: Box) Cast {
-    const box = Mailbox.acquire(id) orelse return h.fail(Cast, message);
+export fn roc_mailbox_send(id: u64, message: Box) Send {
+    const box = Mailbox.acquire(id) orelse return h.fail(Send, message);
     defer box.release(id);
-    box.queue.putOneUncancelable(h.io, message) catch return h.fail(Cast, message);
+    box.queue.putOneUncancelable(h.io, message) catch return h.fail(Send, message);
     box.notify();
-    return h.ok(Cast, .{});
+    return h.ok(Send, .{});
 }
 
 export fn roc_mailbox_receive(id: u64) Receive {

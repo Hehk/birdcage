@@ -18,7 +18,7 @@ App := [].{
 	]
 	Effect(mailbox) : [
 		Deliver(Delivery(mailbox)),
-		Cast(mailbox, Try(Str, Str)),
+		Send(mailbox, Try(Str, Str)),
 		Load(Str),
 		Launch(Str, AgentSession.Request, AgentSession.Job),
 		Commit(Str, I64, AgentSession.Write),
@@ -41,11 +41,11 @@ App := [].{
 				}
 				(state, [Deliver(delivery)])
 			}
-			_ => (state, [Cast(mailbox, Err("No pending send"))])
+			_ => (state, [Send(mailbox, Err("No pending send"))])
 		}
 		DeliveryFinished({ to, via, .. }, Err(detail)) => match via {
 			Chat | Direct => (state, [Report(to, detail)])
-			Create(_, mailbox) | To(_, mailbox) | Summary(_, mailbox) => (state, [Cast(mailbox, Err(detail))])
+			Create(_, mailbox) | To(_, mailbox) | Summary(_, mailbox) => (state, [Send(mailbox, Err(detail))])
 		}
 		DeliveryFinished({ to, via, .. }, Ok(message)) => {
 			(next, effects) = match state.sessions.get(to) {
@@ -54,8 +54,8 @@ App := [].{
 			}
 			match via {
 				Chat | Direct => (next, effects)
-				Create(_, mailbox) | To(_, mailbox) => (next, effects.append(Cast(mailbox, Ok(to))))
-				Summary(_, mailbox) => (next, effects.append(Cast(mailbox, Ok(message.id.to_str()))))
+				Create(_, mailbox) | To(_, mailbox) => (next, effects.append(Send(mailbox, Ok(to))))
+				Summary(_, mailbox) => (next, effects.append(Send(mailbox, Ok(message.id.to_str()))))
 			}
 		}
 		Loaded(id, opening) => {
@@ -119,8 +119,8 @@ expect {
 			(retrying, retry) = App.update(stale, SessionAction("w", Committed(Messages(["only the parser"]))))
 			(late, duplicate) = App.update(retrying, reply)
 
-			before_commit = sending == both and writes == [Deliver(delivery)] and unchanged == both and failed == [Cast("router tool", Err("queue full"))]
-			isolated = immediate == [Cast("router tool", Ok("w"))] and retrying.sessions.get("router") == Ok(sender)
+			before_commit = sending == both and writes == [Deliver(delivery)] and unchanged == both and failed == [Send("router tool", Err("queue full"))]
+			isolated = immediate == [Send("router tool", Ok("w"))] and retrying.sessions.get("router") == Ok(sender)
 			corrected = match retry {
 				[Launch("w", next, Model(input))] => next != request and input == worker.input.append(OpenAI.message_item({ role: "user", content: "only the parser" }))
 				_ => False
@@ -144,8 +144,8 @@ expect {
 			delivery = { to: "router", via: Summary("w", "worker tool"), content: "tested" }
 			(_, wake) = App.update(running, DeliveryFinished(delivery, Ok({ id: 35, role: "worker", content: "tested" })))
 			(unchanged, failed) = App.update(running, DeliveryFinished(delivery, Err("disk full")))
-			loads == [Load("w")] and summary == [Deliver(delivery)] and wake == [Load("router"), Cast("worker tool", Ok("35"))] and
-				unchanged == running and failed == [Cast("worker tool", Err("disk full"))]
+			loads == [Load("w")] and summary == [Deliver(delivery)] and wake == [Load("router"), Send("worker tool", Ok("35"))] and
+				unchanged == running and failed == [Send("worker tool", Err("disk full"))]
 		}
 		_ => False
 	}
@@ -165,7 +165,7 @@ expect {
 			(_, stale) = App.update(running, SendRequested("w", { ..request, sequence: 0 }, Summary("late"), "old tool"))
 			(saving, _) = App.update(running, SessionAction("w", ToolCompleted(request, Ok("done"))))
 			(_, finished) = App.update(saving, send)
-			missing == [Cast("old tool", Err("No pending send"))] and stale == missing and finished == missing
+			missing == [Send("old tool", Err("No pending send"))] and stale == missing and finished == missing
 		}
 		_ => False
 	}

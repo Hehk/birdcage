@@ -18,9 +18,9 @@ main! = |_args| {
 		|| {
 			var $i = 0.U64
 			while $i < 200 {
-				match inbox.cast!({ items: [prefix.concat($i.to_str())], reply }) {
+				match inbox.send!({ items: [prefix.concat($i.to_str())], reply }) {
 					Ok({}) => {}
-					Err(Closed) => crash "cast rejected before close"
+					Err(Closed) => crash "send rejected before close"
 				}
 				$i = $i + 1
 			}
@@ -43,7 +43,7 @@ main! = |_args| {
 				}
 				$count = $count + 1
 				if $count == 200 {
-					_ = target.cast!(Ok(Str.join_with(items, "")))
+					_ = target.send!(Ok(Str.join_with(items, "")))
 				}
 			}
 		}
@@ -51,9 +51,9 @@ main! = |_args| {
 	if $count != 200 {
 		crash "lost messages"
 	}
-	_ = reply.cast!(Err(prefix.concat("failure")))
+	_ = reply.send!(Err(prefix.concat("failure")))
 	reply.close!()
-	if reply.cast!(Ok(prefix.concat("late"))) != Err(Closed) {
+	if reply.send!(Ok(prefix.concat("late"))) != Err(Closed) {
 		crash "accepted after close"
 	}
 	if reply.receive!() != Ok(Err(prefix.concat("failure"))) {
@@ -62,6 +62,6 @@ main! = |_args| {
 	if reply.receive!() != Err(Closed) {
 		crash "expected end of mailbox"
 	}
-	Stderr.line!("Mailbox: ordered casts, typed receipt and close/drain passed")
+	Stderr.line!("Mailbox: ordered sends, typed receipt and close/drain passed")
 	0
 }
