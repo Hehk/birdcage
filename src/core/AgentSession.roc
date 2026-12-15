@@ -8,25 +8,26 @@ AgentSession := [].{
 	Send : [Create({ to : Str, content : Str }), To({ to : Str, content : Str }), Summary(Str)]
 	Action : [
 		Received(Storage.Incoming),
-		SendRequested(Request, Send),
 		ModelReplied(Request, Try(List(OpenAI.Reply), Str)),
 		ToolCompleted(Request, Try(Str, Str)),
 		Committed(AgentTurn.Action),
 	]
 	Job : [Model(List(OpenAI.InputItem)), Tool(AgentTurn.Call)]
 	Write : [Attach(List(Storage.Incoming)), Accept(AgentTurn.Block), Save(AgentTurn.Call, Str), Finish(Str), Fail(Str)]
-	Cmd : [Launch(Request, Job), Commit(Write), Send(Send), Stopped(Str), Closed]
+	Cmd : [Launch(Request, Job), Commit(Write), Stopped(Str), Closed]
 
 	init : I64, AgentTurn.State, List(Storage.Incoming) -> (State, List(Cmd))
 	init = |id, turn, inbox| advance({ request: { turn: id, sequence: 0 }, turn, inbox })
 
+	can_send : State, Request -> Bool
+	can_send = |state, request| match state.turn.phase {
+		RunningTool(_) => request == state.request
+		_ => False
+	}
+
 	update : State, Action -> (State, List(Cmd))
 	update = |state, action| match action {
 		Received(message) => ({ ..state, inbox: state.inbox.append(message) }, [])
-		SendRequested(request, send) => match state.turn.phase {
-			RunningTool(_) if request == state.request => (state, [Send(send)])
-			_ => (state, [])
-		}
 		ModelReplied(request, result) if request == state.request => advance({ ..state, turn: AgentTurn.update(state.turn, ModelReplied(result)) })
 		ToolCompleted(request, result) if request == state.request => advance({ ..state, turn: AgentTurn.update(state.turn, ToolCompleted(result)) })
 		ModelReplied(_, _) | ToolCompleted(_, _) => (state, [])
