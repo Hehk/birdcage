@@ -1,58 +1,8 @@
 import AgentTurn
 import Repl
 import OpenAI
-import Storage
 
 AgentIO := [].{
-	Model : List(OpenAI.InputItem) => Try(List(OpenAI.Reply), OpenAI.Error)
-	Tool : AgentTurn.Call => Try(Str, Str)
-	Runtime : {
-		model : Model,
-		tool : Tool,
-		messages : (() => Try(List(Str), Storage.Error)),
-		accept : (AgentTurn.Block => Try(Storage.BlockResult, Storage.Error)),
-		save : (AgentTurn.Call, Str => Try({}, Storage.Error)),
-		finish : (Str => Try(Bool, Storage.Error)),
-		fail : (Str => Try({}, Storage.Error)),
-	}
-
-	drive! : AgentTurn.State, Runtime => Try({}, Str)
-	drive! = |initial, runtime| {
-		var $state = initial
-		while $state.phase != Done {
-			action = perform!(runtime, $state)?
-			$state = AgentTurn.update($state, action)
-		}
-		Ok({})
-	}
-
-	perform! : Runtime, AgentTurn.State => Try(AgentTurn.Action, Str)
-	perform! = |runtime, state| {
-		messages! = runtime.messages
-		model! = runtime.model
-		accept! = runtime.accept
-		tool! = runtime.tool
-		save! = runtime.save
-		finish! = runtime.finish
-		fail! = runtime.fail
-		match state.phase {
-			CheckingMessages | CheckingAfterFailure(_) => Ok(Messages(messages!().map_err(Storage.error_message)?))
-			AwaitingModel => Ok(ModelReplied(model!(state.conversation.input).map_err(OpenAI.error_message)))
-			CommittingBlock(block) => Ok(BlockChecked(accept!(block).map_err(Storage.error_message)?))
-			RunningTool(call) => Ok(ToolCompleted(tool!(call)))
-			CommittingResult(call, output) => {
-				save!(call, output).map_err(Storage.error_message)?
-				Ok(ResultSaved)
-			}
-			Finishing(text) => Ok(FinishAttempted(finish!(text).map_err(Storage.error_message)?))
-			CommittingFailure(detail) => {
-				fail!(detail).map_err(Storage.error_message)?
-				Ok(FailureSaved)
-			}
-			LeaveOpen(detail) => Err(detail)
-			Done => Err("Cannot perform a finished turn")
-		}
-	}
 
 	request! = |key, tools, input| OpenAI.request!(
 		key,

@@ -124,6 +124,7 @@ fn serve(listener: net.Server, cb: Callback) void {
     while (true) {
         const stream = server.accept(h.io) catch |e| {
             std.debug.print("HTTP accept: {t}\n", .{e});
+            task.closeMailbox();
             return;
         };
         h.abi.increfErasedCallable(cb, 1);

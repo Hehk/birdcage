@@ -5,7 +5,6 @@ import Sessions
 import pf.Headers
 import pf.HttpServer
 import pf.Stderr
-import pf.Task
 import core.Core
 
 decode_message : Str -> Try({ message : Str, session : [Route, Existing(Str)] }, [InvalidMessage])
@@ -37,7 +36,7 @@ expect authenticate("local-token", Headers.from_list([valid_bearer])) == Ok({})
 expect authenticate("local-token", Headers.from_list([])) == Err(HttpServer.plain(401, "Unauthorized"))
 expect authenticate("local-token", Headers.from_list([valid_bearer, { name: "authorization", value: "Bearer other" }])) == Err(HttpServer.plain(400, "Duplicate Authorization header"))
 
-respond! = |storage, token, openai_api_key, request| {
+respond! = |storage, token, request| {
 	match authenticate(token, request.headers) {
 		Ok({}) => {}
 		Err(response) => return response
@@ -56,41 +55,31 @@ respond! = |storage, token, openai_api_key, request| {
 			_ => method_not_allowed
 		}
 		["message"] => match request.method {
-			Post => message_response!(storage, openai_api_key, request)
+			Post => message_response!(request)
 			_ => method_not_allowed
 		}
 		_ => HttpServer.plain(404, "Not found")
 	}
 }
 
-message_response! = |storage, openai_api_key, request| {
+message_response! = |request| {
 	parsed = match decode_message(request.body) {
 		Ok(value) => value
 		Err(InvalidMessage) => return HttpServer.plain(400, "Expected a JSON object with a message string and optional session_id string")
 	}
-	result = Task.after!(
-		|| match parsed.session {
-			Route => Core.submit_message!(storage, parsed.message).map_err(|detail| SubmitFailed(detail))
-			Existing(id) => Core.submit_session_message!(storage, id, parsed.message)
-		},
-		|id| process!(storage, openai_api_key, id),
-	)
-	match result {
-		Ok(event_id) => HttpServer.plain(202, Json.to_str({ chat_event_id: event_id.to_str() }))
-		Err(Rejected(_)) => HttpServer.plain(503, "Background queue unavailable")
-		Err(PrepareFailed(UnknownSession)) => HttpServer.plain(404, "Session not found")
-		Err(PrepareFailed(SubmitFailed(detail))) => {
+	submission = match parsed.session {
+		Route => Route(parsed.message)
+		Existing(id) => Direct({ to: id, content: parsed.message })
+	}
+	match Core.submit!(submission) {
+		Ok(event_id) => HttpServer.plain(202, Json.to_str({ chat_event_id: event_id }))
+		Err(Busy) => HttpServer.plain(503, "Background queue unavailable")
+		Err(UnknownSession) => HttpServer.plain(404, "Session not found")
+		Err(SubmitFailed(detail)) => {
 			Stderr.line!("Message failed: ${detail}")
 			HttpServer.plain(500, "Message failed")
 		}
 	}
-}
-
-process! = Core.process_message!
-
-startup_recovery! = |storage, openai_api_key| {
-	Core.recover_interrupted_turns!(storage, openai_api_key)?
-	Core.recoverable_sources!(storage)
 }
 
 main! : List(Str) => I32
@@ -142,7 +131,7 @@ serve! = || {
 			return 1
 		}
 	}
-	pending = match startup_recovery!(storage, openai_api_key) {
+	pending = match Core.pending_sessions!(storage) {
 		Ok(ids) => ids
 		Err(detail) => {
 			Stderr.line!(detail)
@@ -150,19 +139,10 @@ serve! = || {
 		}
 	}
 
-	match HttpServer.listen!(address, |request| respond!(storage, token, openai_api_key, request)) {
+	match HttpServer.listen!(address, |request| respond!(storage, token, request)) {
 		Ok({}) => {
 			Stderr.line!("Listening on http://${address}")
-			if !pending.is_empty() {
-				match Task.run!(
-					|| for id in pending {
-						process!(storage, openai_api_key, id)
-					},
-				) {
-					Ok({}) => {}
-					Err(detail) => Stderr.line!("Could not schedule startup recovery: ${Str.inspect(detail)}")
-				}
-			}
+			Core.run!(storage, openai_api_key, pending)
 			0
 		}
 		Err(detail) => {

@@ -119,7 +119,7 @@ expect {
 		Ok(initial) => {
 			ready = AgentTurn.update(initial, Messages([]))
 			proposed = AgentTurn.update(ready, ModelReplied(Ok([ToolCall(call)])))
-			interrupted = AgentTurn.update(proposed, BlockChecked(Superseded))
+			interrupted = AgentTurn.update(proposed, Superseded)
 			retry = AgentTurn.update(interrupted, Messages([correction]))
 			retry.phase == AwaitingModel and retry.conversation.input == [OpenAI.message_item(opening), OpenAI.message_item({ role: "user", content: correction })]
 		}

@@ -32,29 +32,11 @@ VALUES ('assistant', sqlc.arg(reply), sqlc.arg(source), 'turn_finished', strftim
 -- name: mark_routed :exec
 UPDATE chat_events SET routed = 1 WHERE id = sqlc.arg(source);
 
--- name: recoverable_sources :many
-SELECT id FROM chat_events WHERE role IN ('user', 'worker') AND routed = 0
-UNION
-SELECT source_chat_event_id FROM worker_session_events
-WHERE kind = 'message_received' AND parent_id IS NULL AND turn_id IS NULL
-  AND source_chat_event_id IS NOT NULL
-ORDER BY 1;
-
--- name: source_inputs :many
-SELECT session_id FROM worker_session_events
-WHERE kind = 'message_received' AND parent_id IS NULL AND turn_id IS NULL
-  AND source_chat_event_id = sqlc.arg(source)
-ORDER BY event_id;
-
--- name: next_route :one
-SELECT id, role, content FROM chat_events
-WHERE role IN ('user', 'worker') AND routed = 0 ORDER BY id LIMIT 1;
-
--- name: router_inbox :many
-SELECT c.id, c.role, c.content FROM chat_events c
-WHERE c.id > sqlc.arg(source) AND c.role IN ('user', 'worker') AND c.routed = 0
-  AND NOT EXISTS (SELECT 1 FROM chat_events e WHERE e.source_chat_event_id = c.id AND e.role = 'model')
-ORDER BY c.id LIMIT sqlc.arg(page_size);
+-- name: pending_routes :many
+SELECT c.id, c.role, c.content, (
+    SELECT count(*) FROM chat_events e WHERE e.source_chat_event_id = c.id AND e.role = 'model'
+) AS entries
+FROM chat_events c WHERE c.role IN ('user', 'worker') AND c.routed = 0 ORDER BY c.id;
 
 -- name: attach_router_message :exec
 UPDATE chat_events SET routed = 1, source_chat_event_id = sqlc.arg(source),

@@ -1,101 +1,63 @@
 import pf.Task
-import pf.Stderr
+import App
+import AgentSession
 import AgentIO
 import AgentTurn
 import OpenAI
 import Session
 import Storage
-import Repl
 import "../../platform/repl/worker/Tools.roc" as worker_tools : Str
 
 WorkerAgent := [].{
-	Effects : {
-		model : AgentIO.Model,
-		tool : AgentIO.Tool,
-		initial_metadata : (Str => Try(Metadata, Str)),
-	}
-
-	live : Storage, Str, Str, (I64 => Try({}, Str)) -> Effects
-	live = |storage, openai_api_key, session_id, wake_router!| {
-		model: |input| AgentIO.request!(openai_api_key, worker_tools, input),
-		tool: |call| AgentIO.run_tool!(Repl.{ agent: Worker(session_id, wake_router!), storage }, call),
-		initial_metadata: |opening| generate_metadata!(openai_api_key, opening),
-	}
-
 	Metadata : { title : Str, summary : Str }
+	model! = |key, input| AgentIO.request!(key, worker_tools, input)
 
-	# Reserve a task before claiming. An open turn already has a drainer (or needs recovery).
-	wake! : Storage, Str, Effects => Try({}, Str)
-	wake! = |storage, id, effects| {
-		input = match storage.next_runnable_input!(id).map_err(Storage.error_message)? {
-			None => return Ok({})
-			Some(row) => row
-		}
-		result = Task.after!(
-			|| storage.claim_input!(input),
-			|claimed| {
-				match drain!(storage, id, claimed, effects) {
-					Ok({}) => {}
-					Err(detail) => Stderr.line!("Worker ${id}: ${detail}")
+	load! : Storage, Str, Str => Try(App.Opening, Str)
+	load! = |storage, key, session| {
+		pending = storage.pending_messages!(session).map_err(Storage.error_message)?
+		(id, inbox) = match storage.interrupted_turn!(session).map_err(Storage.error_message)? {
+			Some({ turn_id }) => (turn_id, pending)
+			None => match pending {
+				[] => return Err("No pending input")
+				[first, .. as rest] => {
+					claimed = storage.claim_input!({ session_id: session, event_id: first.id }).map_err(Storage.error_message)?
+					start_initial_metadata!(storage, session, claimed, key)
+					(claimed.turn_id, rest)
 				}
-			},
-		)
-		match result {
-			Ok(_) | Err(PrepareFailed(InputUnavailable)) => Ok({})
-			Err(PrepareFailed(error)) => Err(Storage.error_message(error))
-			Err(Rejected(detail)) => Err("Could not schedule worker ${id}: ${Str.inspect(detail)}")
-		}
-	}
-
-	resume! : Storage, Str, Storage.ClaimedInput, Effects => Try({}, Str)
-	resume! = |storage, id, claimed, effects| {
-		turn = claimed.turn_id
-		fail! = |detail| storage.fail_worker_turn!(turn, "Session ${id} failed: ${detail}")
-		messages = match Session.continue!(storage, id, turn) {
-			Ok(history) => history
-			Err(error) => return fail!(continue_session_message(id, error)).map_err(Storage.error_message)
-		}
-		events = storage.turn_events!(turn).map_err(Storage.error_message)?
-		AgentIO.drive!(
-			AgentTurn.init(messages, events),
-			{
-				model: effects.model,
-				tool: effects.tool,
-				messages: || storage.consume_messages!(id, turn),
-				accept: |block| storage.accept_block!(id, turn, block.items),
-				save: |call, output| storage.finish_call!(id, turn, call, output),
-				finish: |text| storage.try_finish_turn!(id, turn, text),
-				fail: fail!,
-			},
-		)
-	}
-}
-
-drain! = |storage, id, first, effects| {
-	var $claimed = first
-	while True {
-		start_initial_metadata!(storage, id, $claimed, effects)
-		WorkerAgent.resume!(storage, id, $claimed, effects)?
-		$claimed = match storage.next_runnable_input!(id).map_err(Storage.error_message)? {
-			None => return Ok({})
-			Some(input) => match storage.claim_input!(input) {
-				Ok(claimed) => claimed
-				Err(InputUnavailable) => return Ok({})
-				Err(error) => return Err(Storage.error_message(error))
 			}
 		}
+		messages = Session.continue!(storage, session, id).map_err(|error| continue_session_message(session, error))?
+		events = storage.turn_events!(id).map_err(Storage.error_message)?
+		Ok({ id, turn: AgentTurn.init(messages, events), inbox, more: False })
+	}
+
+	commit! : Storage, Str, I64, AgentSession.Write => Try(AgentTurn.Action, Storage.Error)
+	commit! = |storage, session, id, write| match write {
+		Attach(batch) => Ok(Messages(storage.attach_messages!(id, batch)?))
+		Accept(block) => Ok(BlockAccepted(storage.accept_block!(session, id, block.items)?))
+		Save(call, output) => {
+			storage.finish_call!(session, id, call, output)?
+			Ok(ResultSaved)
+		}
+		Finish(text) => {
+			storage.finish_turn!(session, id, text)?
+			Ok(FinishSaved)
+		}
+		Fail(detail) => {
+			storage.fail_worker_turn!(id, "Session ${session} failed: ${detail}")?
+			Ok(FailureSaved)
+		}
 	}
 }
 
-start_initial_metadata! : Storage, Str, Storage.ClaimedInput, WorkerAgent.Effects => {}
-start_initial_metadata! = |storage, id, claimed, effects| {
+start_initial_metadata! : Storage, Str, Storage.ClaimedInput, Str => {}
+start_initial_metadata! = |storage, id, claimed, key| {
 	if storage.needs_initial_metadata!(id, claimed.turn_id) != Ok(True) {
 		return {}
 	}
 	_ = Task.run!(
 		|| {
-			generate! = effects.initial_metadata
-			match generate!(claimed.text) {
+			match generate_metadata!(key, claimed.text) {
 				Ok({ title, summary }) => {
 					_ = storage.save_initial_metadata!(id, title, summary)
 					{}

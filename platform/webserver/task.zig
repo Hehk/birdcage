@@ -87,6 +87,42 @@ export fn roc_task_exclusive(key: h.Str, cb: Callback) void {
     }
 }
 
+// The caller owns the request until the receiver transfers the reply back.
+const Request = struct {
+    message: h.Str,
+    ready: std.Io.Event = .unset,
+};
+var mailbox = std.Io.Queue(*Request).init(&.{});
+var current: ?*Request = null;
+
+pub fn closeMailbox() void {
+    mailbox.close(h.io);
+}
+
+const Response = h.abi.TaskCallResult;
+export fn roc_task_call(message: h.Str) Response {
+    var request: Request = .{ .message = message };
+    mailbox.putOneUncancelable(h.io, &request) catch {
+        message.decref(&h.host);
+        return h.fail(Response, .{});
+    };
+    request.ready.waitUncancelable(h.io);
+    return h.ok(Response, request.message);
+}
+
+export fn roc_task_receive() Response {
+    std.debug.assert(current == null);
+    current = mailbox.getOneUncancelable(h.io) catch return h.fail(Response, .{});
+    return h.ok(Response, current.?.message);
+}
+
+export fn roc_task_reply(message: h.Str) void {
+    const request = current.?;
+    current = null;
+    request.message = message;
+    request.ready.set(h.io);
+}
+
 export fn roc_task_sleep(ms: u64) void {
     const duration = std.Io.Duration.fromNanoseconds(
         @as(i96, ms) * std.time.ns_per_ms,

@@ -23,5 +23,10 @@ Task := [].{
 	exclusive_boxed! : Str, Box(() => {}) => {}
 	exclusive! = |key, work!| Task.exclusive_boxed!(key, Box.box(work!))
 
+	# A single receiver answers each caller before taking the next request.
+	call! : Str => Try(Str, [Closed])
+	receive! : () => Try(Str, [Closed])
+	reply! : Str => {}
+
 	sleep! : U64 => {}
 }
