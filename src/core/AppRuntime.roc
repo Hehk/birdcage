@@ -14,13 +14,18 @@ AppRuntime := [].{
 	Event : [Send(AgentSession.Send), Model(List(OpenAI.Reply)), ModelFailed(Str), Tool(Str), ToolFailed(Str)]
 	Incoming : [Submit(App.Submission), From({ id : Str, request : AgentSession.Request, event : Event })]
 	Error : [Busy, UnknownSession, SubmitFailed(Str)]
-	Reply : [Saved(Str), Rejected(Error), Ack]
+	Reply : [Saved(Str), Rejected(Error)]
 
 	send! : Incoming => Try(Str, Error)
-	send! = |event| match exchange!(event) {
-		Saved(receipt) => Ok(receipt)
-		Rejected(error) => Err(error)
-		Ack => Err(SubmitFailed("No pending send"))
+	send! = |event| {
+		text = Task.call!(Json.to_str(event)).map_err(|Closed| SubmitFailed("Application stopped"))?
+		response : Try(Reply, _)
+		response = Json.parse(text)
+		match response {
+			Ok(Saved(receipt)) => Ok(receipt)
+			Ok(Rejected(error)) => Err(error)
+			Err(_) => Err(SubmitFailed("Invalid application reply"))
+		}
 	}
 
 	# One owner orders deliveries and commits. No model or tool runs on this fiber.
@@ -30,29 +35,32 @@ AppRuntime := [].{
 		(started, _) = drain!(storage, key, initial, loads)
 		var $state = started
 		while True {
-			message = match Task.receive!() {
-				Ok(text) => text
+			{ message, needs_reply } = match Task.receive!() {
+				Ok(envelope) => envelope
 				Err(Closed) => return {}
 			}
 			incoming : Try(Incoming, _)
 			incoming = Json.parse(message)
-			match incoming {
-				Err(_) => Task.reply!(Json.to_str(Rejected(SubmitFailed("Invalid application message"))))
+			(updated, receipt) = match incoming {
+				Err(_) => {
+					Stderr.line!("Invalid application message")
+					($state, Some(Rejected(SubmitFailed("Invalid application message"))))
+				}
 				Ok(event) => {
 					(next, effects) = App.update($state, action(event))
-					(updated, reply) = drain!(storage, key, next, effects)
-					$state = updated
-					Task.reply!(Json.to_str(reply))
+					drain!(storage, key, next, effects)
 				}
+			}
+			$state = updated
+			if needs_reply {
+				reply = match receipt {
+					Some(value) => value
+					None => Rejected(SubmitFailed("No pending send"))
+				}
+				Task.reply!(Json.to_str(reply))
 			}
 		}
 	}
-}
-
-exchange! : AppRuntime.Incoming => AppRuntime.Reply
-exchange! = |event| match Task.call!(Json.to_str(event)) {
-	Ok(text) => Json.parse(text) ?? Rejected(SubmitFailed("Invalid application reply"))
-	Err(Closed) => Rejected(SubmitFailed("Application stopped"))
 }
 
 action : AppRuntime.Incoming -> App.Action
@@ -70,11 +78,11 @@ action = |incoming| match incoming {
 	}
 }
 
-drain! : Storage, Str, App.State, List(App.Effect) => (App.State, AppRuntime.Reply)
+drain! : Storage, Str, App.State, List(App.Effect) => (App.State, Storage.Option(AppRuntime.Reply))
 drain! = |storage, key, initial, effects| {
 	var $state = initial
 	var $queue = effects
-	var $reply = Ack
+	var $reply = None
 	var $slot = None
 	while True {
 		(effect, remaining) = match $queue {
@@ -88,16 +96,16 @@ drain! = |storage, key, initial, effects| {
 				if $slot == None and !$state.sessions.contains(delivery.to) {
 					$slot = match Task.reserve!() {
 						Ok(slot) => Some(slot)
-						Err(_) => return ($state, Rejected(Busy))
+						Err(_) => return ($state, Some(Rejected(Busy)))
 					}
 				}
 				match deliver!(storage, delivery) {
 					Ok({ message, receipt }) => {
-						$reply = Saved(receipt)
+						$reply = Some(Saved(receipt))
 						Some(Delivered(delivery.to, message))
 					}
 					Err(error) => {
-						$reply = Rejected(error)
+						$reply = Some(Rejected(error))
 						None
 					}
 				}
@@ -197,9 +205,11 @@ perform! = |storage, key, id, request, job| {
 			}
 		}
 	}
-	match exchange!(From({ id, request, event })) {
-		Ack => {}
-		other => Stderr.line!("Unexpected job reply: ${Str.inspect(other)}")
+	completion : AppRuntime.Incoming
+	completion = From({ id, request, event })
+	match Task.cast!(Json.to_str(completion)) {
+		Ok({}) => {}
+		Err(Closed) => Stderr.line!("Session ${id}: application stopped before job completion")
 	}
 }
 

@@ -87,40 +87,83 @@ export fn roc_task_exclusive(key: h.Str, cb: Callback) void {
     }
 }
 
-// The caller owns the request until the receiver transfers the reply back.
-const Request = struct {
-    message: h.Str,
+const Reply = struct {
+    message: h.Str = undefined,
     ready: std.Io.Event = .unset,
 };
-var mailbox = std.Io.Queue(*Request).init(&.{});
-var current: ?*Request = null;
+// A cast may outlive its sender. Only a waiting caller lends us a stack pointer.
+const Envelope = struct { message: h.Str, reply: ?*Reply };
+var buffer: [64]Envelope = undefined;
+var mailbox = std.Io.Queue(Envelope).init(&buffer);
+var current: ?*Reply = null;
+
+// On this io_uring backend a blocking Queue.get can stay asleep across
+// REPL compilation. Keep the data in the queue and wake the owner via a file.
+var wakeup: ?std.Io.File = null;
+
+fn notify() void {
+    const file = wakeup orelse return;
+    const one: u64 = 1;
+    const linux = std.os.linux;
+    while (true) {
+        const n = linux.write(file.handle, std.mem.asBytes(&one), @sizeOf(u64));
+        if (n == @sizeOf(u64)) return;
+        if (linux.errno(n) != .INTR) @panic("mailbox wakeup failed");
+    }
+}
 
 pub fn closeMailbox() void {
     mailbox.close(h.io);
+    notify();
 }
 
-const Response = h.abi.TaskCallResult;
-export fn roc_task_call(message: h.Str) Response {
-    var request: Request = .{ .message = message };
-    mailbox.putOneUncancelable(h.io, &request) catch {
-        message.decref(&h.host);
-        return h.fail(Response, .{});
-    };
-    request.ready.waitUncancelable(h.io);
-    return h.ok(Response, request.message);
+fn enqueue(message: h.Str, reply: ?*Reply) error{Closed}!void {
+    errdefer message.decref(&h.host);
+    try mailbox.putOneUncancelable(h.io, .{ .message = message, .reply = reply });
+    notify();
 }
 
-export fn roc_task_receive() Response {
+export fn roc_task_cast(message: h.Str) h.abi.TaskCastResult {
+    enqueue(message, null) catch return .err;
+    return .ok;
+}
+
+export fn roc_task_call(message: h.Str) h.abi.TaskCallResult {
+    var reply: Reply = .{};
+    enqueue(message, &reply) catch return h.fail(h.abi.TaskCallResult, .{});
+    reply.ready.waitUncancelable(h.io);
+    return h.ok(h.abi.TaskCallResult, reply.message);
+}
+
+export fn roc_task_receive() h.abi.TaskReceiveResult {
     std.debug.assert(current == null);
-    current = mailbox.getOneUncancelable(h.io) catch return h.fail(Response, .{});
-    return h.ok(Response, current.?.message);
+    const R = h.abi.TaskReceiveResult;
+    const linux = std.os.linux;
+    if (wakeup == null) {
+        const fd = linux.eventfd(0, linux.EFD.CLOEXEC);
+        if (linux.errno(fd) != .SUCCESS) @panic("cannot open mailbox eventfd");
+        wakeup = .{ .handle = @intCast(fd), .flags = .{ .nonblocking = false } };
+    }
+    var entries: [1]Envelope = undefined;
+    while (true) {
+        const n = mailbox.getUncancelable(h.io, &entries, 0) catch {
+            wakeup.?.close(h.io);
+            wakeup = null;
+            return h.fail(R, .{});
+        };
+        if (n != 0) break;
+        var count: [8]u8 = undefined;
+        _ = wakeup.?.readStreaming(h.io, &.{&count}) catch @panic("mailbox wait failed");
+    }
+    current = entries[0].reply;
+    return h.ok(R, h.abi.TaskReceiveOk{ .message = entries[0].message, .needs_reply = current != null });
 }
 
 export fn roc_task_reply(message: h.Str) void {
-    const request = current.?;
+    const reply = current.?;
     current = null;
-    request.message = message;
-    request.ready.set(h.io);
+    reply.message = message;
+    reply.ready.set(h.io);
 }
 
 export fn roc_task_sleep(ms: u64) void {

@@ -48,6 +48,7 @@ platform "birdcage"
 		"roc_stderr_line": Stderr.line!,
 		"roc_stdout_line": Stdout.line!,
 		"roc_task_call": Task.call!,
+		"roc_task_cast": Task.cast!,
 		"roc_task_exclusive": Task.exclusive_boxed!,
 		"roc_task_receive": Task.receive!,
 		"roc_task_reply": Task.reply!,
