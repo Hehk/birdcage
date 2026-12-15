@@ -1,6 +1,5 @@
 import AgentIO
 import AgentSession
-import AgentTurn
 import App
 import RouterLog
 import Storage
@@ -16,7 +15,7 @@ RouterAgent := [].{
 		log = storage.router_log!(id).map_err(Storage.error_message)?
 		recent_chat = storage.recent_chat!(id).map_err(Storage.error_message)?
 		message = { role, content }
-		turn = RouterLog.resume(
+		conversation = RouterLog.resume(
 			id.to_str(),
 			[
 				{ role: "developer", content: instructions },
@@ -31,10 +30,10 @@ RouterAgent := [].{
 				$inbox = $inbox.append({ id: row.id, role: row.role, content: row.content })
 			}
 		}
-		Ok({ id, turn, inbox: $inbox, more: routes.len() > $inbox.len() + 1 })
+		Ok({ id, conversation, inbox: $inbox, more: routes.len() > $inbox.len() + 1 })
 	}
 
-	commit! : Storage, I64, AgentSession.Write => Try(AgentTurn.Action, Storage.Error)
+	commit! : Storage, I64, AgentSession.Write => Try(AgentSession.Ack, Storage.Error)
 	commit! = |storage, id, write| match write {
 		Attach(batch) => {
 			messages = storage.attach_router_messages!(id, batch)?

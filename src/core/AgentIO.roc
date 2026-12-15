@@ -1,4 +1,4 @@
-import AgentTurn
+import Storage
 import Repl
 import OpenAI
 
@@ -17,7 +17,7 @@ AgentIO := [].{
 		},
 	)
 
-	run_tool! : Repl, AgentTurn.Call => Try(Str, Str)
+	run_tool! : Repl, Storage.PendingCall => Try(Str, Str)
 	run_tool! = |runtime, call| {
 		event_id = match call.event_id {
 			WorkerCall(id) => id.to_str()

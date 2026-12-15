@@ -1,5 +1,5 @@
 import AgentSession
-import AgentTurn
+import Conversation
 import OpenAI
 import Storage
 
@@ -7,7 +7,7 @@ App := [].{
 	State : { sessions : Dict(Str, AgentSession.State), more_routes : Bool }
 	Submission : [Route(Str), Direct({ to : Str, content : Str })]
 	Delivery(mailbox) : { to : Str, content : Str, via : [Chat, Direct, Create(I64, mailbox), To(I64, mailbox), Summary(Str, mailbox)] }
-	Opening : { id : I64, turn : AgentTurn.State, inbox : List(Storage.Incoming), more : Bool }
+	Opening : { id : I64, conversation : Conversation, inbox : List(Storage.Incoming), more : Bool }
 	Action(mailbox) : [
 		Submit(Submission),
 		SendRequested(Str, AgentSession.Request, AgentSession.Send, mailbox),
@@ -64,7 +64,7 @@ App := [].{
 			} else {
 				state
 			}
-			apply(parent, id, AgentSession.init(opening.id, opening.turn, opening.inbox))
+			apply(parent, id, AgentSession.init(opening.id, opening.conversation, opening.inbox))
 		}
 		SessionAction(id, event) => match state.sessions.get(id) {
 			Err(_) => (state, [])
@@ -98,11 +98,13 @@ apply = |state, id, (session, commands)| {
 
 expect {
 	call = { name: "repl", call_id: "assign", arguments: "{}" }
-	router = AgentTurn.init([], [Call(RouterCall("7-1"), call)])
-	worker = AgentTurn.init([], [Message("review everything")])
+	router = Conversation.init([]).apply([Call(RouterCall("7-1"), call)]) ?? {
+		crash "invalid router history"
+	}
+	worker = Conversation.init([{ role: "user", content: "review everything" }])
 	(initial, _) = App.init([])
-	(routing, _) = App.update(initial, Loaded("router", { id: 7, turn: router, inbox: [], more: False }))
-	(both, work) = App.update(routing, Loaded("w", { id: 8, turn: worker, inbox: [], more: False }))
+	(routing, _) = App.update(initial, Loaded("router", { id: 7, conversation: router, inbox: [], more: False }))
+	(both, work) = App.update(routing, Loaded("w", { id: 8, conversation: worker, inbox: [], more: False }))
 
 	match (routing.sessions.get("router"), work) {
 		(Ok(sender), [Launch("w", request, Model(_))]) => {
@@ -120,7 +122,7 @@ expect {
 			before_commit = sending == both and writes == [Deliver(delivery)] and unchanged == both and failed == [Cast("router tool", Err("queue full"))]
 			isolated = immediate == [Cast("router tool", Ok("w"))] and retrying.sessions.get("router") == Ok(sender)
 			corrected = match retry {
-				[Launch("w", next, Model(input))] => next != request and input == worker.conversation.input.append(OpenAI.message_item({ role: "user", content: "only the parser" }))
+				[Launch("w", next, Model(input))] => next != request and input == worker.input.append(OpenAI.message_item({ role: "user", content: "only the parser" }))
 				_ => False
 			}
 			before_commit and isolated and effects == [Commit("w", 8, Attach([message]))] and corrected and late == retrying and duplicate == []
@@ -131,9 +133,11 @@ expect {
 
 expect {
 	call = { name: "repl", call_id: "report", arguments: "{}" }
-	turn = AgentTurn.init([], [Call(WorkerCall(33), call)])
+	conversation = Conversation.init([]).apply([Call(WorkerCall(33), call)]) ?? {
+		crash "invalid worker history"
+	}
 	(initial, loads) = App.init(["w"])
-	(running, jobs) = App.update(initial, Loaded("w", { id: 20, turn, inbox: [], more: False }))
+	(running, jobs) = App.update(initial, Loaded("w", { id: 20, conversation, inbox: [], more: False }))
 	match jobs {
 		[Launch("w", request, Tool(_))] => {
 			(_, summary) = App.update(running, SendRequested("w", request, Summary("tested"), "worker tool"))
@@ -149,9 +153,11 @@ expect {
 
 expect {
 	call = { name: "repl", call_id: "report", arguments: "{}" }
-	turn = AgentTurn.init([], [Call(WorkerCall(33), call)])
+	conversation = Conversation.init([]).apply([Call(WorkerCall(33), call)]) ?? {
+		crash "invalid worker history"
+	}
 	(initial, _) = App.init([])
-	(running, jobs) = App.update(initial, Loaded("w", { id: 20, turn, inbox: [], more: False }))
+	(running, jobs) = App.update(initial, Loaded("w", { id: 20, conversation, inbox: [], more: False }))
 	match jobs {
 		[Launch("w", request, Tool(_))] => {
 			send = SendRequested("w", request, Summary("late"), "old tool")
@@ -167,8 +173,10 @@ expect {
 
 expect {
 	(initial, _) = App.init([])
-	turn = AgentTurn.init([], [Answer("done")])
-	(opened, finish) = App.update(initial, Loaded("router", { id: 7, turn, inbox: [], more: True }))
+	conversation = Conversation.init([]).apply([Answer("done")]) ?? {
+		crash "invalid answer"
+	}
+	(opened, finish) = App.update(initial, Loaded("router", { id: 7, conversation, inbox: [], more: True }))
 	(closed, next) = App.update(opened, SessionAction("router", Committed(FinishSaved)))
 	(stopped, errors) = App.update(opened, Interrupted("router", "disk full"))
 	chat = { to: "router", content: "again", via: Chat }

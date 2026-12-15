@@ -2,7 +2,7 @@ import pf.Task
 import App
 import AgentSession
 import AgentIO
-import AgentTurn
+import Conversation
 import OpenAI
 import Session
 import Storage
@@ -28,10 +28,11 @@ WorkerAgent := [].{
 		}
 		messages = Session.continue!(storage, session, id).map_err(|error| continue_session_message(session, error))?
 		events = storage.turn_events!(id).map_err(Storage.error_message)?
-		Ok({ id, turn: AgentTurn.init(messages, events), inbox, more: False })
+		conversation = Conversation.init(messages).apply(events)?
+		Ok({ id, conversation, inbox, more: False })
 	}
 
-	commit! : Storage, Str, I64, AgentSession.Write => Try(AgentTurn.Action, Storage.Error)
+	commit! : Storage, Str, I64, AgentSession.Write => Try(AgentSession.Ack, Storage.Error)
 	commit! = |storage, session, id, write| match write {
 		Attach(batch) => Ok(Messages(storage.attach_messages!(id, batch)?))
 		Accept(block) => Ok(BlockAccepted(storage.accept_block!(session, id, block.items)?))
