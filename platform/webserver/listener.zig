@@ -126,12 +126,24 @@ fn connection(stream: net.Stream, cb: Callback) void {
 
 export fn roc_http_serve(id: u64, cb: Callback) Serve {
     defer h.abi.decrefErasedCallable(cb, &h.host);
-    var server = listeners.get(id) orelse return h.fail(Serve, h.str("Listener closed"));
+    var server = listeners.get(id) orelse return h.fail(Serve, .listener_closed);
     defer roc_http_close(id);
     while (listeners.contains(id)) {
         const stream = server.accept(h.io) catch |e| {
             if (!listeners.contains(id)) break;
-            return h.fail(Serve, h.str(@errorName(e)));
+            return h.fail(Serve, switch (e) {
+                error.ProcessFdQuotaExceeded => .process_fd_quota_exceeded,
+                error.SystemFdQuotaExceeded => .system_fd_quota_exceeded,
+                error.SystemResources => .system_resources,
+                error.SocketNotListening => .socket_not_listening,
+                error.NetworkDown => .network_down,
+                error.WouldBlock => .would_block,
+                error.ConnectionAborted => .connection_aborted,
+                error.BlockedByFirewall => .blocked_by_firewall,
+                error.ProtocolFailure => .protocol_failure,
+                error.Canceled => .canceled,
+                error.Unexpected => .unexpected,
+            });
         };
         h.abi.increfErasedCallable(cb, 1);
         task.jobs.submit(.foreground, connection, .{ stream, cb }) catch {

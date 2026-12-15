@@ -135,5 +135,5 @@ serve! = || {
 	Stderr.line!("Listening on http://${address}")
 	result = listener.serve!(|request| respond!(storage, inbox, token, request))
 	inbox.close!()
-	result
+	result.map_err(|error| "HTTP server: ${Str.inspect(error)}")
 }

@@ -8,12 +8,26 @@ HttpListener :: U64.{
 
 	RawRequest : { method : Method, path : Str, query : Str, body : Str, headers : List(Http.Header) }
 	BindError : [InvalidAddress(Str), BindFailed(Str)]
+	ServeError : [
+		ListenerClosed,
+		ProcessFdQuotaExceeded,
+		SystemFdQuotaExceeded,
+		SystemResources,
+		SocketNotListening,
+		NetworkDown,
+		WouldBlock,
+		ConnectionAborted,
+		BlockedByFirewall,
+		ProtocolFailure,
+		Canceled,
+		Unexpected,
+	]
 	bind! : Str => Try(HttpListener, BindError)
 	close! : HttpListener => {}
-	serve_raw! : HttpListener, Box(RawRequest => Response) => Try({}, Str)
+	serve_raw! : HttpListener, Box(RawRequest => Response) => Try({}, ServeError)
 
 	Request : { method : Method, path : Str, query : Dict(Str, Str), body : Str, headers : Headers }
-	serve! : HttpListener, (Request => Response) => Try({}, Str)
+	serve! : HttpListener, (Request => Response) => Try({}, ServeError)
 	serve! = |listener, handler!| HttpListener.serve_raw!(
 		listener,
 		Box.box(
