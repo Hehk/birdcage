@@ -117,14 +117,14 @@ fn connection(stream: net.Stream, cb: Callback) void {
         std.debug.print("HTTP request: {t}\n", .{e});
     };
 }
-fn serve(listener: net.Server, cb: Callback) void {
+fn serve(listener: net.Server, cb: Callback, on_stop: Callback) void {
+    defer h.abi.roc_deferred(on_stop);
     var server = listener;
     defer server.deinit(h.io);
     defer h.abi.decrefErasedCallable(cb, &h.host);
     while (true) {
         const stream = server.accept(h.io) catch |e| {
             std.debug.print("HTTP accept: {t}\n", .{e});
-            task.closeMailbox();
             return;
         };
         h.abi.increfErasedCallable(cb, 1);
@@ -150,10 +150,11 @@ fn ownedConnection(stream: net.Stream, cb: Callback) void {
     defer h.abi.decrefErasedCallable(cb, &h.host);
     connection(stream, cb);
 }
-export fn roc_http_listen(address: h.Str, callback: Callback) T {
+export fn roc_http_listen(address: h.Str, callback: Callback, on_stop: Callback) T {
     defer address.decref(&h.host);
     const ip = net.IpAddress.parseLiteral(address.asSlice()) catch |e| {
         h.abi.decrefErasedCallable(callback, &h.host);
+        h.abi.decrefErasedCallable(on_stop, &h.host);
         return h.fail(T, .{ .tag = .InvalidAddress, .payload = .{ .invalid_address = h.str(@errorName(e)) } });
     };
     // Only bind/listen is synchronous. This std.Io facade cannot start threads.
@@ -162,10 +163,12 @@ export fn roc_http_listen(address: h.Str, callback: Callback) T {
         .{ .reuse_address = true },
     ) catch |e| {
         h.abi.decrefErasedCallable(callback, &h.host);
+        h.abi.decrefErasedCallable(on_stop, &h.host);
         return h.fail(T, .{ .tag = .BindFailed, .payload = .{ .bind_failed = h.str(@errorName(e)) } });
     };
-    task.jobs.submit(.foreground, serve, .{ server, callback }) catch |e| {
+    task.jobs.submit(.foreground, serve, .{ server, callback, on_stop }) catch |e| {
         server.deinit(h.io);
+        h.abi.decrefErasedCallable(on_stop, &h.host);
         h.abi.decrefErasedCallable(callback, &h.host);
         return h.fail(T, .{ .tag = .SchedulingFailed, .payload = .{ .scheduling_failed = h.str(@errorName(e)) } });
     };

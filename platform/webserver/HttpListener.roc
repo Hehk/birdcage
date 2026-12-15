@@ -8,11 +8,11 @@ HttpListener := [].{
 
 	RawRequest : { method : Method, path : Str, query : Str, body : Str, headers : List(Http.Header) }
 	ListenError : [InvalidAddress(Str), BindFailed(Str), SchedulingFailed(Str)]
-	listen_raw! : Str, Box(RawRequest => Response) => Try({}, ListenError)
+	listen_raw! : Str, Box(RawRequest => Response), Box(() => {}) => Try({}, ListenError)
 
 	Request : { method : Method, path : Str, query : Dict(Str, Str), body : Str, headers : Headers }
-	listen! : Str, Box(Request => Response) => Try({}, ListenError)
-	listen! = |address, callback| HttpListener.listen_raw!(
+	listen! : Str, Box(Request => Response), Box(() => {}) => Try({}, ListenError)
+	listen! = |address, callback, on_stop| HttpListener.listen_raw!(
 		address,
 		Box.box(
 			|{ method, path, query, body, headers }| {
@@ -24,6 +24,7 @@ HttpListener := [].{
 				callback.unbox()({ method, path, query: params, body, headers: Headers.from_list(headers) })
 			},
 		),
+		on_stop,
 	)
 }
 

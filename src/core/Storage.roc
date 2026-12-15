@@ -87,13 +87,12 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 	append_user_message! : Storage, Str => Try(I64, Error)
 	append_user_message! = |Storage.{ db, .. }, message| transaction!(db, || Database.one!(db, Queries.insert_user_message({ message: message })).map_ok(|row| row.id))
 
-	append_session_message! : Storage, Str, Str => Try({ id : I64, input : I64 }, Error)
+	append_session_message! : Storage, Str, Str => Try(I64, Error)
 	append_session_message! = |Storage.{ db, .. }, session, message| transaction!(
 		db,
 		|| {
 			{ id } = Database.one!(db, Queries.insert_direct_message({ message: message }))?
-			input = insert_input!(db, session, message, id)?
-			Ok({ id, input })
+			insert_input!(db, session, message, id)
 		},
 	)
 

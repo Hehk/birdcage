@@ -40,6 +40,11 @@ pub fn build(b: *std.Build) void {
     const install = b.addInstallFileWithDir(server, .prefix, name);
     b.getInstallStep().dependOn(&install.step);
     addWasmTests(b, wasm_api, wasm_lib);
+
+    const mailbox = linkWithHost(b, pkg_config, wasm_lib, host, b.path("build/mailbox_test.a"), "mailbox-test");
+    const test_mailbox = b.addSystemCommand(&.{ "timeout", "15" });
+    test_mailbox.addFileArg(mailbox);
+    b.step("test-mailbox", "Test typed Roc mailboxes").dependOn(&test_mailbox.step);
 }
 
 fn linkWithHost(b: *std.Build, pkg_config: []const u8, wasm_lib: []const u8, host: *std.Build.Step.Compile, app: std.Build.LazyPath, name: []const u8) std.Build.LazyPath {

@@ -2,7 +2,7 @@ platform "birdcage"
 	requires {
 		main! : List(Str) => I32
 	}
-	exposes [Env, File, Hash, Headers, Host, Http, HttpListener, HttpServer, Process, Random, Sandbox, Sqlite, Stderr, Stdout, Task, Wasm]
+	exposes [Env, File, Hash, Headers, Host, Http, HttpListener, HttpServer, Mailbox, Process, Random, Sandbox, Sqlite, Stderr, Stdout, Task, Wasm]
 	packages {}
 	provides {
 		"roc_deferred": deferred!,
@@ -30,6 +30,10 @@ platform "birdcage"
 		"roc_hash_sha256": Hash.sha256!,
 		"roc_http_listen": HttpListener.listen_raw!,
 		"roc_http_send": Http.send!,
+		"roc_mailbox_cast": Mailbox.cast_boxed!,
+		"roc_mailbox_close": Mailbox.close!,
+		"roc_mailbox_new": Mailbox.new!,
+		"roc_mailbox_receive": Mailbox.receive_boxed!,
 		"roc_process_monotonic_ms": Process.monotonic_ms!,
 		"roc_process_run": Process.run!,
 		"roc_random_bytes": Random.bytes!,
@@ -47,11 +51,7 @@ platform "birdcage"
 		"roc_sqlite_version": Sqlite.version!,
 		"roc_stderr_line": Stderr.line!,
 		"roc_stdout_line": Stdout.line!,
-		"roc_task_call": Task.call!,
-		"roc_task_cast": Task.cast!,
 		"roc_task_exclusive": Task.exclusive_boxed!,
-		"roc_task_receive": Task.receive!,
-		"roc_task_reply": Task.reply!,
 		"roc_task_reserve": Task.reserve!,
 		"roc_task_run": Task.run_boxed!,
 		"roc_task_sleep": Task.sleep!,
@@ -77,6 +77,7 @@ import Host
 import Http
 import HttpListener
 import HttpServer
+import Mailbox
 import Process
 import Random
 import Sqlite

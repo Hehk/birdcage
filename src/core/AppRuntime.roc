@@ -1,3 +1,4 @@
+import pf.Mailbox
 import pf.Task
 import pf.Stderr
 import AgentIO
@@ -11,75 +12,42 @@ import Storage
 import WorkerAgent
 
 AppRuntime := [].{
-	Event : [Send(AgentSession.Send), Model(List(OpenAI.Reply)), ModelFailed(Str), Tool(Str), ToolFailed(Str)]
-	Incoming : [Submit(App.Submission), From({ id : Str, request : AgentSession.Request, event : Event })]
-	Error : [Busy, UnknownSession, SubmitFailed(Str)]
-	Reply : [Saved(Str), Rejected(Error)]
+	Receipt : Try(Str, Str)
+	Inbox : Mailbox({ action : App.Action, reply_to : Storage.Option(Mailbox(Receipt)) })
 
-	send! : Incoming => Try(Str, Error)
-	send! = |event| {
-		text = Task.call!(Json.to_str(event)).map_err(|Closed| SubmitFailed("Application stopped"))?
-		response : Try(Reply, _)
-		response = Json.parse(text)
-		match response {
-			Ok(Saved(receipt)) => Ok(receipt)
-			Ok(Rejected(error)) => Err(error)
-			Err(_) => Err(SubmitFailed("Invalid application reply"))
-		}
-	}
+	submit! : Inbox, App.Submission => Try({}, [Closed])
+	submit! = |inbox, submission| inbox.cast!({ action: Submit(submission), reply_to: None })
 
 	# One owner orders deliveries and commits. No model or tool runs on this fiber.
-	run! : Storage, Str, List(Str) => {}
-	run! = |storage, key, pending| {
+	run! : Inbox, Storage, Str, List(Str) => {}
+	run! = |inbox, storage, key, pending| {
 		(initial, loads) = App.init(pending)
-		(started, _) = drain!(storage, key, initial, loads)
+		(started, _) = drain!(inbox, storage, key, initial, loads)
 		var $state = started
 		while True {
-			{ message, needs_reply } = match Task.receive!() {
-				Ok(envelope) => envelope
+			{ action, reply_to } = match inbox.receive!() {
+				Ok(message) => message
 				Err(Closed) => return {}
 			}
-			incoming : Try(Incoming, _)
-			incoming = Json.parse(message)
-			(updated, receipt) = match incoming {
-				Err(_) => {
-					Stderr.line!("Invalid application message")
-					($state, Some(Rejected(SubmitFailed("Invalid application message"))))
-				}
-				Ok(event) => {
-					(next, effects) = App.update($state, action(event))
-					drain!(storage, key, next, effects)
-				}
-			}
+			(next, effects) = App.update($state, action)
+			(updated, result) = drain!(inbox, storage, key, next, effects)
 			$state = updated
-			if needs_reply {
-				reply = match receipt {
-					Some(value) => value
-					None => Rejected(SubmitFailed("No pending send"))
+			match (reply_to, result) {
+				(Some(reply), Some(value)) => {
+					_ = reply.cast!(value)
 				}
-				Task.reply!(Json.to_str(reply))
+				(Some(reply), None) => {
+					_ = reply.cast!(Err("No pending send"))
+				}
+				(None, Some(Err(detail))) => Stderr.line!("Message failed: ${detail}")
+				_ => {}
 			}
 		}
 	}
 }
 
-action : AppRuntime.Incoming -> App.Action
-action = |incoming| match incoming {
-	Submit(submission) => Submit(submission)
-	From({ id, request, event }) => {
-		message = match event {
-			Send(send) => SendRequested(request, send)
-			Model(replies) => ModelReplied(request, Ok(replies))
-			ModelFailed(detail) => ModelReplied(request, Err(detail))
-			Tool(output) => ToolCompleted(request, Ok(output))
-			ToolFailed(detail) => ToolCompleted(request, Err(detail))
-		}
-		SessionAction(id, message)
-	}
-}
-
-drain! : Storage, Str, App.State, List(App.Effect) => (App.State, Storage.Option(AppRuntime.Reply))
-drain! = |storage, key, initial, effects| {
+drain! : AppRuntime.Inbox, Storage, Str, App.State, List(App.Effect) => (App.State, Storage.Option(AppRuntime.Receipt))
+drain! = |inbox, storage, key, initial, effects| {
 	var $state = initial
 	var $queue = effects
 	var $reply = None
@@ -96,16 +64,20 @@ drain! = |storage, key, initial, effects| {
 				if $slot == None and !$state.sessions.contains(delivery.to) {
 					$slot = match Task.reserve!() {
 						Ok(slot) => Some(slot)
-						Err(_) => return ($state, Some(Rejected(Busy)))
+						Err(_) => return ($state, Some(Err("Background queue unavailable")))
 					}
 				}
 				match deliver!(storage, delivery) {
-					Ok({ message, receipt }) => {
-						$reply = Some(Saved(receipt))
+					Ok(message) => {
+						$reply = match delivery.via {
+							Chat | Direct => None
+							Create(_) | To(_) => Some(Ok(delivery.to))
+							Summary(_) => Some(Ok(message.id.to_str()))
+						}
 						Some(Delivered(delivery.to, message))
 					}
 					Err(error) => {
-						$reply = Some(Rejected(error))
+						$reply = Some(Err(error))
 						None
 					}
 				}
@@ -133,7 +105,7 @@ drain! = |storage, key, initial, effects| {
 				}
 			}
 			Launch(id, request, job) => {
-				work! = || perform!(storage, key, id, request, job)
+				work! = || perform!(inbox, storage, key, id, request, job)
 				match $slot {
 					Some(slot) => {
 						Task.start!(slot, Box.box(work!))
@@ -167,8 +139,24 @@ drain! = |storage, key, initial, effects| {
 	($state, $reply)
 }
 
-perform! : Storage, Str, Str, AgentSession.Request, AgentSession.Job => {}
-perform! = |storage, key, id, request, job| {
+send! : AppRuntime.Inbox, Str, AgentSession.Request, AgentSession.Send => AppRuntime.Receipt
+send! = |inbox, id, request, message| {
+	reply : Mailbox(AppRuntime.Receipt)
+	reply = Mailbox.new!()
+	action = SessionAction(id, SendRequested(request, message))
+	result = match inbox.cast!({ action, reply_to: Some(reply) }) {
+		Ok({}) => reply.receive!()
+		Err(Closed) => Err(Closed)
+	}
+	reply.close!()
+	match result {
+		Ok(receipt) => receipt
+		Err(Closed) => Err("Application stopped")
+	}
+}
+
+perform! : AppRuntime.Inbox, Storage, Str, Str, AgentSession.Request, AgentSession.Job => {}
+perform! = |inbox, storage, key, id, request, job| {
 	router = id == Storage.router_session.id
 	event = match job {
 		Model(input) => {
@@ -177,19 +165,9 @@ perform! = |storage, key, id, request, job| {
 			} else {
 				WorkerAgent.model!(key, input)
 			}
-			match response {
-				Ok(replies) => Model(replies)
-				Err(error) => ModelFailed(OpenAI.error_message(error))
-			}
+			ModelReplied(request, response.map_err(OpenAI.error_message))
 		}
 		Tool(call) => {
-			send! = |message| AppRuntime.send!(From({ id, request, event: Send(message) })).map_err(
-				|error| match error {
-					Busy => "Background queue unavailable"
-					UnknownSession => "Session not found"
-					SubmitFailed(detail) => detail
-				},
-			)
 			runtime = Repl.{
 				storage,
 				agent: if router {
@@ -197,52 +175,30 @@ perform! = |storage, key, id, request, job| {
 				} else {
 					Worker(id)
 				},
-				send: send!,
+				send: |message| send!(inbox, id, request, message),
 			}
-			match AgentIO.run_tool!(runtime, call) {
-				Ok(output) => Tool(output)
-				Err(detail) => ToolFailed(detail)
-			}
+			ToolCompleted(request, AgentIO.run_tool!(runtime, call))
 		}
 	}
-	completion : AppRuntime.Incoming
-	completion = From({ id, request, event })
-	match Task.cast!(Json.to_str(completion)) {
+	match inbox.cast!({ action: SessionAction(id, event), reply_to: None }) {
 		Ok({}) => {}
 		Err(Closed) => Stderr.line!("Session ${id}: application stopped before job completion")
 	}
 }
 
-deliver! : Storage, App.Delivery => Try({ message : Storage.Incoming, receipt : Str }, AppRuntime.Error)
-deliver! = |storage, { via, to, content }| match via {
-	Chat => {
-		id = storage.append_user_message!(content).map_err(submit_error)?
-		Ok({ message: { id, role: "user", content }, receipt: id.to_str() })
-	}
-	Direct => {
-		if !Session.is_session_id(to) {
-			return Err(UnknownSession)
+deliver! : Storage, App.Delivery => Try(Storage.Incoming, Str)
+deliver! = |storage, { via, to, content }| {
+	id = match via {
+		Chat => storage.append_user_message!(content)
+		Direct => {
+			if !Session.is_session_id(to) {
+				return Err("Session not found")
+			}
+			storage.append_session_message!(to, content)
 		}
-		{ id, input } = storage.append_session_message!(to, content).map_err(
-			|error| match error {
-				NotFound => UnknownSession
-				_ => submit_error(error)
-			},
-		)?
-		Ok({ message: { id: input, role: "user", content }, receipt: id.to_str() })
+		Summary(from) => return storage.queue_summary!(from, content).map_err(Storage.error_message)
+		Create(source) => storage.create_worker!(source, to, content)
+		To(source) => storage.send_input!(source, to, content)
 	}
-	Summary(from) => {
-		message = storage.queue_summary!(from, content).map_err(submit_error)?
-		Ok({ message, receipt: message.id.to_str() })
-	}
-	Create(source) => {
-		id = storage.create_worker!(source, to, content).map_err(submit_error)?
-		Ok({ message: { id, role: "user", content }, receipt: to })
-	}
-	To(source) => {
-		id = storage.send_input!(source, to, content).map_err(submit_error)?
-		Ok({ message: { id, role: "user", content }, receipt: to })
-	}
+	Ok({ id: id.map_err(Storage.error_message)?, role: "user", content })
 }
-
-submit_error = |error| SubmitFailed(Storage.error_message(error))

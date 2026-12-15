@@ -4,6 +4,7 @@ import Config
 import Sessions
 import pf.Headers
 import pf.HttpServer
+import pf.Mailbox
 import pf.Stderr
 import core.Core
 
@@ -36,7 +37,7 @@ expect authenticate("local-token", Headers.from_list([valid_bearer])) == Ok({})
 expect authenticate("local-token", Headers.from_list([])) == Err(HttpServer.plain(401, "Unauthorized"))
 expect authenticate("local-token", Headers.from_list([valid_bearer, { name: "authorization", value: "Bearer other" }])) == Err(HttpServer.plain(400, "Duplicate Authorization header"))
 
-respond! = |storage, token, request| {
+respond! = |storage, inbox, token, request| {
 	match authenticate(token, request.headers) {
 		Ok({}) => {}
 		Err(response) => return response
@@ -55,14 +56,14 @@ respond! = |storage, token, request| {
 			_ => method_not_allowed
 		}
 		["message"] => match request.method {
-			Post => message_response!(request)
+			Post => message_response!(inbox, request)
 			_ => method_not_allowed
 		}
 		_ => HttpServer.plain(404, "Not found")
 	}
 }
 
-message_response! = |request| {
+message_response! = |inbox, request| {
 	parsed = match decode_message(request.body) {
 		Ok(value) => value
 		Err(InvalidMessage) => return HttpServer.plain(400, "Expected a JSON object with a message string and optional session_id string")
@@ -71,14 +72,9 @@ message_response! = |request| {
 		Route => Route(parsed.message)
 		Existing(id) => Direct({ to: id, content: parsed.message })
 	}
-	match Core.submit!(submission) {
-		Ok(event_id) => HttpServer.plain(202, Json.to_str({ chat_event_id: event_id }))
-		Err(Busy) => HttpServer.plain(503, "Background queue unavailable")
-		Err(UnknownSession) => HttpServer.plain(404, "Session not found")
-		Err(SubmitFailed(detail)) => {
-			Stderr.line!("Message failed: ${detail}")
-			HttpServer.plain(500, "Message failed")
-		}
+	match Core.submit!(inbox, submission) {
+		Ok({}) => HttpServer.text("")
+		Err(Closed) => HttpServer.plain(503, "Application stopped")
 	}
 }
 
@@ -139,13 +135,17 @@ serve! = || {
 		}
 	}
 
-	match HttpServer.listen!(address, |request| respond!(storage, token, request)) {
+	inbox : Core.Inbox
+	inbox = Mailbox.new!()
+	handler! = |request| respond!(storage, inbox, token, request)
+	match HttpServer.listen!(address, handler!, || inbox.close!()) {
 		Ok({}) => {
 			Stderr.line!("Listening on http://${address}")
-			Core.run!(storage, openai_api_key, pending)
+			Core.run!(inbox, storage, openai_api_key, pending)
 			0
 		}
 		Err(detail) => {
+			inbox.close!()
 			Stderr.line!("Web server: ${Str.inspect(detail)}")
 			1
 		}
