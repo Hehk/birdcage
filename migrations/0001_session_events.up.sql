@@ -20,7 +20,7 @@ CREATE TABLE session_events (
     session_id TEXT NOT NULL REFERENCES sessions(id),
     kind TEXT NOT NULL CHECK (kind IN (
         'session_state', 'user', 'message_received', 'turn_started', 'input_attached',
-        'model_response', 'assistant', 'answer', 'reasoning', 'tool_call', 'tool_result', 'turn_finished'
+        'assistant', 'answer', 'reasoning', 'tool_call', 'tool_result', 'turn_finished'
     )),
     message_role TEXT CHECK (message_role IN ('user', 'worker')),
     content TEXT,
@@ -36,7 +36,8 @@ CREATE TABLE session_events (
     CHECK ((kind IN ('session_state', 'user', 'message_received', 'turn_started')) = (turn_id IS NULL)),
     CHECK ((turn_id IS NULL) = (parent_id IS NULL)),
     CHECK ((kind IN ('turn_started', 'input_attached', 'tool_call')) = (content IS NULL)),
-    CHECK (kind != 'input_attached' OR source_event_id IS NOT NULL)
+    CHECK (kind != 'input_attached' OR source_event_id IS NOT NULL),
+    CHECK ((kind = 'tool_result') = (tool_call_event_id IS NOT NULL))
 ) STRICT;
 
 CREATE TRIGGER immutable_event_update BEFORE UPDATE ON session_events
@@ -81,6 +82,7 @@ CREATE INDEX inbox ON session_events(session_id, event_id) WHERE kind = 'message
 CREATE INDEX turn_starts ON session_events(session_id, event_id) WHERE kind = 'turn_started';
 CREATE INDEX event_parent ON session_events(parent_id) WHERE parent_id IS NOT NULL;
 CREATE INDEX turn_events ON session_events(turn_id) WHERE turn_id IS NOT NULL;
+CREATE UNIQUE INDEX tool_result ON session_events(tool_call_event_id) WHERE kind = 'tool_result';
 CREATE UNIQUE INDEX terminal_event ON session_events(turn_id) WHERE kind = 'turn_finished';
 CREATE UNIQUE INDEX one_attachment_per_input ON session_events(source_event_id) WHERE kind = 'input_attached';
 CREATE UNIQUE INDEX turn_opening ON session_events(turn_id) WHERE kind = 'input_attached' AND parent_id = turn_id;

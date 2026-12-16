@@ -62,12 +62,7 @@ drain! = |inbox, storage, key, initial, effects| {
 				}
 			}
 			Commit(id, turn, write) => {
-				result = if id == Storage.router_session_id {
-					RouterAgent.commit!(storage, turn, write)
-				} else {
-					WorkerAgent.commit!(storage, id, turn, write)
-				}
-				match result {
+				match AgentIO.commit!(storage, id, turn, write) {
 					Ok(ack) => Some(SessionAction(id, Committed(ack)))
 					Err(error) => Some(Interrupted(id, Storage.error_message(error)))
 				}

@@ -1,5 +1,4 @@
 import App
-import AgentSession
 import AgentIO
 import Conversation
 import OpenAI
@@ -13,13 +12,14 @@ WorkerAgent := [].{
 
 	load! : Storage, Str => Try(App.Opening, Str)
 	load! = |storage, session| {
-		{ id, inbox, .. } = storage.load_turn!(session).map_err(Storage.error_message)?
-		messages = Session.continue!(storage, session, id).map_err(|error| continue_session_message(session, error))?
-		events = storage.turn_events!(id).map_err(Storage.error_message)?
-		conversation = Conversation.init(messages).apply(events)?
-		follow_up = match events {
-			[Message(opening), ..] if storage.needs_initial_metadata!(session, id) == Ok(True) => InitialMetadata(opening)
-			_ => None
+		{ id, opening, inbox, events } = storage.load_turn!(session).map_err(Storage.error_message)?
+		history = Session.continue!(storage, session, id).map_err(|error| continue_session_message(session, error))?
+		messages = history.append({ role: opening.role, content: opening.content })
+		conversation = Conversation.init(Worker, messages).apply(events)?
+		follow_up = if storage.needs_initial_metadata!(session, id) == Ok(True) {
+			InitialMetadata(opening.content)
+		} else {
+			None
 		}
 		Ok({ id, conversation, inbox, follow_up })
 	}
@@ -32,27 +32,6 @@ WorkerAgent := [].{
 				{}
 			}
 			Err(_) => {}
-		}
-	}
-
-	commit! : Storage, Str, I64, AgentSession.Write => Try(AgentSession.Ack, Storage.Error)
-	commit! = |storage, session, id, write| match write {
-		Attach(batch) => {
-			storage.attach_messages!(id, batch)?
-			Ok(Messages(batch.map(|entry| entry.content)))
-		}
-		Accept(block) => Ok(BlockAccepted(storage.accept_block!(session, id, block.items)?))
-		Save(call, output) => {
-			storage.finish_call!(session, id, call, output)?
-			Ok(ResultSaved)
-		}
-		Finish(text) => {
-			storage.finish_turn!(session, id, text)?
-			Ok(FinishSaved)
-		}
-		Fail(detail) => {
-			storage.fail_worker_turn!(id, "Session ${session} failed: ${detail}")?
-			Ok(FailureSaved)
 		}
 	}
 }

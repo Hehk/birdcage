@@ -98,93 +98,6 @@ Queries := [].{
 		}
 	}
 
-	router_log : { turn : Option(I64) } -> Query([Many], { event_id : I64, kind : Str, message_role : Option(Str), content : Option(Str) })
-	router_log = |args| {
-		sql =
-			\\SELECT event_id, kind, message_role, content FROM turn_items
-			\\WHERE session_id = 'router' AND turn_id = ?1 AND parent_id != turn_id
-			\\ORDER BY position
-		{
-			sql,
-			params: [
-				match args.turn {
-					None => Null
-					Some(v) => Integer(v)
-				},
-			],
-			mode: Many,
-			parse: |row| match row {
-				[Integer(v0), Text(v1), v2, v3] => Ok({
-					event_id: v0,
-					kind: v1,
-					message_role: match v2 {
-						Null => None
-						Text(x) => Some(x)
-						_ => return Err(DecodeFailed("router_log.message_role"))
-					},
-					content: match v3 {
-						Null => None
-						Text(x) => Some(x)
-						_ => return Err(DecodeFailed("router_log.content"))
-					},
-				})
-				_ => Err(DecodeFailed("router_log"))
-			},
-		}
-	}
-
-	append_router_event : { kind : Str, content : Option(Str), parent : Option(I64), turn : I64 } -> Query([One], { event_id : I64 })
-	append_router_event = |args| {
-		sql =
-			\\INSERT INTO session_events (session_id, kind, content, source_event_id, turn_id, parent_id, created_at)
-			\\SELECT o.session_id, ?1, ?2, o.input_id, o.turn_id, ?3,
-			\\       strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-			\\FROM turn_openings o JOIN open_turns t ON t.turn_id = o.turn_id
-			\\WHERE o.session_id = 'router' AND o.turn_id = ?4
-			\\RETURNING event_id
-		{
-			sql,
-			params: [
-				Text(args.kind),
-				match args.content {
-					None => Null
-					Some(v) => Text(v)
-				},
-				match args.parent {
-					None => Null
-					Some(v) => Integer(v)
-				},
-				Integer(args.turn),
-			],
-			mode: One,
-			parse: |row| match row {
-				[Integer(v0)] => Ok({ event_id: v0 })
-				_ => Err(DecodeFailed("append_router_event"))
-			},
-		}
-	}
-
-	finished_router_turn : { turn : Option(I64) } -> Query([One], { event_id : I64 })
-	finished_router_turn = |args| {
-		sql =
-			\\SELECT event_id FROM session_events
-			\\WHERE session_id = 'router' AND turn_id = ?1 AND kind = 'turn_finished'
-		{
-			sql,
-			params: [
-				match args.turn {
-					None => Null
-					Some(v) => Integer(v)
-				},
-			],
-			mode: One,
-			parse: |row| match row {
-				[Integer(v0)] => Ok({ event_id: v0 })
-				_ => Err(DecodeFailed("finished_router_turn"))
-			},
-		}
-	}
-
 	router_source : { turn : I64 } -> Query([One], { input_id : I64 })
 	router_source = |args| {
 		sql =
@@ -662,17 +575,17 @@ Queries := [].{
 		}
 	}
 
-	turn_events : { turn : I64 } -> Query([Many], { event_id : I64, kind : Str, content : Option(Str), tool : Option(Str), call_id : Option(Str), arguments : Option(Str), tool_call_event_id : Option(I64) })
+	turn_events : { turn : I64 } -> Query([Many], { event_id : I64, kind : Str, message_role : Option(Str), content : Option(Str), tool : Option(Str), call_id : Option(Str), arguments : Option(Str), tool_call_event_id : Option(I64) })
 	turn_events = |args| {
 		sql =
 			\\WITH RECURSIVE chain(id, depth) AS (
-			\\    SELECT root.event_id, 0 FROM session_events root WHERE root.event_id = ?1
+			\\    SELECT o.input_id, 0 FROM turn_openings o WHERE o.turn_id = ?1
 			\\    UNION ALL
 			\\    SELECT e.event_id, c.depth + 1 FROM chain AS c
 			\\    CROSS JOIN turn_items AS e ON e.parent_id = c.id
 			\\    WHERE e.turn_id = ?1
 			\\)
-			\\SELECT e.event_id, e.kind, e.content, e.tool, e.call_id, e.arguments, e.tool_call_event_id
+			\\SELECT e.event_id, e.kind, e.message_role, e.content, e.tool, e.call_id, e.arguments, e.tool_call_event_id
 			\\FROM chain AS c CROSS JOIN session_events AS e ON e.event_id = c.id
 			\\WHERE c.depth > 0
 			\\ORDER BY c.depth, e.event_id
@@ -681,30 +594,35 @@ Queries := [].{
 			params: [Integer(args.turn)],
 			mode: Many,
 			parse: |row| match row {
-				[Integer(v0), Text(v1), v2, v3, v4, v5, v6] => Ok({
+				[Integer(v0), Text(v1), v2, v3, v4, v5, v6, v7] => Ok({
 					event_id: v0,
 					kind: v1,
-					content: match v2 {
+					message_role: match v2 {
+						Null => None
+						Text(x) => Some(x)
+						_ => return Err(DecodeFailed("turn_events.message_role"))
+					},
+					content: match v3 {
 						Null => None
 						Text(x) => Some(x)
 						_ => return Err(DecodeFailed("turn_events.content"))
 					},
-					tool: match v3 {
+					tool: match v4 {
 						Null => None
 						Text(x) => Some(x)
 						_ => return Err(DecodeFailed("turn_events.tool"))
 					},
-					call_id: match v4 {
+					call_id: match v5 {
 						Null => None
 						Text(x) => Some(x)
 						_ => return Err(DecodeFailed("turn_events.call_id"))
 					},
-					arguments: match v5 {
+					arguments: match v6 {
 						Null => None
 						Text(x) => Some(x)
 						_ => return Err(DecodeFailed("turn_events.arguments"))
 					},
-					tool_call_event_id: match v6 {
+					tool_call_event_id: match v7 {
 						Null => None
 						Integer(x) => Some(x)
 						_ => return Err(DecodeFailed("turn_events.tool_call_event_id"))
@@ -718,7 +636,7 @@ Queries := [].{
 	turn_tail : { turn : Option(I64) } -> Query([One], { event_id : I64 })
 	turn_tail = |args| {
 		sql =
-			\\SELECT e.event_id FROM turn_items AS e
+			\\SELECT e.event_id FROM turn_items AS e JOIN open_turns t ON t.turn_id = e.turn_id
 			\\WHERE e.turn_id = ?1
 			\\  AND NOT EXISTS (SELECT 1 FROM session_events AS child WHERE child.parent_id = e.event_id)
 			\\ORDER BY e.event_id DESC LIMIT 1
@@ -849,12 +767,33 @@ Queries := [].{
 		}
 	}
 
+	finished_turn : { turn : Option(I64) } -> Query([One], { event_id : I64 })
+	finished_turn = |args| {
+		sql =
+			\\SELECT event_id FROM session_events WHERE turn_id = ?1 AND kind = 'turn_finished'
+		{
+			sql,
+			params: [
+				match args.turn {
+					None => Null
+					Some(v) => Integer(v)
+				},
+			],
+			mode: One,
+			parse: |row| match row {
+				[Integer(v0)] => Ok({ event_id: v0 })
+				_ => Err(DecodeFailed("finished_turn"))
+			},
+		}
+	}
+
 	finish_turn : { answer : Option(Str), parent : Option(I64), turn : I64 } -> Query([One], { event_id : I64 })
 	finish_turn = |args| {
 		sql =
-			\\INSERT INTO session_events (session_id, kind, turn_id, content, parent_id, created_at)
-			\\SELECT e.session_id, 'turn_finished', e.event_id, ?1, ?2, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-			\\FROM session_events AS e WHERE e.event_id = ?3 AND e.kind = 'turn_started' AND e.session_id != 'router'
+			\\INSERT INTO session_events (session_id, kind, turn_id, content, parent_id, source_event_id, created_at)
+			\\SELECT o.session_id, 'turn_finished', o.turn_id, ?1, ?2, o.input_id,
+			\\       strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+			\\FROM turn_openings o WHERE o.turn_id = ?3
 			\\RETURNING event_id
 		{
 			sql,

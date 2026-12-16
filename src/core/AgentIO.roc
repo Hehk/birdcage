@@ -1,3 +1,4 @@
+import AgentSession
 import Storage
 import Repl
 import OpenAI
@@ -17,14 +18,36 @@ AgentIO := [].{
 		},
 	)
 
+	commit! : Storage, Str, I64, AgentSession.Write => Try(AgentSession.Ack, Storage.Error)
+	commit! = |storage, session, turn, write| match write {
+		Attach(batch) => {
+			storage.attach_messages!(turn, batch)?
+			Ok(Attached)
+		}
+		Accept(items) => Ok(BlockAccepted(storage.accept_block!(session, turn, items)?))
+		Save(call, output) => {
+			storage.finish_call!(session, turn, call, output)?
+			Ok(ResultSaved)
+		}
+		Finish(text) => {
+			storage.finish_turn!(session, turn, Ok(text))?
+			Ok(FinishSaved)
+		}
+		Fail(detail) => {
+			message = if session == Storage.router_session_id {
+				"Routing stopped for turn ${turn.to_str()}: ${detail}"
+			} else {
+				"Session ${session} failed: ${detail}"
+			}
+			storage.finish_turn!(session, turn, Err(message))?
+			Ok(FailureSaved)
+		}
+	}
+
 	run_tool! : Repl, Storage.PendingCall => Try(Str, Str)
 	run_tool! = |runtime, call| {
-		event_id = match call.event_id {
-			WorkerCall(id) => id.to_str()
-			RouterCall(id) => id
-		}
 		result = match repl_source(call.arguments) {
-			Ok(source) => runtime.run!(event_id, source)?
+			Ok(source) => runtime.run!(call.event_id, source)?
 			Err(detail) => Err(detail)
 		}
 		match result {

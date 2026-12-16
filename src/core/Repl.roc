@@ -91,14 +91,11 @@ Repl := { agent : [Worker(Str), Router], storage : Storage, send : (AgentSession
 	}
 
 	# Replay a synced outcome; retry an effect if it has no synced outcome.
-	run! : Repl, Str, Str => Try(Outcome, Str)
+	run! : Repl, I64, Str => Try(Outcome, Str)
 	run! = |runtime, event_id, source| {
 		Repl.{ agent, .. } = runtime
-		if !event_id.split_on("-").all(|part| (U64.from_str(part) ?? 0) > 0) {
-			return Err("Invalid REPL event ID")
-		}
 		hash = Hash.sha256!(source.to_utf8())
-		directory = "${session_paths(runtime).repl}/${event_id}-${hash}"
+		directory = "${session_paths(runtime).repl}/${event_id.to_str()}-${hash}"
 		File.create_dir_all_synced!(directory).map_err(|e| "Create REPL directory: ${Str.inspect(e)}")?
 		journal = "${directory}/repl.jsonl"
 		artifact = "${directory}/repl.wasm"

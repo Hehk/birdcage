@@ -2,21 +2,22 @@ import OpenAI
 import Storage
 
 Conversation := {
+	agent : [Router, Worker],
 	input : List(OpenAI.InputItem),
 	calls : List(Storage.PendingCall),
 	round : U64,
 	answer : [Pending, Answer(Str)],
 }.{
-	Block : { round : U64, replies : List(OpenAI.Reply), items : List(Storage.BlockItem) }
+	Block : List(Storage.BlockItem)
 
 	is_eq : Conversation, Conversation -> Bool
-	is_eq = |a, b| a.input == b.input and a.calls == b.calls and a.round == b.round and a.answer == b.answer
+	is_eq = |a, b| a.agent == b.agent and a.input == b.input and a.calls == b.calls and a.round == b.round and a.answer == b.answer
 
-	init : List(Storage.Message) -> Conversation
-	init = |messages| Conversation.{ input: messages.map(OpenAI.message_item), calls: [], round: 0, answer: Pending }
+	init : [Router, Worker], List(Storage.Message) -> Conversation
+	init = |agent, messages| Conversation.{ agent, input: messages.map(OpenAI.message_item), calls: [], round: 0, answer: Pending }
 
-	block : U64, Try(List(OpenAI.Reply), Str) -> Try(Block, Str)
-	block = |round, response| {
+	block : Try(List(OpenAI.Reply), Str) -> Try(Block, Str)
+	block = |response| {
 		replies = response?
 		var $ids = []
 		var $has_text = False
@@ -47,22 +48,18 @@ Conversation := {
 			},
 		)
 		# A response with no text still needs a terminal event for recovery.
-		Ok({
-			round,
-			replies,
-			items: if terminal and !$has_text {
-				items.append(Answer(""))
-			} else {
-				items
-			},
-		})
+		if terminal and !$has_text {
+			Ok(items.append(Answer("")))
+		} else {
+			Ok(items)
+		}
 	}
 
-	committed_events : Block, List(Storage.CallId) -> Try(List(Storage.TurnEvent), Str)
+	committed_events : Block, List(I64) -> Try(List(Storage.TurnEvent), Str)
 	committed_events = |proposal, ids| {
 		var $remaining = ids
 		var $events = []
-		for item in proposal.items {
+		for item in proposal {
 			event = match item {
 				Assistant(text) => Assistant(text)
 				Answer(text) => Answer(text)
@@ -89,7 +86,13 @@ Conversation := {
 		for event in events {
 			prior = $conversation
 			$conversation = match event {
-				Message(text) => { ..prior, input: prior.input.append(OpenAI.message_item({ role: "user", content: text })), answer: Pending }
+				Message(message) => {
+					content = match prior.agent {
+						Router => Json.to_str({ message: message })
+						Worker => message.content
+					}
+					{ ..prior, input: prior.input.append(OpenAI.message_item({ role: "user", content })), answer: Pending }
+				}
 				Reasoning(item) => { ..prior, input: prior.input.append(OpenAI.replay_item(Reasoning(item))) }
 				Assistant(text) => { ..prior, input: prior.input.append(OpenAI.replay_item(Text(text))), answer: Pending }
 				Answer(text) => {
@@ -121,6 +124,6 @@ Conversation := {
 }
 
 expect {
-	log = [Call(WorkerCall(10), { name: "repl", call_id: "a", arguments: "{}" }), ToolResult({ call_event_id: WorkerCall(11), output: "wrong" })]
-	Conversation.init([]).apply(log).is_err()
+	log = [Call(10, { name: "repl", call_id: "a", arguments: "{}" }), ToolResult({ call_event_id: 11, output: "wrong" })]
+	Conversation.init(Worker, []).apply(log).is_err()
 }

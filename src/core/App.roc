@@ -90,10 +90,10 @@ remove = |state, id| { sessions: state.sessions.remove(id) }
 
 expect {
 	call = { name: "repl", call_id: "assign", arguments: "{}" }
-	router = Conversation.init([]).apply([Call(RouterCall("7-1"), call)]) ?? {
+	router = Conversation.init(Router, []).apply([Call(9, call)]) ?? {
 		crash "invalid router history"
 	}
-	worker = Conversation.init([{ role: "user", content: "review everything" }])
+	worker = Conversation.init(Worker, [{ role: "user", content: "review everything" }])
 	(initial, _) = App.init([])
 	(routing, _) = App.update(initial, Loaded("router", { id: 7, conversation: router, inbox: [], follow_up: None }))
 	(both, work) = App.update(routing, Loaded("w", { id: 8, conversation: worker, inbox: [], follow_up: None }))
@@ -108,7 +108,7 @@ expect {
 			(delivered, immediate) = App.update(sending, DeliveryFinished(delivery, Ok(message)))
 			reply = SessionAction("w", ModelReplied(request, Ok([ToolCall(call)])))
 			(stale, effects) = App.update(delivered, reply)
-			(retrying, retry) = App.update(stale, SessionAction("w", Committed(Messages(["only the parser"]))))
+			(retrying, retry) = App.update(stale, SessionAction("w", Committed(Attached)))
 			(late, duplicate) = App.update(retrying, reply)
 
 			before_commit = sending == both and writes == [Deliver(delivery)] and unchanged == both and failed == [Send("router tool", Err("queue full"))]
@@ -125,7 +125,7 @@ expect {
 
 expect {
 	call = { name: "repl", call_id: "report", arguments: "{}" }
-	conversation = Conversation.init([]).apply([Call(WorkerCall(33), call)]) ?? {
+	conversation = Conversation.init(Worker, []).apply([Call(33, call)]) ?? {
 		crash "invalid worker history"
 	}
 	(initial, loads) = App.init(["w"])
@@ -145,7 +145,7 @@ expect {
 
 expect {
 	call = { name: "repl", call_id: "report", arguments: "{}" }
-	conversation = Conversation.init([]).apply([Call(WorkerCall(33), call)]) ?? {
+	conversation = Conversation.init(Worker, []).apply([Call(33, call)]) ?? {
 		crash "invalid worker history"
 	}
 	(initial, _) = App.init([])
@@ -168,7 +168,7 @@ expect {
 	delivery = { to: "w", via: Create(7, "router tool"), content: "review" }
 	message = { id: 1, role: "user", content: "review" }
 	(delivered, receipt) = App.update(initial, DeliveryFinished(delivery, Ok(message)))
-	conversation = Conversation.init([{ role: "user", content: "review" }])
+	conversation = Conversation.init(Worker, [{ role: "user", content: "review" }])
 	(opened, jobs) = App.update(delivered, Loaded("w", { id: 2, conversation, inbox: [], follow_up: InitialMetadata("review") }))
 	(interrupted, reports) = App.update(opened, Interrupted("w", "QueueFull"))
 	(_, retry) = App.update(interrupted, DeliveryFinished({ ..delivery, via: Direct }, Ok({ ..message, id: 3 })))
@@ -183,7 +183,7 @@ expect {
 
 expect {
 	(initial, _) = App.init([])
-	conversation = Conversation.init([]).apply([Answer("done")]) ?? {
+	conversation = Conversation.init(Router, []).apply([Answer("done")]) ?? {
 		crash "invalid answer"
 	}
 	(opened, finish) = App.update(initial, Loaded("router", { id: 7, conversation, inbox: [], follow_up: None }))
