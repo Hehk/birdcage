@@ -7,7 +7,7 @@ App := [].{
 	State : { sessions : Dict(Str, AgentSession.State), more_routes : Bool }
 	Submission : [Route(Str), Direct({ to : Str, content : Str })]
 	Delivery(mailbox) : { to : Str, content : Str, via : [Chat, Direct, Create(I64, mailbox), To(I64, mailbox), Summary(Str, mailbox)] }
-	Opening : { id : I64, conversation : Conversation, inbox : List(Storage.Incoming), more : Bool }
+	Opening : { id : I64, conversation : Conversation, inbox : List(Storage.Incoming), follow_up : [None, MoreRoutes, InitialMetadata(Str)] }
 	Action(mailbox) : [
 		Submit(Submission),
 		SendRequested(Str, AgentSession.Request, AgentSession.Send, mailbox),
@@ -21,6 +21,7 @@ App := [].{
 		Send(mailbox, Try(Str, Str)),
 		Load(Str),
 		Launch(Str, AgentSession.Request, AgentSession.Job),
+		GenerateMetadata(Str, Str),
 		Commit(Str, I64, AgentSession.Write),
 		Report(Str, Str),
 	]
@@ -54,46 +55,42 @@ App := [].{
 			}
 			match via {
 				Chat | Direct => (next, effects)
-				Create(_, mailbox) | To(_, mailbox) => (next, effects.append(Send(mailbox, Ok(to))))
-				Summary(_, mailbox) => (next, effects.append(Send(mailbox, Ok(message.id.to_str()))))
+				Create(_, mailbox) | To(_, mailbox) => (next, effects.prepend(Send(mailbox, Ok(to))))
+				Summary(_, mailbox) => (next, effects.prepend(Send(mailbox, Ok(message.id.to_str()))))
 			}
 		}
 		Loaded(id, opening) => {
-			parent = if id == Storage.router_session.id {
-				{ ..state, more_routes: opening.more }
-			} else {
-				state
+			(next, effects) = apply(state, id, AgentSession.init(opening.id, opening.conversation, opening.inbox))
+			match opening.follow_up {
+				None => (next, effects)
+				MoreRoutes => ({ ..next, more_routes: True }, effects)
+				InitialMetadata(text) => (next, effects.append(GenerateMetadata(id, text)))
 			}
-			apply(parent, id, AgentSession.init(opening.id, opening.conversation, opening.inbox))
 		}
 		SessionAction(id, event) => match state.sessions.get(id) {
 			Err(_) => (state, [])
 			Ok(session) => apply(state, id, AgentSession.update(session, event))
 		}
-		Interrupted(id, detail) => ({ ..state, sessions: state.sessions.remove(id) }, [Report(id, detail)])
+		Interrupted(id, detail) => (remove(state, id), [Report(id, detail)])
 	}
 }
 
-apply : App.State, Str, (AgentSession.State, List(AgentSession.Cmd)) -> (App.State, List(App.Effect(mailbox)))
-apply = |state, id, (session, commands)| {
-	turn = session.request.turn
-	var $effects = []
-	for command in commands {
-		effect = match command {
-			Launch(request, job) => Launch(id, request, job)
-			Commit(write) => Commit(id, turn, write)
-			Stopped(detail) => return ({ ..state, sessions: state.sessions.remove(id) }, $effects.append(Report(id, detail)))
-			Closed => {
-				next = { ..state, sessions: state.sessions.remove(id) }
-				if id == Storage.router_session.id and state.more_routes {
-					return ({ ..next, more_routes: False }, $effects.append(Load(id)))
-				}
-				return (next, $effects)
-			}
-		}
-		$effects = $effects.append(effect)
+apply : App.State, Str, (AgentSession.State, AgentSession.Cmd) -> (App.State, List(App.Effect(mailbox)))
+apply = |state, id, (session, command)| {
+	effects = match command {
+		Keep => []
+		Launch(job) => [Launch(id, session.request, job)]
+		Commit(write) => [Commit(id, session.request.turn, write)]
+		Stopped(detail) => return (remove(state, id), [Report(id, detail)])
+		Closed if id == Storage.router_session.id and state.more_routes => return (remove(state, id), [Load(id)])
+		Closed => return (remove(state, id), [])
 	}
-	({ ..state, sessions: state.sessions.insert(id, session) }, $effects)
+	({ ..state, sessions: state.sessions.insert(id, session) }, effects)
+}
+
+remove = |state, id| {
+	sessions: state.sessions.remove(id),
+	more_routes: state.more_routes and id != Storage.router_session.id,
 }
 
 expect {
@@ -103,8 +100,8 @@ expect {
 	}
 	worker = Conversation.init([{ role: "user", content: "review everything" }])
 	(initial, _) = App.init([])
-	(routing, _) = App.update(initial, Loaded("router", { id: 7, conversation: router, inbox: [], more: False }))
-	(both, work) = App.update(routing, Loaded("w", { id: 8, conversation: worker, inbox: [], more: False }))
+	(routing, _) = App.update(initial, Loaded("router", { id: 7, conversation: router, inbox: [], follow_up: None }))
+	(both, work) = App.update(routing, Loaded("w", { id: 8, conversation: worker, inbox: [], follow_up: None }))
 
 	match (routing.sessions.get("router"), work) {
 		(Ok(sender), [Launch("w", request, Model(_))]) => {
@@ -137,14 +134,14 @@ expect {
 		crash "invalid worker history"
 	}
 	(initial, loads) = App.init(["w"])
-	(running, jobs) = App.update(initial, Loaded("w", { id: 20, conversation, inbox: [], more: False }))
+	(running, jobs) = App.update(initial, Loaded("w", { id: 20, conversation, inbox: [], follow_up: None }))
 	match jobs {
 		[Launch("w", request, Tool(_))] => {
 			(_, summary) = App.update(running, SendRequested("w", request, Summary("tested"), "worker tool"))
 			delivery = { to: "router", via: Summary("w", "worker tool"), content: "tested" }
 			(_, wake) = App.update(running, DeliveryFinished(delivery, Ok({ id: 35, role: "worker", content: "tested" })))
 			(unchanged, failed) = App.update(running, DeliveryFinished(delivery, Err("disk full")))
-			loads == [Load("w")] and summary == [Deliver(delivery)] and wake == [Load("router"), Send("worker tool", Ok("35"))] and
+			loads == [Load("w")] and summary == [Deliver(delivery)] and wake == [Send("worker tool", Ok("35")), Load("router")] and
 				unchanged == running and failed == [Send("worker tool", Err("disk full"))]
 		}
 		_ => False
@@ -157,7 +154,7 @@ expect {
 		crash "invalid worker history"
 	}
 	(initial, _) = App.init([])
-	(running, jobs) = App.update(initial, Loaded("w", { id: 20, conversation, inbox: [], more: False }))
+	(running, jobs) = App.update(initial, Loaded("w", { id: 20, conversation, inbox: [], follow_up: None }))
 	match jobs {
 		[Launch("w", request, Tool(_))] => {
 			send = SendRequested("w", request, Summary("late"), "old tool")
@@ -173,15 +170,33 @@ expect {
 
 expect {
 	(initial, _) = App.init([])
+	delivery = { to: "w", via: Create(7, "router tool"), content: "review" }
+	message = { id: 1, role: "user", content: "review" }
+	(delivered, receipt) = App.update(initial, DeliveryFinished(delivery, Ok(message)))
+	conversation = Conversation.init([{ role: "user", content: "review" }])
+	(opened, jobs) = App.update(delivered, Loaded("w", { id: 2, conversation, inbox: [], follow_up: InitialMetadata("review") }))
+	(interrupted, reports) = App.update(opened, Interrupted("w", "QueueFull"))
+	(_, retry) = App.update(interrupted, DeliveryFinished({ ..delivery, via: Direct }, Ok({ ..message, id: 3 })))
+	match (opened.sessions.get("w"), jobs) {
+		(Ok(worker), [Launch("w", request, Model(input)), GenerateMetadata("w", "review")]) => {
+			receipt == [Send("router tool", Ok("w")), Load("w")] and request == worker.request and input == conversation.input and
+				reports == [Report("w", "QueueFull")] and retry == [Load("w")]
+		}
+		_ => False
+	}
+}
+
+expect {
+	(initial, _) = App.init([])
 	conversation = Conversation.init([]).apply([Answer("done")]) ?? {
 		crash "invalid answer"
 	}
-	(opened, finish) = App.update(initial, Loaded("router", { id: 7, conversation, inbox: [], more: True }))
+	(opened, finish) = App.update(initial, Loaded("router", { id: 7, conversation, inbox: [], follow_up: MoreRoutes }))
 	(closed, next) = App.update(opened, SessionAction("router", Committed(FinishSaved)))
 	(stopped, errors) = App.update(opened, Interrupted("router", "disk full"))
 	chat = { to: "router", content: "again", via: Chat }
 	(_, retry) = App.update(stopped, DeliveryFinished(chat, Ok({ id: 8, role: "user", content: "again" })))
 	(_, rejected) = App.update(stopped, DeliveryFinished(chat, Err("busy")))
-	finish == [Commit("router", 7, Finish("done"))] and closed.sessions.is_empty() and next == [Load("router")] and
-		errors == [Report("router", "disk full")] and retry == [Load("router")] and rejected == [Report("router", "busy")]
+	finish == [Commit("router", 7, Finish("done"))] and closed == initial and next == [Load("router")] and
+		stopped == initial and errors == [Report("router", "disk full")] and retry == [Load("router")] and rejected == [Report("router", "busy")]
 }

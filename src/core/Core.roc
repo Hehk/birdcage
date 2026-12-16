@@ -1,3 +1,4 @@
+import App
 import AppRuntime
 import Migrations
 import Session
@@ -56,6 +57,7 @@ Core := [].{
 		storage.delete_session!(id).map_err(session_error)
 	}
 
+	Submission : App.Submission
 	Inbox : AppRuntime.Inbox
 	submit! = AppRuntime.submit!
 	pending_sessions! = |storage| storage.pending_sessions!().map_err(Storage.error_message)

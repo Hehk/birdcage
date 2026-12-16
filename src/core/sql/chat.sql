@@ -33,9 +33,9 @@ VALUES ('assistant', sqlc.arg(reply), sqlc.arg(source), 'turn_finished', strftim
 UPDATE chat_events SET routed = 1 WHERE id = sqlc.arg(source);
 
 -- name: pending_routes :many
-SELECT c.id, c.role, c.content, (
-    SELECT count(*) FROM chat_events e WHERE e.source_chat_event_id = c.id AND e.role = 'model'
-) AS entries
+SELECT c.id, c.role, c.content, CAST(EXISTS (
+    SELECT 1 FROM chat_events e WHERE e.source_chat_event_id = c.id AND e.role = 'model'
+) AS INTEGER) AS has_log
 FROM chat_events c WHERE c.role IN ('user', 'worker') AND c.routed = 0 ORDER BY c.id;
 
 -- name: attach_router_message :exec

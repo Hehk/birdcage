@@ -38,7 +38,6 @@ drain! : AppRuntime.Inbox, Storage, Str, App.State, List(App.Effect(Mailbox(AppR
 drain! = |inbox, storage, key, initial, effects| {
 	var $state = initial
 	var $queue = effects
-	var $slot = None
 	while True {
 		(effect, remaining) = match $queue {
 			[] => break
@@ -46,21 +45,7 @@ drain! = |inbox, storage, key, initial, effects| {
 		}
 		$queue = remaining
 		resulting_action = match effect {
-			Deliver(delivery) => {
-				# Reserve capacity before accepting a new session. Corrections need no new job.
-				result = if $slot != None or $state.sessions.contains(delivery.to) {
-					deliver!(storage, delivery)
-				} else {
-					match Task.reserve!() {
-						Ok(slot) => {
-							$slot = Some(slot)
-							deliver!(storage, delivery)
-						}
-						Err(_) => Err("Background queue unavailable")
-					}
-				}
-				Some(DeliveryFinished(delivery, result))
-			}
+			Deliver(delivery) => Some(DeliveryFinished(delivery, deliver!(storage, delivery)))
 			Send(mailbox, value) => {
 				_ = mailbox.send!(value)
 				None
@@ -69,7 +54,7 @@ drain! = |inbox, storage, key, initial, effects| {
 				opening = if id == Storage.router_session.id {
 					RouterAgent.load!(storage)
 				} else {
-					WorkerAgent.load!(storage, key, id)
+					WorkerAgent.load!(storage, id)
 				}
 				match opening {
 					Ok(value) => Some(Loaded(id, value))
@@ -87,19 +72,15 @@ drain! = |inbox, storage, key, initial, effects| {
 					Err(error) => Some(Interrupted(id, Storage.error_message(error)))
 				}
 			}
-			Launch(id, request, job) => {
-				work! = || perform!(inbox, storage, key, id, request, job)
-				match $slot {
-					Some(slot) => {
-						Task.start!(slot, Box.box(work!))
-						$slot = None
-						None
-					}
-					None => match Task.run!(work!) {
-						Ok({}) => None
-						Err(error) => Some(Interrupted(id, Str.inspect(error)))
-					}
+			Launch(id, request, job) => match Task.run!(|| perform!(inbox, storage, key, id, request, job)) {
+				Ok({}) => None
+				Err(error) => Some(Interrupted(id, Str.inspect(error)))
+			}
+			GenerateMetadata(id, opening) => {
+				if $state.sessions.contains(id) {
+					_ = Task.run!(|| WorkerAgent.generate_metadata!(storage, key, id, opening))
 				}
+				None
 			}
 			Report(id, detail) => {
 				Stderr.line!("Session ${id}: ${detail}")
@@ -114,10 +95,6 @@ drain! = |inbox, storage, key, initial, effects| {
 			}
 			None => {}
 		}
-	}
-	match $slot {
-		Some(slot) => Task.start!(slot, Box.box(|| {}))
-		None => {}
 	}
 	$state
 }

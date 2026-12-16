@@ -42,7 +42,7 @@ Conversation := {
 				} else {
 					Assistant(content)
 				}
-				Reasoning(item) => Reasoning(Json.to_str(item))
+				Reasoning(item) => Reasoning(item)
 				ToolCall(call) => Call(call)
 			},
 		)
@@ -66,7 +66,7 @@ Conversation := {
 			event = match item {
 				Assistant(text) => Assistant(text)
 				Answer(text) => Answer(text)
-				Reasoning(json) => Reasoning(json)
+				Reasoning(reasoning) => Reasoning(reasoning)
 				Call(call) => match $remaining {
 					[] => return Err("Missing committed tool call ID")
 					[id, .. as rest] => {
@@ -90,10 +90,7 @@ Conversation := {
 			prior = $conversation
 			$conversation = match event {
 				Message(text) => { ..prior, input: prior.input.append(OpenAI.message_item({ role: "user", content: text })), answer: Pending }
-				Reasoning(json) => {
-					item = Json.parse(json).map_err(|_| "Invalid reasoning event")?
-					{ ..prior, input: prior.input.append(OpenAI.replay_item(Reasoning(item))) }
-				}
+				Reasoning(item) => { ..prior, input: prior.input.append(OpenAI.replay_item(Reasoning(item))) }
 				Assistant(text) => { ..prior, input: prior.input.append(OpenAI.replay_item(Text(text))), answer: Pending }
 				Answer(text) => {
 					input = prior.input.append(OpenAI.replay_item(Text(text)))

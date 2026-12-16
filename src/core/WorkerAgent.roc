@@ -1,4 +1,3 @@
-import pf.Task
 import App
 import AgentSession
 import AgentIO
@@ -12,24 +11,35 @@ WorkerAgent := [].{
 	Metadata : { title : Str, summary : Str }
 	model! = |key, input| AgentIO.request!(key, worker_tools, input)
 
-	load! : Storage, Str, Str => Try(App.Opening, Str)
-	load! = |storage, key, session| {
+	load! : Storage, Str => Try(App.Opening, Str)
+	load! = |storage, session| {
 		pending = storage.pending_messages!(session).map_err(Storage.error_message)?
 		(id, inbox) = match storage.interrupted_turn!(session).map_err(Storage.error_message)? {
 			Some({ turn_id }) => (turn_id, pending)
 			None => match pending {
 				[] => return Err("No pending input")
-				[first, .. as rest] => {
-					claimed = storage.claim_input!({ session_id: session, event_id: first.id }).map_err(Storage.error_message)?
-					start_initial_metadata!(storage, session, claimed, key)
-					(claimed.turn_id, rest)
-				}
+				[first, .. as rest] => (storage.claim_input!(session, first.id).map_err(Storage.error_message)?, rest)
 			}
 		}
 		messages = Session.continue!(storage, session, id).map_err(|error| continue_session_message(session, error))?
 		events = storage.turn_events!(id).map_err(Storage.error_message)?
 		conversation = Conversation.init(messages).apply(events)?
-		Ok({ id, conversation, inbox, more: False })
+		follow_up = match events {
+			[Message(opening), ..] if storage.needs_initial_metadata!(session, id) == Ok(True) => InitialMetadata(opening)
+			_ => None
+		}
+		Ok({ id, conversation, inbox, follow_up })
+	}
+
+	generate_metadata! : Storage, Str, Str, Str => {}
+	generate_metadata! = |storage, key, session, opening| {
+		match request_metadata!(key, opening) {
+			Ok({ title, summary }) => {
+				_ = storage.save_initial_metadata!(session, title, summary)
+				{}
+			}
+			Err(_) => {}
+		}
 	}
 
 	commit! : Storage, Str, I64, AgentSession.Write => Try(AgentSession.Ack, Storage.Error)
@@ -51,29 +61,10 @@ WorkerAgent := [].{
 	}
 }
 
-start_initial_metadata! : Storage, Str, Storage.ClaimedInput, Str => {}
-start_initial_metadata! = |storage, id, claimed, key| {
-	if storage.needs_initial_metadata!(id, claimed.turn_id) != Ok(True) {
-		return {}
-	}
-	_ = Task.run!(
-		|| {
-			match generate_metadata!(key, claimed.text) {
-				Ok({ title, summary }) => {
-					_ = storage.save_initial_metadata!(id, title, summary)
-					{}
-				}
-				Err(_) => {}
-			}
-		},
-	)
-	{}
-}
-
 MetadataSchema : { type : Str, additionalProperties : Bool, required : List(Str), properties : { title : { type : Str }, summary : { type : Str } } }
 
-generate_metadata! : Str, Str => Try(WorkerAgent.Metadata, Str)
-generate_metadata! = |openai_api_key, opening| {
+request_metadata! : Str, Str => Try(WorkerAgent.Metadata, Str)
+request_metadata! = |openai_api_key, opening| {
 	request : OpenAI.RequestOptions(OpenAI.TextFormat(MetadataSchema), {})
 	request = {
 		model: "gpt-6.2-sol",

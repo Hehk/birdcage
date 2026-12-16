@@ -82,7 +82,7 @@ expect {
 			(saving, _) = AgentSession.update(running, ToolCompleted(running.request, Ok("sent")))
 			(live, next) = AgentSession.update(saving, Committed(ResultSaved))
 			match work {
-				[Launch(_, Tool(call))] => call.event_id == RouterCall("42-1") and live.conversation == saved and next == [Launch(live.request, Model(saved.input))] and saved.input == replies.map(OpenAI.replay_item).append(OpenAI.tool_output("a", "sent"))
+				Launch(Tool(call)) => call.event_id == RouterCall("42-1") and live.conversation == saved and next == Launch(Model(saved.input)) and saved.input == replies.map(OpenAI.replay_item).append(OpenAI.tool_output("a", "sent"))
 				_ => False
 			}
 		}
@@ -117,9 +117,9 @@ expect {
 			message = { id: 43, role: "user", content: "only the parser" }
 			(interrupted, _) = AgentSession.update(ready, Received(message))
 			(attaching, writes) = AgentSession.update(interrupted, ModelReplied(ready.request, Ok([ToolCall(call)])))
-			(retry, work) = AgentSession.update(attaching, Committed(Messages([correction])))
+			(_, work) = AgentSession.update(attaching, Committed(Messages([correction])))
 			input = [OpenAI.message_item(opening), OpenAI.message_item({ role: "user", content: correction })]
-			writes == [Commit(Attach([message]))] and work == [Launch(retry.request, Model(input))]
+			writes == Commit(Attach([message])) and work == Launch(Model(input))
 		}
 		Err(_) => False
 	}
@@ -158,7 +158,7 @@ expect {
 	(ready, _) = AgentSession.init(42, Conversation.init([]), [])
 	(_, failure) = AgentSession.update(ready, ModelReplied(ready.request, Ok(bad)))
 	replayed = RouterLog.resume("42", [], [ModelResponse(Json.to_str(bad))])
-	failure == [Commit(Fail("Invalid tool call"))] and replayed == Err("Invalid tool call")
+	failure == Commit(Fail("Invalid tool call")) and replayed == Err("Invalid tool call")
 }
 
 expect {
@@ -175,7 +175,7 @@ expect {
 	match (last, limit) {
 		(Ok(Conversation.{ calls: [call], .. }), Ok(saved)) => {
 			(_, next) = AgentSession.init(42, saved, [])
-			call.event_id == RouterCall("42-64") and next == [Commit(Fail("Agent turn round limit reached"))]
+			call.event_id == RouterCall("42-64") and next == Commit(Fail("Agent turn round limit reached"))
 		}
 		_ => False
 	}

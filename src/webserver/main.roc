@@ -9,20 +9,19 @@ import pf.Stderr
 import pf.Task
 import core.Core
 
-decode_message : Str -> Try({ message : Str, session : [Route, Existing(Str)] }, [InvalidMessage])
+decode_message : Str -> Try(Core.Submission, [InvalidMessage])
 decode_message = |body| {
 	parsed : Try({ message : Str, session_id ?: Str }, _)
 	parsed = Json.parse(body)
 	request = parsed.map_err(|_| InvalidMessage)?
-	session = match request.?session_id {
-		Ok(id) => Existing(id)
-		Err(_) => Route
+	match request.?session_id {
+		Ok(id) => Ok(Direct({ to: id, content: request.message }))
+		Err(_) => Ok(Route(request.message))
 	}
-	Ok({ message: request.message, session })
 }
 
-expect decode_message("{\"message\":\"hello\"}") == Ok({ message: "hello", session: Route })
-expect decode_message("{\"message\":\"hello\",\"session_id\":\"abc\"}") == Ok({ message: "hello", session: Existing("abc") })
+expect decode_message("{\"message\":\"hello\"}") == Ok(Route("hello"))
+expect decode_message("{\"message\":\"hello\",\"session_id\":\"abc\"}") == Ok(Direct({ to: "abc", content: "hello" }))
 expect decode_message("{\"message\":\"hello\",\"session_id\":42}") == Err(InvalidMessage)
 
 authenticate : Str, Headers -> Try({}, HttpServer.Response)
@@ -65,13 +64,9 @@ respond! = |storage, inbox, token, request| {
 }
 
 message_response! = |inbox, request| {
-	parsed = match decode_message(request.body) {
+	submission = match decode_message(request.body) {
 		Ok(value) => value
 		Err(InvalidMessage) => return HttpServer.plain(400, "Expected a JSON object with a message string and optional session_id string")
-	}
-	submission = match parsed.session {
-		Route => Route(parsed.message)
-		Existing(id) => Direct({ to: id, content: parsed.message })
 	}
 	match Core.submit!(inbox, submission) {
 		Ok({}) => HttpServer.text("")

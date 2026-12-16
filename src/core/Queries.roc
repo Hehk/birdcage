@@ -246,19 +246,19 @@ Queries := [].{
 		{ sql, params: [Integer(args.source)] }
 	}
 
-	pending_routes : () -> Query([Many], { id : I64, role : Str, content : Str, entries : I64 })
+	pending_routes : () -> Query([Many], { id : I64, role : Str, content : Str, has_log : I64 })
 	pending_routes = || {
 		sql =
-			\\SELECT c.id, c.role, c.content, (
-			\\    SELECT count(*) FROM chat_events e WHERE e.source_chat_event_id = c.id AND e.role = 'model'
-			\\) AS entries
+			\\SELECT c.id, c.role, c.content, CAST(EXISTS (
+			\\    SELECT 1 FROM chat_events e WHERE e.source_chat_event_id = c.id AND e.role = 'model'
+			\\) AS INTEGER) AS has_log
 			\\FROM chat_events c WHERE c.role IN ('user', 'worker') AND c.routed = 0 ORDER BY c.id
 		{
 			sql,
 			params: [],
 			mode: Many,
 			parse: |row| match row {
-				[Integer(v0), Text(v1), Text(v2), Integer(v3)] => Ok({ id: v0, role: v1, content: v2, entries: v3 })
+				[Integer(v0), Text(v1), Text(v2), Integer(v3)] => Ok({ id: v0, role: v1, content: v2, has_log: v3 })
 				_ => Err(DecodeFailed("pending_routes"))
 			},
 		}
@@ -329,19 +329,22 @@ Queries := [].{
 		}
 	}
 
-	pending_workers : () -> Query([Many], { session_id : Str })
-	pending_workers = || {
+	pending_sessions : { router : Str } -> Query([Many], { session_id : Str })
+	pending_sessions = |args| {
 		sql =
 			\\SELECT session_id FROM open_worker_turns
 			\\UNION
 			\\SELECT session_id FROM worker_session_events WHERE kind = 'message_received' AND parent_id IS NULL
+			\\UNION
+			\\SELECT CAST(?1 AS TEXT) AS session_id
+			\\WHERE EXISTS (SELECT 1 FROM chat_events WHERE role IN ('user', 'worker') AND routed = 0)
 		{
 			sql,
-			params: [],
+			params: [Text(args.router)],
 			mode: Many,
 			parse: |row| match row {
 				[Text(v0)] => Ok({ session_id: v0 })
-				_ => Err(DecodeFailed("pending_workers"))
+				_ => Err(DecodeFailed("pending_sessions"))
 			},
 		}
 	}

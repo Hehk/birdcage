@@ -3,10 +3,13 @@ INSERT INTO worker_session_events (session_id, kind, content, source_chat_event_
 VALUES (sqlc.arg(session), 'message_received', sqlc.arg(content), sqlc.arg(source), strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 RETURNING event_id;
 
--- name: pending_workers :many
+-- name: pending_sessions :many
 SELECT session_id FROM open_worker_turns
 UNION
-SELECT session_id FROM worker_session_events WHERE kind = 'message_received' AND parent_id IS NULL;
+SELECT session_id FROM worker_session_events WHERE kind = 'message_received' AND parent_id IS NULL
+UNION
+SELECT CAST(sqlc.arg(router) AS TEXT) AS session_id
+WHERE EXISTS (SELECT 1 FROM chat_events WHERE role IN ('user', 'worker') AND routed = 0);
 
 -- name: claim_input :one
 INSERT INTO worker_session_events (session_id, kind, created_at)

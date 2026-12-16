@@ -1,4 +1,5 @@
 import pf.Sqlite
+import OpenAI
 import Database
 import Queries
 import Migrations
@@ -81,9 +82,6 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 	finish_router_call! : Storage, I64, Str, Str => Try({}, Error)
 	finish_router_call! = |Storage.{ db, .. }, source, call_id, output| append_router_event!(db, source, "tool_result", Json.to_str({ call_id, output }))
 
-	QueuedInput : { session_id : Str, event_id : I64 }
-	ClaimedInput : { turn_id : I64, text : Str }
-
 	append_user_message! : Storage, Str => Try(I64, Error)
 	append_user_message! = |Storage.{ db, .. }, message| transaction!(db, || Database.one!(db, Queries.insert_user_message({ message: message })).map_ok(|row| row.id))
 
@@ -108,16 +106,8 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 
 	pending_sessions! : Storage => Try(List(Str), Error)
 	pending_sessions! = |Storage.{ db, .. }| {
-		workers = Database.many!(db, Queries.pending_workers())?
-		ids = workers.map(|row| row.session_id)
-		routes = Database.many!(db, Queries.pending_routes())?
-		Ok(
-			if routes.is_empty() {
-				ids
-			} else {
-				ids.append(router_session.id)
-			},
-		)
+		rows = Database.many!(db, Queries.pending_sessions({ router: router_session.id }))?
+		Ok(rows.map(|row| row.session_id))
 	}
 
 	pending_routes! = |Storage.{ db, .. }| Database.many!(db, Queries.pending_routes())
@@ -135,15 +125,15 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 
 	finish_route! = |Storage.{ db, .. }, source, text| transaction!(db, || close_route!(db, source, text))
 
-	claim_input! : Storage, QueuedInput => Try(ClaimedInput, Error)
-	claim_input! = |Storage.{ db, .. }, { session_id, event_id }| transaction!(
+	claim_input! : Storage, Str, I64 => Try(I64, Error)
+	claim_input! = |Storage.{ db, .. }, session_id, event_id| transaction!(
 		db,
 		|| {
 			match Database.optional!(db, Queries.claim_input({ input: event_id, session: session_id }))? {
 				None => Err(InputUnavailable)
 				Some({ event_id: turn_id }) => {
-					text = attach_input!(db, event_id, turn_id, turn_id)?
-					Ok({ turn_id, text })
+					_ = attach_input!(db, event_id, turn_id, turn_id)?
+					Ok(turn_id)
 				}
 			}
 		},
@@ -160,11 +150,11 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 		Ok($inbox)
 	}
 
-	ToolCall : { name : Str, call_id : Str, arguments : Str }
+	ToolCall : OpenAI.ToolCall
 	CallId : [WorkerCall(I64), RouterCall(Str)]
 	PendingCall : { name : Str, call_id : Str, arguments : Str, event_id : CallId }
-	BlockItem : [Assistant(Str), Answer(Str), Reasoning(Str), Call(ToolCall)]
-	TurnEvent : [Message(Str), Assistant(Str), Answer(Str), Reasoning(Str), Call(CallId, ToolCall), ToolResult({ call_event_id : CallId, output : Str }), Finished(Str)]
+	BlockItem : [Assistant(Str), Answer(Str), Reasoning(OpenAI.ReasoningItem), Call(ToolCall)]
+	TurnEvent : [Message(Str), Assistant(Str), Answer(Str), Reasoning(OpenAI.ReasoningItem), Call(CallId, ToolCall), ToolResult({ call_event_id : CallId, output : Str }), Finished(Str)]
 
 	turn_events! : Storage, I64 => Try(List(TurnEvent), Error)
 	turn_events! = |Storage.{ db, .. }, turn| {
@@ -185,7 +175,7 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 				match item {
 					Assistant(text) => append_text!(db, session, turn, "assistant", text)?
 					Answer(text) => append_text!(db, session, turn, "answer", text)?
-					Reasoning(text) => append_text!(db, session, turn, "reasoning", text)?
+					Reasoning(reasoning) => append_text!(db, session, turn, "reasoning", Json.to_str(reasoning))?
 					Call(call) => {
 						parent = turn_tail!(db, turn)?
 						query = Queries.insert_call({
@@ -375,7 +365,12 @@ turn_event = |{ event_id, kind, content, tool, call_id, arguments, tool_call_eve
 	"assistant" => Ok(Assistant(required(content, event_id, "content")?))
 	"answer" => Ok(Answer(required(content, event_id, "content")?))
 	"turn_finished" => Ok(Finished(required(content, event_id, "content")?))
-	"reasoning" => Ok(Reasoning(required(content, event_id, "content")?))
+	"reasoning" => {
+		json = required(content, event_id, "content")?
+		item : OpenAI.ReasoningItem
+		item = Json.parse(json).map_err(|_| DecodeFailed("reasoning"))?
+		Ok(Reasoning(item))
+	}
 	"tool_call" => Ok(
 		Call(
 			WorkerCall(event_id),
@@ -400,6 +395,13 @@ expect {
 	turn_event(result) == Ok(ToolResult({ call_event_id: WorkerCall(7), output: "" })) and
 		turn_event({ ..result, content: None }) == Err(MissingEventField(9, "content")) and
 			turn_event({ ..result, tool_call_event_id: None }) == Err(MissingEventField(9, "tool_call_event_id"))
+}
+
+expect {
+	item : OpenAI.ReasoningItem
+	item = { id: "r", encrypted_content: "secret", summary: [{ type: "summary_text", text: "plan" }] }
+	row = { event_id: 7.I64, kind: "reasoning", content: Some(Json.to_str(item)), tool: None, call_id: None, arguments: None, tool_call_event_id: None }
+	turn_event(row) == Ok(Reasoning(item)) and turn_event({ ..row, content: Some("{}") }) == Err(DecodeFailed("reasoning"))
 }
 
 router_audit_event = |{ id, role, router_turn_kind, content, source_chat_event_id, worker_outcome_event_id, created_at }| {

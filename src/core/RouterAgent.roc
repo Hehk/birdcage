@@ -11,7 +11,10 @@ RouterAgent := [].{
 	load! : Storage => Try(App.Opening, Str)
 	load! = |storage| {
 		routes = storage.pending_routes!().map_err(Storage.error_message)?
-		{ id, role, content, .. } = routes.first().map_err(|_| "No pending route")?
+		({ id, role, content, .. }, rest) = match routes {
+			[] => return Err("No pending route")
+			[first, .. as remaining] => (first, remaining)
+		}
 		log = storage.router_log!(id).map_err(Storage.error_message)?
 		recent_chat = storage.recent_chat!(id).map_err(Storage.error_message)?
 		message = { role, content }
@@ -25,12 +28,15 @@ RouterAgent := [].{
 		)?
 		# A source with its own log is an interrupted route, not a follow-up.
 		var $inbox = []
-		for row in routes {
-			if row.id != id and row.entries == 0 {
+		var $follow_up = None
+		for row in rest {
+			if row.has_log == 0 {
 				$inbox = $inbox.append({ id: row.id, role: row.role, content: row.content })
+			} else {
+				$follow_up = MoreRoutes
 			}
 		}
-		Ok({ id, conversation, inbox: $inbox, more: routes.len() > $inbox.len() + 1 })
+		Ok({ id, conversation, inbox: $inbox, follow_up: $follow_up })
 	}
 
 	commit! : Storage, I64, AgentSession.Write => Try(AgentSession.Ack, Storage.Error)
