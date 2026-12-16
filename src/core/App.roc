@@ -183,15 +183,17 @@ expect {
 
 expect {
 	(initial, _) = App.init([])
-	conversation = Conversation.init(Router, []).apply([Answer("done")]) ?? {
-		crash "invalid answer"
+	conversation = Conversation.init(Router, [])
+	(running, _) = App.update(initial, Loaded("router", { id: 7, conversation, inbox: [], follow_up: None }))
+	router = running.sessions.get("router") ?? {
+		crash "missing router"
 	}
-	(opened, finish) = App.update(initial, Loaded("router", { id: 7, conversation, inbox: [], follow_up: None }))
+	(opened, finish) = App.update(running, SessionAction("router", ModelReplied(router.request, Ok([Text("done")]))))
 	(closed, next) = App.update(opened, SessionAction("router", Committed(FinishSaved)))
 	(stopped, errors) = App.update(opened, Interrupted("router", "disk full"))
 	chat = { to: "router", content: "again", via: Chat }
 	(_, retry) = App.update(stopped, DeliveryFinished(chat, Ok({ id: 8, role: "user", content: "again" })))
 	(_, rejected) = App.update(stopped, DeliveryFinished(chat, Err("busy")))
-	finish == [Commit("router", 7, Finish("done"))] and closed == initial and next == [] and
+	finish == [Commit("router", 7, Finish({ reasoning: [], text: "done" }))] and closed == initial and next == [] and
 		stopped == initial and errors == [Report("router", "disk full")] and retry == [Load("router")] and rejected == [Report("router", "busy")]
 }

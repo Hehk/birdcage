@@ -29,8 +29,8 @@ AgentIO := [].{
 			storage.finish_call!(session, turn, call, output)?
 			Ok(ResultSaved)
 		}
-		Finish(text) => {
-			storage.finish_turn!(session, turn, Ok(text))?
+		Finish(answer) => {
+			storage.finish_turn!(session, turn, Ok(answer))?
 			Ok(FinishSaved)
 		}
 		Fail(detail) => {

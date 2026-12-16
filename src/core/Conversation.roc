@@ -6,21 +6,21 @@ Conversation := {
 	input : List(OpenAI.InputItem),
 	calls : List(Storage.PendingCall),
 	round : U64,
-	answer : [Pending, Answer(Str)],
 }.{
-	Block : List(Storage.BlockItem)
+	Block : List(OpenAI.Reply)
 
 	is_eq : Conversation, Conversation -> Bool
-	is_eq = |a, b| a.agent == b.agent and a.input == b.input and a.calls == b.calls and a.round == b.round and a.answer == b.answer
+	is_eq = |a, b| a.agent == b.agent and a.input == b.input and a.calls == b.calls and a.round == b.round
 
 	init : [Router, Worker], List(Storage.Message) -> Conversation
-	init = |agent, messages| Conversation.{ agent, input: messages.map(OpenAI.message_item), calls: [], round: 0, answer: Pending }
+	init = |agent, messages| Conversation.{ agent, input: messages.map(OpenAI.message_item), calls: [], round: 0 }
 
-	block : Try(List(OpenAI.Reply), Str) -> Try(Block, Str)
+	block : Try(Block, Str) -> Try([Tools(Block), Answer(Storage.Answer)], Str)
 	block = |response| {
 		replies = response?
 		var $ids = []
-		var $has_text = False
+		var $text = []
+		var $reasoning = []
 		for reply in replies {
 			match reply {
 				ToolCall(call) => {
@@ -29,29 +29,18 @@ Conversation := {
 					}
 					$ids = $ids.append(call.call_id)
 				}
-				Text(_) => {
-					$has_text = True
+				Text(part) => {
+					$text = $text.append(part)
 				}
-				Reasoning(_) => {}
+				Reasoning(item) => {
+					$reasoning = $reasoning.append(item)
+				}
 			}
 		}
-		terminal = $ids.is_empty()
-		items = replies.map(
-			|reply| match reply {
-				Text(content) => if terminal {
-					Answer(content)
-				} else {
-					Assistant(content)
-				}
-				Reasoning(item) => Reasoning(item)
-				ToolCall(call) => Call(call)
-			},
-		)
-		# A response with no text still needs a terminal event for recovery.
-		if terminal and !$has_text {
-			Ok(items.append(Answer("")))
+		if $ids.is_empty() {
+			Ok(Answer({ reasoning: $reasoning, text: Str.join_with($text, "") }))
 		} else {
-			Ok(items)
+			Ok(Tools(replies))
 		}
 	}
 
@@ -61,10 +50,9 @@ Conversation := {
 		var $events = []
 		for item in proposal {
 			event = match item {
-				Assistant(text) => Assistant(text)
-				Answer(text) => Answer(text)
+				Text(text) => Assistant(text)
 				Reasoning(reasoning) => Reasoning(reasoning)
-				Call(call) => match $remaining {
+				ToolCall(call) => match $remaining {
 					[] => return Err("Missing committed tool call ID")
 					[id, .. as rest] => {
 						$remaining = rest
@@ -91,17 +79,10 @@ Conversation := {
 						Router => Json.to_str({ message: message })
 						Worker => message.content
 					}
-					{ ..prior, input: prior.input.append(OpenAI.message_item({ role: "user", content })), answer: Pending }
+					{ ..prior, input: prior.input.append(OpenAI.message_item({ role: "user", content })) }
 				}
 				Reasoning(item) => { ..prior, input: prior.input.append(OpenAI.replay_item(Reasoning(item))) }
-				Assistant(text) => { ..prior, input: prior.input.append(OpenAI.replay_item(Text(text))), answer: Pending }
-				Answer(text) => {
-					input = prior.input.append(OpenAI.replay_item(Text(text)))
-					match prior.answer {
-						Answer(prefix) => { ..prior, input, answer: Answer(prefix.concat(text)) }
-						Pending => { ..prior, input, answer: Answer(text), round: prior.round + 1 }
-					}
-				}
+				Assistant(text) => { ..prior, input: prior.input.append(OpenAI.replay_item(Text(text))) }
 				Call(event_id, call) => {
 					..prior,
 					calls: prior.calls.append({ name: call.name, call_id: call.call_id, arguments: call.arguments, event_id }),
@@ -112,7 +93,6 @@ Conversation := {
 						prior.round
 					},
 				}
-				Finished(_) => return Err("Cannot resume a finished turn")
 				ToolResult({ call_event_id, output }) => match prior.calls {
 					[call, .. as rest] if call.event_id == call_event_id => { ..prior, calls: rest, input: prior.input.append(OpenAI.tool_output(call.call_id, output)) }
 					_ => return Err("Tool result without its pending call")

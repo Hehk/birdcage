@@ -114,7 +114,7 @@ exit_status! = |result| match result {
 serve! : () => Try({}, Str)
 serve! = || {
 	Config.{ listen: address, token, openai_api_key, sessions_directory } = Config.load!()?
-	storage = Core.open_storage!(sessions_directory, Latest)?
+	storage = Core.open_storage!(sessions_directory)?
 	pending = Core.pending_sessions!(storage)?
 	listener = HttpServer.bind!(address).map_err(|error| "Web server: ${Str.inspect(error)}")?
 	inbox : Core.Inbox

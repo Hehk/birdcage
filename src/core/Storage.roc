@@ -47,6 +47,9 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 	router_session_id : Str
 	router_session_id = "router"
 
+	ensure_router! : Storage => Try({}, Error)
+	ensure_router! = |Storage.{ db, .. }| Database.optional!(db, Queries.create_session({ id: router_session_id })).map_ok(|_| {})
+
 	Incoming : { id : I64, role : Str, content : Str }
 
 	append_user_message! : Storage, Str => Try(I64, Error)
@@ -124,12 +127,12 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 
 	ToolCall : OpenAI.ToolCall
 	PendingCall : { name : Str, call_id : Str, arguments : Str, event_id : I64 }
-	BlockItem : [Assistant(Str), Answer(Str), Reasoning(OpenAI.ReasoningItem), Call(ToolCall)]
-	TurnEvent : [Message(Message), Assistant(Str), Answer(Str), Reasoning(OpenAI.ReasoningItem), Call(I64, ToolCall), ToolResult({ call_event_id : I64, output : Str }), Finished(Str)]
+	Answer : { reasoning : List(OpenAI.ReasoningItem), text : Str }
+	TurnEvent : [Message(Message), Assistant(Str), Reasoning(OpenAI.ReasoningItem), Call(I64, ToolCall), ToolResult({ call_event_id : I64, output : Str })]
 
 	turn_events! : Storage, I64 => Try(List(TurnEvent), Error)
 	turn_events! = |Storage.{ db, .. }, turn| {
-		rows = Database.many!(db, Queries.turn_events({ turn: turn }))?
+		rows = Database.many!(db, Queries.turn_events({ turn: Some(turn) }))?
 		var $events = []
 		for row in rows {
 			$events = $events.append(turn_event(row)?)
@@ -137,17 +140,16 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 		Ok($events)
 	}
 
-	accept_block! : Storage, Str, I64, List(BlockItem) => Try(List(I64), Error)
+	accept_block! : Storage, Str, I64, List(OpenAI.Reply) => Try(List(I64), Error)
 	accept_block! = |Storage.{ db, .. }, session, turn, items| transaction!(
 		db,
 		|| {
 			var $queue = []
 			for item in items {
 				match item {
-					Assistant(text) => append_text!(db, session, turn, "assistant", text)?
-					Answer(text) => append_text!(db, session, turn, "answer", text)?
+					Text(text) => append_text!(db, session, turn, "assistant", text)?
 					Reasoning(reasoning) => append_text!(db, session, turn, "reasoning", Json.to_str(reasoning))?
-					Call(call) => {
+					ToolCall(call) => {
 						parent = turn_tail!(db, turn)?
 						query = Queries.insert_call({
 							session,
@@ -209,24 +211,24 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 	save_initial_metadata! : Storage, Str, Str, Str => Try({}, Error)
 	save_initial_metadata! = |Storage.{ db, .. }, session, title, summary| transaction!(db, || Database.execute!(db, Queries.save_initial_metadata({ session, title, summary })))
 
-	finish_turn! : Storage, Str, I64, Try(Str, Str) => Try({}, Error)
+	finish_turn! : Storage, Str, I64, Try(Answer, Str) => Try({}, Error)
 	finish_turn! = |Storage.{ db, .. }, session, turn, outcome| transaction!(
 		db,
 		|| {
 			if Database.optional!(db, Queries.finished_turn({ turn: Some(turn) }))? != None {
 				return Ok({})
 			}
-			answer = match outcome {
-				Ok(text) => {
-					if session != router_session_id and !text.is_empty() {
-						append_text!(db, session, turn, "assistant", text)?
+			(kind, content) = match outcome {
+				Ok({ reasoning, text }) => {
+					for item in reasoning {
+						append_text!(db, session, turn, "reasoning", Json.to_str(item))?
 					}
-					text
+					("turn_succeeded", text)
 				}
-				Err(detail) => detail
+				Err(detail) => ("turn_failed", detail)
 			}
 			parent = turn_tail!(db, turn)?
-			_ = Database.one!(db, Queries.finish_turn({ turn, answer: Some(answer), parent: Some(parent) }))?
+			_ = Database.one!(db, Queries.finish_turn({ session, turn, kind, content: Some(content), parent: Some(parent) }))?
 			Ok({})
 		},
 	)
@@ -237,10 +239,10 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 		rows = Database.many!(db, Queries.prior_messages({ session, turn }))?
 		var $messages = []
 		for row in rows {
-			role = if row.kind == "assistant" {
-				"assistant"
-			} else {
+			role = if row.kind == "message_received" {
 				"user"
+			} else {
+				"assistant"
 			}
 			content = required(row.content, row.event_id, "content")?
 			$messages = $messages.append({ role, content })
@@ -327,8 +329,6 @@ router_source! = |db, turn| Database.one!(db, Queries.router_source({ turn: turn
 turn_event = |{ event_id, kind, message_role, content, tool, call_id, arguments, tool_call_event_id }| match kind {
 	"message_received" => Ok(Message({ role: required(message_role, event_id, "message role")?, content: required(content, event_id, "content")? }))
 	"assistant" => Ok(Assistant(required(content, event_id, "content")?))
-	"answer" => Ok(Answer(required(content, event_id, "content")?))
-	"turn_finished" => Ok(Finished(required(content, event_id, "content")?))
 	"reasoning" => {
 		json = required(content, event_id, "content")?
 		item : OpenAI.ReasoningItem

@@ -1,10 +1,10 @@
 -- name: create_session :one
 INSERT INTO session_events (session_id, kind, content, created_at)
 SELECT sqlc.arg(id), 'session_state',
-       json_object('kind', 'worker', 'title', NULL, 'auto_title', '', 'summary', '',
-                   'created_at', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
-                   'updated_at', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), 'deleted_at', NULL),
-       strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+       json_object('kind', CASE sqlc.arg(id) WHEN 'router' THEN 'router' ELSE 'worker' END,
+                   'title', CASE sqlc.arg(id) WHEN 'router' THEN 'Router' END,
+                   'auto_title', '', 'summary', '', 'created_at', stamp, 'updated_at', stamp, 'deleted_at', NULL), stamp
+FROM (SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now') AS stamp)
 WHERE NOT EXISTS (SELECT 1 FROM sessions WHERE id = sqlc.arg(id))
 RETURNING event_id;
 

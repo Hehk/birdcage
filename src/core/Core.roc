@@ -5,8 +5,20 @@ import Session
 import Storage
 
 Core := [].{
-	open_storage! : Str, Migrations.Target => Try(Storage, Str)
-	open_storage! = |sessions_directory, target| Session.open_storage!(sessions_directory, target).map_err(
+	open_storage! : Str => Try(Storage, Str)
+	open_storage! = |directory| {
+		storage = open_database!(directory, Latest)?
+		match storage.ensure_router!() {
+			Ok({}) => Ok(storage)
+			Err(error) => {
+				_ = storage.close!()
+				Err(Storage.error_message(error))
+			}
+		}
+	}
+
+	open_database! : Str, Migrations.Target => Try(Storage, Str)
+	open_database! = |sessions_directory, target| Session.open_storage!(sessions_directory, target).map_err(
 		|error| match error {
 			CreateStorageDirectoryFailed(io) => "Could not create session storage directory: ${Str.inspect(io)}"
 			LockStorageFailed({ directory, error: AlreadyLocked }) => "Another Birdcage server owns the state directory: ${directory}"
@@ -16,7 +28,7 @@ Core := [].{
 	)
 
 	migrate! = |directory, target| {
-		storage = open_storage!(directory, target)?
+		storage = open_database!(directory, target)?
 		storage.close!().map_err(Storage.error_message)
 	}
 

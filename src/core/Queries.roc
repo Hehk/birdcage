@@ -119,10 +119,10 @@ Queries := [].{
 			\\WITH recent AS (
 			\\    SELECT event_id, kind, content FROM session_events
 			\\    WHERE session_id = 'router' AND event_id < ?1
-			\\      AND (kind IN ('user', 'turn_finished') OR message_role = 'user')
+			\\      AND (kind IN ('user', 'turn_succeeded', 'turn_failed') OR message_role = 'user')
 			\\    ORDER BY event_id DESC LIMIT 20
 			\\)
-			\\SELECT CAST(CASE kind WHEN 'turn_finished' THEN 'assistant' ELSE 'user' END AS TEXT) AS role,
+			\\SELECT CAST(CASE kind WHEN 'turn_succeeded' THEN 'assistant' WHEN 'turn_failed' THEN 'error' ELSE 'user' END AS TEXT) AS role,
 			\\       substr(content, 1, 2000) AS content
 			\\FROM recent ORDER BY event_id
 		{
@@ -267,12 +267,8 @@ Queries := [].{
 			\\)
 			\\SELECT t.event_id AS turn_id, e.kind, substr(e.content, 1, 1600) AS content
 			\\FROM turns AS t JOIN turn_items AS e ON e.turn_id = t.event_id
-			\\WHERE e.session_id = ?1 AND e.kind IN ('message_received', 'assistant', 'turn_finished')
+			\\WHERE e.session_id = ?1 AND e.kind IN ('message_received', 'assistant', 'turn_succeeded', 'turn_failed')
 			\\  AND e.content IS NOT NULL
-			\\  AND NOT (e.kind = 'turn_finished' AND EXISTS (
-			\\      SELECT 1 FROM session_events AS parent
-			\\      WHERE parent.event_id = e.parent_id AND parent.kind = 'assistant' AND parent.content = e.content
-			\\  ))
 			\\ORDER BY t.event_id, e.position LIMIT 100
 		{
 			sql,
@@ -299,7 +295,7 @@ Queries := [].{
 			\\        OR instr(lower(s.summary), lower(?1))
 			\\        OR EXISTS (
 			\\            SELECT 1 FROM session_events AS e
-			\\            WHERE e.session_id = s.id AND e.kind IN ('message_received', 'assistant', 'turn_finished')
+			\\            WHERE e.session_id = s.id AND e.kind IN ('message_received', 'assistant', 'turn_succeeded', 'turn_failed')
 			\\              AND instr(lower(e.content), lower(?1))
 			\\        )
 			\\    )
@@ -314,7 +310,7 @@ Queries := [].{
 			\\    SELECT min(event_id) FROM session_events WHERE session_id = c.id AND kind = 'message_received'
 			\\)
 			\\LEFT JOIN excerpts AS outcome ON outcome.event_id = coalesce(
-			\\    (SELECT max(event_id) FROM session_events WHERE session_id = c.id AND kind = 'turn_finished'),
+			\\    (SELECT max(event_id) FROM session_events WHERE session_id = c.id AND kind IN ('turn_succeeded', 'turn_failed')),
 			\\    (SELECT max(event_id) FROM session_events WHERE session_id = c.id AND kind = 'assistant')
 			\\)
 			\\LEFT JOIN excerpts AS active ON active.event_id = (
@@ -357,10 +353,10 @@ Queries := [].{
 		sql =
 			\\INSERT INTO session_events (session_id, kind, content, created_at)
 			\\SELECT ?1, 'session_state',
-			\\       json_object('kind', 'worker', 'title', NULL, 'auto_title', '', 'summary', '',
-			\\                   'created_at', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
-			\\                   'updated_at', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), 'deleted_at', NULL),
-			\\       strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+			\\       json_object('kind', CASE ?1 WHEN 'router' THEN 'router' ELSE 'worker' END,
+			\\                   'title', CASE ?1 WHEN 'router' THEN 'Router' END,
+			\\                   'auto_title', '', 'summary', '', 'created_at', stamp, 'updated_at', stamp, 'deleted_at', NULL), stamp
+			\\FROM (SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now') AS stamp)
 			\\WHERE NOT EXISTS (SELECT 1 FROM sessions WHERE id = ?1)
 			\\RETURNING event_id
 		{
@@ -575,23 +571,20 @@ Queries := [].{
 		}
 	}
 
-	turn_events : { turn : I64 } -> Query([Many], { event_id : I64, kind : Str, message_role : Option(Str), content : Option(Str), tool : Option(Str), call_id : Option(Str), arguments : Option(Str), tool_call_event_id : Option(I64) })
+	turn_events : { turn : Option(I64) } -> Query([Many], { event_id : I64, kind : Str, message_role : Option(Str), content : Option(Str), tool : Option(Str), call_id : Option(Str), arguments : Option(Str), tool_call_event_id : Option(I64) })
 	turn_events = |args| {
 		sql =
-			\\WITH RECURSIVE chain(id, depth) AS (
-			\\    SELECT o.input_id, 0 FROM turn_openings o WHERE o.turn_id = ?1
-			\\    UNION ALL
-			\\    SELECT e.event_id, c.depth + 1 FROM chain AS c
-			\\    CROSS JOIN turn_items AS e ON e.parent_id = c.id
-			\\    WHERE e.turn_id = ?1
-			\\)
-			\\SELECT e.event_id, e.kind, e.message_role, e.content, e.tool, e.call_id, e.arguments, e.tool_call_event_id
-			\\FROM chain AS c CROSS JOIN session_events AS e ON e.event_id = c.id
-			\\WHERE c.depth > 0
-			\\ORDER BY c.depth, e.event_id
+			\\SELECT event_id, kind, message_role, content, tool, call_id, arguments, tool_call_event_id
+			\\FROM turn_items WHERE turn_id = ?1 AND parent_id != turn_id
+			\\ORDER BY position
 		{
 			sql,
-			params: [Integer(args.turn)],
+			params: [
+				match args.turn {
+					None => Null
+					Some(v) => Integer(v)
+				},
+			],
 			mode: Many,
 			parse: |row| match row {
 				[Integer(v0), Text(v1), v2, v3, v4, v5, v6, v7] => Ok({
@@ -638,8 +631,7 @@ Queries := [].{
 		sql =
 			\\SELECT e.event_id FROM turn_items AS e JOIN open_turns t ON t.turn_id = e.turn_id
 			\\WHERE e.turn_id = ?1
-			\\  AND NOT EXISTS (SELECT 1 FROM session_events AS child WHERE child.parent_id = e.event_id)
-			\\ORDER BY e.event_id DESC LIMIT 1
+			\\ORDER BY e.position DESC LIMIT 1
 		{
 			sql,
 			params: [
@@ -770,7 +762,7 @@ Queries := [].{
 	finished_turn : { turn : Option(I64) } -> Query([One], { event_id : I64 })
 	finished_turn = |args| {
 		sql =
-			\\SELECT event_id FROM session_events WHERE turn_id = ?1 AND kind = 'turn_finished'
+			\\SELECT event_id FROM session_events WHERE turn_id = ?1 AND kind IN ('turn_succeeded', 'turn_failed')
 		{
 			sql,
 			params: [
@@ -787,18 +779,19 @@ Queries := [].{
 		}
 	}
 
-	finish_turn : { answer : Option(Str), parent : Option(I64), turn : I64 } -> Query([One], { event_id : I64 })
+	finish_turn : { kind : Str, content : Option(Str), parent : Option(I64), turn : I64, session : Str } -> Query([One], { event_id : I64 })
 	finish_turn = |args| {
 		sql =
 			\\INSERT INTO session_events (session_id, kind, turn_id, content, parent_id, source_event_id, created_at)
-			\\SELECT o.session_id, 'turn_finished', o.turn_id, ?1, ?2, o.input_id,
+			\\SELECT o.session_id, ?1, o.turn_id, ?2, ?3, o.input_id,
 			\\       strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-			\\FROM turn_openings o WHERE o.turn_id = ?3
+			\\FROM turn_openings o WHERE o.turn_id = ?4 AND o.session_id = ?5
 			\\RETURNING event_id
 		{
 			sql,
 			params: [
-				match args.answer {
+				Text(args.kind),
+				match args.content {
 					None => Null
 					Some(v) => Text(v)
 				},
@@ -807,6 +800,7 @@ Queries := [].{
 					Some(v) => Integer(v)
 				},
 				Integer(args.turn),
+				Text(args.session),
 			],
 			mode: One,
 			parse: |row| match row {
@@ -821,7 +815,7 @@ Queries := [].{
 		sql =
 			\\SELECT event_id, kind, content FROM turn_items
 			\\WHERE session_id = ?1 AND turn_id < CAST(?2 AS INTEGER)
-			\\  AND kind IN ('assistant', 'message_received')
+			\\  AND (kind IN ('assistant', 'message_received') OR (kind = 'turn_succeeded' AND content != ''))
 			\\ORDER BY position
 		{
 			sql,

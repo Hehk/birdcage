@@ -6,12 +6,8 @@ WITH turns AS (
 )
 SELECT t.event_id AS turn_id, e.kind, substr(e.content, 1, 1600) AS content
 FROM turns AS t JOIN turn_items AS e ON e.turn_id = t.event_id
-WHERE e.session_id = sqlc.arg(session) AND e.kind IN ('message_received', 'assistant', 'turn_finished')
+WHERE e.session_id = sqlc.arg(session) AND e.kind IN ('message_received', 'assistant', 'turn_succeeded', 'turn_failed')
   AND e.content IS NOT NULL
-  AND NOT (e.kind = 'turn_finished' AND EXISTS (
-      SELECT 1 FROM session_events AS parent
-      WHERE parent.event_id = e.parent_id AND parent.kind = 'assistant' AND parent.content = e.content
-  ))
 ORDER BY t.event_id, e.position LIMIT 100;
 
 -- name: routing_candidates :many
@@ -26,7 +22,7 @@ WITH candidates AS (
         OR instr(lower(s.summary), lower(sqlc.arg(term)))
         OR EXISTS (
             SELECT 1 FROM session_events AS e
-            WHERE e.session_id = s.id AND e.kind IN ('message_received', 'assistant', 'turn_finished')
+            WHERE e.session_id = s.id AND e.kind IN ('message_received', 'assistant', 'turn_succeeded', 'turn_failed')
               AND instr(lower(e.content), lower(sqlc.arg(term)))
         )
     )
@@ -41,7 +37,7 @@ LEFT JOIN excerpts AS first ON first.event_id = (
     SELECT min(event_id) FROM session_events WHERE session_id = c.id AND kind = 'message_received'
 )
 LEFT JOIN excerpts AS outcome ON outcome.event_id = coalesce(
-    (SELECT max(event_id) FROM session_events WHERE session_id = c.id AND kind = 'turn_finished'),
+    (SELECT max(event_id) FROM session_events WHERE session_id = c.id AND kind IN ('turn_succeeded', 'turn_failed')),
     (SELECT max(event_id) FROM session_events WHERE session_id = c.id AND kind = 'assistant')
 )
 LEFT JOIN excerpts AS active ON active.event_id = (

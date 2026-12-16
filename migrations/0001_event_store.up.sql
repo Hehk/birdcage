@@ -20,7 +20,7 @@ CREATE TABLE session_events (
     session_id TEXT NOT NULL REFERENCES sessions(id),
     kind TEXT NOT NULL CHECK (kind IN (
         'session_state', 'user', 'message_received', 'turn_started', 'input_attached',
-        'assistant', 'answer', 'reasoning', 'tool_call', 'tool_result', 'turn_finished'
+        'assistant', 'reasoning', 'tool_call', 'tool_result', 'turn_succeeded', 'turn_failed'
     )),
     message_role TEXT CHECK (message_role IN ('user', 'worker')),
     content TEXT,
@@ -63,12 +63,6 @@ BEGIN
         summary = excluded.summary, updated_at = excluded.updated_at, deleted_at = excluded.deleted_at;
 END;
 
-INSERT INTO session_events (session_id, kind, content, created_at)
-SELECT 'router', 'session_state',
-       json_object('kind', 'router', 'title', 'Router', 'auto_title', '', 'summary', '',
-                   'created_at', stamp, 'updated_at', stamp, 'deleted_at', NULL), stamp
-FROM (SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now') AS stamp);
-
 CREATE VIEW session_snapshots AS
 SELECT s.*, json_object('kind', kind, 'title', title, 'auto_title', auto_title,
        'summary', summary, 'created_at', created_at, 'updated_at', updated_at,
@@ -80,10 +74,9 @@ CREATE INDEX activity_order ON session_events(session_id, event_id)
     WHERE kind NOT IN ('input_attached', 'session_state');
 CREATE INDEX inbox ON session_events(session_id, event_id) WHERE kind = 'message_received';
 CREATE INDEX turn_starts ON session_events(session_id, event_id) WHERE kind = 'turn_started';
-CREATE INDEX event_parent ON session_events(parent_id) WHERE parent_id IS NOT NULL;
 CREATE INDEX turn_events ON session_events(turn_id) WHERE turn_id IS NOT NULL;
 CREATE UNIQUE INDEX tool_result ON session_events(tool_call_event_id) WHERE kind = 'tool_result';
-CREATE UNIQUE INDEX terminal_event ON session_events(turn_id) WHERE kind = 'turn_finished';
+CREATE UNIQUE INDEX terminal_event ON session_events(turn_id) WHERE kind IN ('turn_succeeded', 'turn_failed');
 CREATE UNIQUE INDEX one_attachment_per_input ON session_events(source_event_id) WHERE kind = 'input_attached';
 CREATE UNIQUE INDEX turn_opening ON session_events(turn_id) WHERE kind = 'input_attached' AND parent_id = turn_id;
 
@@ -100,7 +93,7 @@ CREATE VIEW open_turns AS
 SELECT started.session_id, started.event_id AS turn_id
 FROM session_events started WHERE started.kind = 'turn_started' AND NOT EXISTS (
     SELECT 1 FROM session_events finished
-    WHERE finished.kind = 'turn_finished' AND finished.turn_id = started.event_id
+    WHERE finished.kind IN ('turn_succeeded', 'turn_failed') AND finished.turn_id = started.event_id
 );
 
 CREATE VIEW turn_openings AS
@@ -114,7 +107,7 @@ WHERE a.kind = 'input_attached' AND a.parent_id = a.turn_id
 -- The attachment supplies the position in the turn, the message keeps its identity.
 CREATE VIEW turn_items AS
 SELECT step.event_id AS position, step.session_id, step.turn_id, step.parent_id,
-       e.event_id, e.kind, e.message_role, e.content
+       e.event_id, e.kind, e.message_role, e.content, e.tool, e.call_id, e.arguments, e.tool_call_event_id
 FROM session_events step JOIN session_events e ON e.event_id =
     CASE WHEN step.kind = 'input_attached' THEN step.source_event_id ELSE step.event_id END
 WHERE step.turn_id IS NOT NULL;

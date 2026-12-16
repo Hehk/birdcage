@@ -11,9 +11,9 @@ SELECT input_id FROM turn_openings WHERE session_id = 'router' AND turn_id = sql
 WITH recent AS (
     SELECT event_id, kind, content FROM session_events
     WHERE session_id = 'router' AND event_id < sqlc.arg(before_id)
-      AND (kind IN ('user', 'turn_finished') OR message_role = 'user')
+      AND (kind IN ('user', 'turn_succeeded', 'turn_failed') OR message_role = 'user')
     ORDER BY event_id DESC LIMIT 20
 )
-SELECT CAST(CASE kind WHEN 'turn_finished' THEN 'assistant' ELSE 'user' END AS TEXT) AS role,
+SELECT CAST(CASE kind WHEN 'turn_succeeded' THEN 'assistant' WHEN 'turn_failed' THEN 'error' ELSE 'user' END AS TEXT) AS role,
        substr(content, 1, 2000) AS content
 FROM recent ORDER BY event_id;
