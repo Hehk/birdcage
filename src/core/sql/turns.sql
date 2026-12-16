@@ -1,11 +1,5 @@
--- name: interrupted_turns :many
-SELECT session_id, turn_id FROM open_worker_turns ORDER BY turn_id;
-
--- name: opening_for_turn :one
-SELECT content FROM worker_session_events
-WHERE session_id = sqlc.arg(session) AND kind = 'message_received'
-  AND turn_id = sqlc.arg(turn) AND parent_id = sqlc.arg(turn)
-ORDER BY event_id LIMIT 1;
+-- name: interrupted_turn :one
+SELECT turn_id FROM open_worker_turns WHERE session_id = sqlc.arg(session);
 
 -- name: turn_events :many
 -- An input may arrive before the tool result it follows. Replay by parent, not insertion time.

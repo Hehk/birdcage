@@ -9,6 +9,7 @@ comptime {
     _ = @import("process.zig");
     _ = @import("http.zig");
     _ = @import("listener.zig");
+    _ = @import("mailbox.zig");
     _ = @import("wasm.zig");
     _ = @import("sandbox.zig");
 }

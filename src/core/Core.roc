@@ -1,10 +1,8 @@
-import pf.Task
-import pf.Stderr
+import App
+import AppRuntime
 import Migrations
-import RouterAgent
 import Session
 import Storage
-import WorkerAgent
 
 Core := [].{
 	open_storage! : Str, Migrations.Target => Try(Storage, Str)
@@ -59,55 +57,11 @@ Core := [].{
 		storage.delete_session!(id).map_err(session_error)
 	}
 
-	submit_message! : Storage, Str => Try(I64, Str)
-	submit_message! = |storage, message| storage.append_user_message!(message).map_err(|error| "Could not save message: ${Storage.error_message(error)}")
-
-	submit_session_message! : Storage, Str, Str => Try(I64, [UnknownSession, SubmitFailed(Str)])
-	submit_session_message! = |storage, id, message| {
-		if !Session.is_session_id(id) {
-			return Err(UnknownSession)
-		}
-		storage.append_session_message!(id, message).map_err(
-			|error| match error {
-				NotFound => UnknownSession
-				_ => SubmitFailed(Storage.error_message(error))
-			},
-		)
-	}
-
-	recover_interrupted_turns! : Storage, Str => Try({}, Str)
-	recover_interrupted_turns! = |storage, openai_api_key| {
-		turns = storage.interrupted_turns!().map_err(|error| "Could not inspect interrupted turns: ${Storage.error_message(error)}")?
-		for { session_id, turn_id } in turns {
-			instruction = storage.opening_for_turn!(session_id, turn_id).map_err(Storage.error_message)?
-			WorkerAgent.resume!(storage, session_id, { turn_id, text: instruction }, worker_effects(storage, openai_api_key, session_id))?
-		}
-		Ok({})
-	}
-
-	recoverable_sources! = |storage| storage.recoverable_sources!().map_err(Storage.error_message)
-
-	process_message! : Storage, Str, I64 => {}
-	process_message! = |storage, key, id| Task.exclusive!(
-		"router-${id.to_str()}",
-		|| match route!(storage, key, id) {
-			Ok({}) => {}
-			Err(detail) => Stderr.line!("Message ${id.to_str()}: ${detail}")
-		},
-	)
-}
-
-worker_effects : Storage, Str, Str -> WorkerAgent.Effects
-worker_effects = |storage, key, session| WorkerAgent.live(storage, key, session, |id| Task.run!(|| Core.process_message!(storage, key, id)).map_err(Str.inspect))
-
-route! : Storage, Str, I64 => Try({}, Str)
-route! = |storage, openai_api_key, id| {
-	wake! = |session| WorkerAgent.wake!(storage, session, worker_effects(storage, openai_api_key, session))
-	# Direct submissions and inputs left queued on restart have no new router tool call.
-	for input in storage.source_inputs!(id).map_err(Storage.error_message)? {
-		wake!(input.session_id)?
-	}
-	RouterAgent.run!(storage, id, wake!, RouterAgent.live(openai_api_key))
+	Submission : App.Submission
+	Inbox : AppRuntime.Inbox
+	submit! = AppRuntime.submit!
+	pending_sessions! = |storage| storage.pending_sessions!().map_err(Storage.error_message)
+	run! = AppRuntime.run!
 }
 
 session_error : Storage.Error -> Core.SessionError

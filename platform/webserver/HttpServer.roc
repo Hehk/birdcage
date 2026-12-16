@@ -4,10 +4,7 @@ HttpServer := [].{
 	Method : HttpListener.Method
 	Request : HttpListener.Request
 	Response : HttpListener.Response
-	Handler : Request => Response
-
-	listen! : Str, Handler => Try({}, HttpListener.ListenError)
-	listen! = |address, handler!| HttpListener.listen!(address, Box.box(handler!))
+	bind! = HttpListener.bind!
 
 	text : Str -> Response
 	text = |body| plain(200, body)

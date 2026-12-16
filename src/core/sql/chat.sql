@@ -32,23 +32,16 @@ VALUES ('assistant', sqlc.arg(reply), sqlc.arg(source), 'turn_finished', strftim
 -- name: mark_routed :exec
 UPDATE chat_events SET routed = 1 WHERE id = sqlc.arg(source);
 
--- name: recoverable_sources :many
-SELECT id FROM chat_events WHERE role IN ('user', 'worker') AND routed = 0
-UNION
-SELECT source_chat_event_id FROM worker_session_events
-WHERE kind = 'message_received' AND parent_id IS NULL AND turn_id IS NULL
-  AND source_chat_event_id IS NOT NULL
-ORDER BY 1;
+-- name: pending_routes :many
+SELECT c.id, c.role, c.content, CAST(EXISTS (
+    SELECT 1 FROM chat_events e WHERE e.source_chat_event_id = c.id AND e.role = 'model'
+) AS INTEGER) AS has_log
+FROM chat_events c WHERE c.role IN ('user', 'worker') AND c.routed = 0 ORDER BY c.id;
 
--- name: source_inputs :many
-SELECT session_id FROM worker_session_events
-WHERE kind = 'message_received' AND parent_id IS NULL AND turn_id IS NULL
-  AND source_chat_event_id = sqlc.arg(source)
-ORDER BY event_id;
-
--- name: unrouted_content :one
-SELECT role, content FROM chat_events
-WHERE role IN ('user', 'worker') AND routed = 0 AND id = sqlc.arg(source);
+-- name: attach_router_message :exec
+UPDATE chat_events SET routed = 1, source_chat_event_id = sqlc.arg(source),
+    router_turn_kind = CASE WHEN role = 'user' THEN 'message_received' ELSE router_turn_kind END
+WHERE id = sqlc.arg(message_id);
 
 -- name: recent_chat :many
 WITH recent AS (

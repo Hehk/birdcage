@@ -3,18 +3,18 @@ import pf.File
 import pf.Hash
 import pf.Process
 import pf.Sandbox
-import pf.Stderr
 import pf.Wasm
 import "../../platform/repl/router/main.roc" as router_main : Str
 import "../../platform/repl/router/Tools.roc" as router_tools : Str
 import "../../platform/repl/worker/main.roc" as worker_main : Str
 import "../../platform/repl/worker/Tools.roc" as worker_tools : Str
 import wire.ToolRequest
+import AgentSession
 import Session
 import Storage
 import Uuid
 
-Repl := { agent : [Worker(Str, (I64 => Try({}, Str))), Router(I64, (Str => Try({}, Str)))], storage : Storage }.{
+Repl := { agent : [Worker(Str), Router], storage : Storage, send : (AgentSession.Send => Try(Str, Str)) }.{
 	Outcome : Try(Str, Str)
 	RunError : [CompilationFailure(Str), RunFailure(Str)]
 	Agent : [Router, Worker]
@@ -39,12 +39,8 @@ Repl := { agent : [Worker(Str, (I64 => Try({}, Str))), Router(I64, (Str => Try({
 
 	dispatch! : Repl, ToolRequest.Request => Try(Str, Str)
 	dispatch! = |runtime, request| {
-		Repl.{ storage, agent } = runtime
+		Repl.{ storage, agent, send: send! } = runtime
 		workspace = session_paths(runtime).workspace
-		router = match agent {
-			Router(source, wake!) => Ok((source, wake!))
-			Worker(_, _) => Err("Missing router source message")
-		}
 		match request {
 			Read({ path }) => File.read_beneath!(workspace, path, 16384).map_err(read_error)
 			Write({ path, content }) => {
@@ -80,25 +76,16 @@ Repl := { agent : [Worker(Str, (I64 => Try({}, Str))), Router(I64, (Str => Try({
 				storage.read_turns!(id, offset, count).map_ok(|rows| bounded_rows(rows.map(|{ turn_id, kind, content }| { turn_id: turn_id.to_str(), kind, content }))).map_err(Storage.error_message)
 			}
 			SendSummary(summary) => match agent {
-				Worker(id, wake!) => {
-					message = storage.queue_summary!(id, summary).map_err(Storage.error_message)?
-					notify!(wake!, message)
-					Ok(message.to_str())
-				}
-				Router(_, _) => Err("Only workers can send summaries")
+				Worker(_) => send!(Summary(summary))
+				Router => Err("Only workers can send summaries")
 			}
-			CreateSession(text) => {
-				(source, wake!) = router?
-				id = Uuid.v4!().map_err(|RandomFailure(detail)| detail)?
-				_ = storage.create_worker!(source, id, text).map_err(Storage.error_message)?
-				notify!(wake!, id)
-				Ok(id)
+			CreateSession(text) => match agent {
+				Router => send!(Create({ to: Uuid.v4!().map_err(|RandomFailure(detail)| detail)?, content: text }))
+				Worker(_) => Err("Missing router source message")
 			}
-			SendToSession(id, text) => {
-				(source, wake!) = router?
-				_ = storage.send_input!(source, id, text).map_err(Storage.error_message)?
-				notify!(wake!, id)
-				Ok(id)
+			SendToSession(id, text) => match agent {
+				Router => send!(To({ to: id, content: text }))
+				Worker(_) => Err("Missing router source message")
 			}
 		}
 	}
@@ -119,8 +106,8 @@ Repl := { agent : [Worker(Str, (I64 => Try({}, Str))), Router(I64, (Str => Try({
 			Ok(saved) => saved
 			Err(NotFound) => match pin!(
 				match agent {
-					Router(_, _) => Router
-					Worker(_, _) => Worker
+					Router => Router
+					Worker(_) => Worker
 				},
 				artifact,
 				journal,
@@ -159,16 +146,10 @@ Repl := { agent : [Worker(Str, (I64 => Try({}, Str))), Router(I64, (Str => Try({
 	}
 }
 
-# The message is already durable. A missed wake leaves it queued for recovery.
-notify! = |wake!, id| match wake!(id) {
-	Ok({}) => {}
-	Err(detail) => Stderr.line!("Could not wake ${Str.inspect(id)}: ${detail}")
-}
-
 session_paths : Repl -> Session.Paths
-session_paths = |Repl.{ agent, storage }| match agent {
-	Router(_, _) => Session.paths(storage, Storage.router_session.id)
-	Worker(id, _) => Session.paths(storage, id)
+session_paths = |Repl.{ agent, storage, .. }| match agent {
+	Router => Session.paths(storage, Storage.router_session.id)
+	Worker(id) => Session.paths(storage, id)
 }
 
 # Pinned programs can branch on the original tool error strings.
