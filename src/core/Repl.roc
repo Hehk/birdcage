@@ -148,7 +148,7 @@ Repl := { agent : [Worker(Str), Router], storage : Storage, send : (AgentSession
 
 session_paths : Repl -> Session.Paths
 session_paths = |Repl.{ agent, storage, .. }| match agent {
-	Router => Session.paths(storage, Storage.router_session.id)
+	Router => Session.paths(storage, Storage.router_session_id)
 	Worker(id) => Session.paths(storage, id)
 }
 

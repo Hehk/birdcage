@@ -31,17 +31,12 @@ Sessions := [].{
 			Err(_) => return bad_page()
 		}
 		match Core.list_sessions!(storage, after, limit + 1) {
-			Ok(workers) => {
-				rows = if cursor.is_empty() {
-					[{ session: Core.router_session, activity: 0 }].concat(workers)
-				} else {
-					workers
-				}
+			Ok(rows) => {
 				page = paginate(
 					rows,
 					limit,
-					|{ session, activity }| if session.id == Core.router_session.id {
-						Core.router_session.id
+					|{ session, activity }| if session.id == Core.router_session_id {
+						Core.router_session_id
 					} else {
 						"${activity.to_str()}.${session.id}"
 					},
@@ -116,14 +111,14 @@ session_json = |session| {
 event_json = |event| {
 	id: event.id.to_str(),
 	kind: event.kind,
+	message_role: JsonText.{ value: event.message_role },
 	content: match event.content {
 		None => ""
 		Some(text) => text
 	},
 	parent_id: JsonText.from_id(event.parent_id),
 	turn_id: JsonText.from_id(event.turn_id),
-	source_chat_event_id: JsonText.from_id(event.source_chat_event_id),
-	worker_outcome_event_id: JsonText.from_id(event.worker_outcome_event_id),
+	source_event_id: JsonText.from_id(event.source_event_id),
 	tool: JsonText.{ value: event.tool },
 	call_id: JsonText.{ value: event.call_id },
 	tool_call_event_id: JsonText.from_id(event.tool_call_event_id),
@@ -184,8 +179,8 @@ expect pagination(Dict.single("cursor", ""), 20).is_err() and pagination(Dict.si
 
 list_cursor : Str -> Try(Core.SessionCursor, [InvalidPage])
 list_cursor = |cursor| {
-	if cursor.is_empty() or cursor == Core.router_session.id {
-		return Ok({ activity: 0, id: "" })
+	if cursor.is_empty() or cursor == Core.router_session_id {
+		return Ok({ activity: 0, id: cursor })
 	}
 	match cursor.split_on(".") {
 		[activity, id] if !id.is_empty() => {

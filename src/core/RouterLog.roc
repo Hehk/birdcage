@@ -60,14 +60,11 @@ decode = |source, conversation, entry| match entry {
 			_ => Err("Unexpected router tool result")
 		}
 	}
-	Inbox(content) => {
+	Inbox(message) => {
 		if !conversation.calls.is_empty() {
-			return Err("Unexpected router messages")
+			return Err("Unexpected router message")
 		}
-		messages : Try(List(Storage.Message), _)
-		messages = Json.parse(content)
-		batch = messages.map_err(|_| "Invalid router messages")?
-		Ok(batch.map(|message| Message(RouterLog.message_text(message))))
+		Ok([Message(RouterLog.message_text(message))])
 	}
 }
 
@@ -138,8 +135,7 @@ expect {
 	response = ModelResponse(Json.to_str(replies))
 	correction = { role: "user", content: "only the parser" }
 	summary = { role: "worker", content: "finished" }
-	inbox = Inbox(Json.to_str([correction, summary]))
-	match (RouterLog.resume("42", [], [response]), RouterLog.resume("42", [], [response, inbox])) {
+	match (RouterLog.resume("42", [], [response]), RouterLog.resume("42", [], [response, Inbox(correction), Inbox(summary)])) {
 		(Ok(answered), Ok(resumed)) => {
 			live = answered.apply([Message(RouterLog.message_text(correction)), Message(RouterLog.message_text(summary))])
 			match resumed.input {

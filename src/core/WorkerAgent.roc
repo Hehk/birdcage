@@ -13,14 +13,7 @@ WorkerAgent := [].{
 
 	load! : Storage, Str => Try(App.Opening, Str)
 	load! = |storage, session| {
-		pending = storage.pending_messages!(session).map_err(Storage.error_message)?
-		(id, inbox) = match storage.interrupted_turn!(session).map_err(Storage.error_message)? {
-			Some({ turn_id }) => (turn_id, pending)
-			None => match pending {
-				[] => return Err("No pending input")
-				[first, .. as rest] => (storage.claim_input!(session, first.id).map_err(Storage.error_message)?, rest)
-			}
-		}
+		{ id, inbox, .. } = storage.load_turn!(session).map_err(Storage.error_message)?
 		messages = Session.continue!(storage, session, id).map_err(|error| continue_session_message(session, error))?
 		events = storage.turn_events!(id).map_err(Storage.error_message)?
 		conversation = Conversation.init(messages).apply(events)?
@@ -44,7 +37,10 @@ WorkerAgent := [].{
 
 	commit! : Storage, Str, I64, AgentSession.Write => Try(AgentSession.Ack, Storage.Error)
 	commit! = |storage, session, id, write| match write {
-		Attach(batch) => Ok(Messages(storage.attach_messages!(id, batch)?))
+		Attach(batch) => {
+			storage.attach_messages!(id, batch)?
+			Ok(Messages(batch.map(|entry| entry.content)))
+		}
 		Accept(block) => Ok(BlockAccepted(storage.accept_block!(session, id, block.items)?))
 		Save(call, output) => {
 			storage.finish_call!(session, id, call, output)?

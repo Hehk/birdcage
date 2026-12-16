@@ -82,6 +82,10 @@ Migrations := [].{
 
 	plan : List(Entry), List(Applied), Target -> Try(List(Change), Str)
 	plan = |entries, applied, target| {
+		match (entries.first(), applied.first()) {
+			(Ok(baseline), Ok(first)) if first.number == 1 and first.name != baseline.name => return Err("Incompatible database baseline. Stop the server, move the entire sessions directory aside, and start with a fresh directory.")
+			_ => {}
+		}
 		current = applied.len()
 		if current > entries.len() {
 			return Err("Database has migrations unknown to this binary")

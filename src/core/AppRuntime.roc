@@ -51,7 +51,7 @@ drain! = |inbox, storage, key, initial, effects| {
 				None
 			}
 			Load(id) => {
-				opening = if id == Storage.router_session.id {
+				opening = if id == Storage.router_session_id {
 					RouterAgent.load!(storage)
 				} else {
 					WorkerAgent.load!(storage, id)
@@ -62,7 +62,7 @@ drain! = |inbox, storage, key, initial, effects| {
 				}
 			}
 			Commit(id, turn, write) => {
-				result = if id == Storage.router_session.id {
+				result = if id == Storage.router_session_id {
 					RouterAgent.commit!(storage, turn, write)
 				} else {
 					WorkerAgent.commit!(storage, id, turn, write)
@@ -116,7 +116,7 @@ send! = |inbox, id, request, message| {
 
 perform! : AppRuntime.Inbox, Storage, Str, Str, AgentSession.Request, AgentSession.Job => {}
 perform! = |inbox, storage, key, id, request, job| {
-	router = id == Storage.router_session.id
+	router = id == Storage.router_session_id
 	event = match job {
 		Model(input) => {
 			response = if router {
@@ -156,8 +156,8 @@ deliver! = |storage, { via, to, content }| {
 			storage.append_session_message!(to, content)
 		}
 		Summary(from, _) => return storage.queue_summary!(from, content).map_err(Storage.error_message)
-		Create(source, _) => storage.create_worker!(source, to, content)
-		To(source, _) => storage.send_input!(source, to, content)
+		Create(turn, _) => storage.create_worker!(turn, to, content)
+		To(turn, _) => storage.send_input!(turn, to, content)
 	}
 	Ok({ id: id.map_err(Storage.error_message)?, role: "user", content })
 }

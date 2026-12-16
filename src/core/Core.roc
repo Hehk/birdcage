@@ -26,8 +26,8 @@ Core := [].{
 	AuditEvent : Storage.AuditEvent
 	SessionError : [UnknownSession, ReadOnlySession, SessionStorageFailed(Str)]
 
-	router_session : SessionInfo
-	router_session = Storage.router_session
+	router_session_id : Str
+	router_session_id = Storage.router_session_id
 
 	list_sessions! : Storage, SessionCursor, U64 => Try(List({ session : SessionInfo, activity : I64 }), SessionError)
 	list_sessions! = |storage, after, limit| {
@@ -44,14 +44,14 @@ Core := [].{
 	}
 
 	rename_session! : Storage, Str, Option(Str) => Try(SessionInfo, SessionError)
-	rename_session! = |storage, id, title| if id == router_session.id {
+	rename_session! = |storage, id, title| if id == router_session_id {
 		Err(ReadOnlySession)
 	} else {
 		storage.rename_session!(id, title).map_err(session_error)
 	}
 
 	delete_session! : Storage, Str => Try({}, SessionError)
-	delete_session! = |storage, id| if id == router_session.id {
+	delete_session! = |storage, id| if id == router_session_id {
 		Err(ReadOnlySession)
 	} else {
 		storage.delete_session!(id).map_err(session_error)

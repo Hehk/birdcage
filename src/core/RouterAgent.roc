@@ -10,44 +10,30 @@ RouterAgent := [].{
 
 	load! : Storage => Try(App.Opening, Str)
 	load! = |storage| {
-		routes = storage.pending_routes!().map_err(Storage.error_message)?
-		({ id, role, content, .. }, rest) = match routes {
-			[] => return Err("No pending route")
-			[first, .. as remaining] => (first, remaining)
-		}
+		{ id, opening, inbox } = storage.load_turn!(Storage.router_session_id).map_err(Storage.error_message)?
 		log = storage.router_log!(id).map_err(Storage.error_message)?
-		recent_chat = storage.recent_chat!(id).map_err(Storage.error_message)?
-		message = { role, content }
+		recent_chat = storage.recent_chat!(opening.id).map_err(Storage.error_message)?
+		message = { role: opening.role, content: opening.content }
 		conversation = RouterLog.resume(
-			id.to_str(),
+			opening.id.to_str(),
 			[
 				{ role: "developer", content: instructions },
 				{ role: "user", content: Json.to_str({ message, recent_chat }) },
 			],
 			log,
 		)?
-		# A source with its own log is an interrupted route, not a follow-up.
-		var $inbox = []
-		var $follow_up = None
-		for row in rest {
-			if row.has_log == 0 {
-				$inbox = $inbox.append({ id: row.id, role: row.role, content: row.content })
-			} else {
-				$follow_up = MoreRoutes
-			}
-		}
-		Ok({ id, conversation, inbox: $inbox, follow_up: $follow_up })
+		Ok({ id, conversation, inbox, follow_up: None })
 	}
 
 	commit! : Storage, I64, AgentSession.Write => Try(AgentSession.Ack, Storage.Error)
 	commit! = |storage, id, write| match write {
 		Attach(batch) => {
-			messages = storage.attach_router_messages!(id, batch)?
-			Ok(Messages(messages.map(RouterLog.message_text)))
+			storage.attach_messages!(id, batch)?
+			Ok(Messages(batch.map(|{ role, content, .. }| RouterLog.message_text({ role, content }))))
 		}
 		Accept(block) => {
-			storage.accept_router_block!(id, Json.to_str(block.replies))?
-			Ok(BlockAccepted(RouterLog.call_ids(id.to_str(), block)))
+			source = storage.accept_router_block!(id, Json.to_str(block.replies))?
+			Ok(BlockAccepted(RouterLog.call_ids(source.to_str(), block)))
 		}
 		Save(call, output) => {
 			storage.finish_router_call!(id, call.call_id, output)?
@@ -58,7 +44,7 @@ RouterAgent := [].{
 			Ok(FinishSaved)
 		}
 		Fail(detail) => {
-			storage.finish_route!(id, "Routing stopped for message ${id.to_str()}: ${detail}")?
+			storage.finish_route!(id, "Routing stopped for turn ${id.to_str()}: ${detail}")?
 			Ok(FailureSaved)
 		}
 	}

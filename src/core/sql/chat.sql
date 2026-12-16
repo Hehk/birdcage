@@ -1,52 +1,36 @@
--- name: insert_user_message :one
-INSERT INTO chat_events (role, content, router_turn_kind, created_at)
-VALUES ('user', sqlc.arg(message), 'turn_started', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-RETURNING id;
-
--- name: insert_direct_message :one
-INSERT INTO chat_events (role, content, routed, created_at)
-VALUES ('user', sqlc.arg(message), 1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-RETURNING id;
-
--- name: queue_summary :one
-INSERT INTO chat_events (role, content, router_turn_kind, created_at)
-VALUES ('worker', sqlc.arg(content), 'worker_summary', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-RETURNING id;
+-- name: record_direct_message :one
+-- A direct submission appears in chat but only the addressed worker receives it.
+INSERT INTO session_events (session_id, kind, content, created_at)
+VALUES ('router', 'user', sqlc.arg(content), strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+RETURNING event_id;
 
 -- name: router_log :many
-SELECT router_turn_kind, content FROM chat_events
-WHERE source_chat_event_id = sqlc.arg(source) AND role = 'model'
-ORDER BY id;
+SELECT event_id, kind, message_role, content FROM turn_items
+WHERE session_id = 'router' AND turn_id = sqlc.arg(turn) AND parent_id != turn_id
+ORDER BY position;
 
--- name: append_router_event :exec
-INSERT INTO chat_events (role, content, source_chat_event_id, router_turn_kind, created_at)
-VALUES ('model', sqlc.arg(content), sqlc.arg(source), sqlc.arg(kind), strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+-- name: append_router_event :one
+INSERT INTO session_events (session_id, kind, content, source_event_id, turn_id, parent_id, created_at)
+SELECT o.session_id, sqlc.arg(kind), sqlc.arg(content), o.input_id, o.turn_id, sqlc.arg(parent),
+       strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+FROM turn_openings o JOIN open_turns t ON t.turn_id = o.turn_id
+WHERE o.session_id = 'router' AND o.turn_id = sqlc.arg(turn)
+RETURNING event_id;
 
--- name: route_status :one
-SELECT routed FROM chat_events WHERE id = sqlc.arg(source) AND role IN ('user', 'worker');
+-- name: finished_router_turn :one
+SELECT event_id FROM session_events
+WHERE session_id = 'router' AND turn_id = sqlc.arg(turn) AND kind = 'turn_finished';
 
--- name: insert_router_reply :exec
-INSERT INTO chat_events (role, content, source_chat_event_id, router_turn_kind, created_at)
-VALUES ('assistant', sqlc.arg(reply), sqlc.arg(source), 'turn_finished', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
-
--- name: mark_routed :exec
-UPDATE chat_events SET routed = 1 WHERE id = sqlc.arg(source);
-
--- name: pending_routes :many
-SELECT c.id, c.role, c.content, CAST(EXISTS (
-    SELECT 1 FROM chat_events e WHERE e.source_chat_event_id = c.id AND e.role = 'model'
-) AS INTEGER) AS has_log
-FROM chat_events c WHERE c.role IN ('user', 'worker') AND c.routed = 0 ORDER BY c.id;
-
--- name: attach_router_message :exec
-UPDATE chat_events SET routed = 1, source_chat_event_id = sqlc.arg(source),
-    router_turn_kind = CASE WHEN role = 'user' THEN 'message_received' ELSE router_turn_kind END
-WHERE id = sqlc.arg(message_id);
+-- name: router_source :one
+SELECT input_id FROM turn_openings WHERE session_id = 'router' AND turn_id = sqlc.arg(turn);
 
 -- name: recent_chat :many
 WITH recent AS (
-    SELECT id, role, content FROM chat_events
-    WHERE id < sqlc.arg(before_id) AND role IN ('user', 'assistant')
-    ORDER BY id DESC LIMIT 20
+    SELECT event_id, kind, content FROM session_events
+    WHERE session_id = 'router' AND event_id < sqlc.arg(before_id)
+      AND (kind IN ('user', 'turn_finished') OR message_role = 'user')
+    ORDER BY event_id DESC LIMIT 20
 )
-SELECT role, substr(content, 1, 2000) AS content FROM recent ORDER BY id;
+SELECT CAST(CASE kind WHEN 'turn_finished' THEN 'assistant' ELSE 'user' END AS TEXT) AS role,
+       substr(content, 1, 2000) AS content
+FROM recent ORDER BY event_id;

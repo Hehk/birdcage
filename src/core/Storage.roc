@@ -9,7 +9,7 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 	sessions_directory : Storage -> Str
 	sessions_directory = |Storage.{ directory, .. }| directory
 
-	Error : [DatabaseFailed(Sqlite.Failure), InvalidConnection, InvalidStatement, EmptyInstruction, NotFound, SourceNotFound, InputUnavailable, UnexpectedRow, DecodeFailed(Str), UnknownEvent(Str), MissingEventField(I64, Str), TurnNotFound(I64), CallNotFound(I64), MigrationFailed(Str)]
+	Error : [DatabaseFailed(Sqlite.Failure), InvalidConnection, InvalidStatement, EmptyInstruction, NotFound, InputUnavailable, UnexpectedRow, DecodeFailed(Str), UnknownEvent(Str), MissingEventField(I64, Str), TurnNotFound(I64), CallNotFound(I64), MigrationFailed(Str)]
 	Message : { role : Str, content : Str }
 	Option(a) : Queries.Option(a)
 	SessionInfo : { id : Str, kind : Str, title : Option(Str), auto_title : Str, created_at : Str, updated_at : Str, deleted_at : Option(Str), summary : Str }
@@ -17,11 +17,11 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 	AuditEvent : {
 		id : I64,
 		kind : Str,
+		message_role : Option(Str),
 		content : Option(Str),
 		parent_id : Option(I64),
 		turn_id : Option(I64),
-		source_chat_event_id : Option(I64),
-		worker_outcome_event_id : Option(I64),
+		source_event_id : Option(I64),
 		tool_call_event_id : Option(I64),
 		tool : Option(Str),
 		call_id : Option(Str),
@@ -44,53 +44,47 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 		}
 	}
 
-	RouterEvent : [ModelResponse(Str), ToolResult(Str), Inbox(Str)]
+	router_session_id : Str
+	router_session_id = "router"
+
+	Incoming : { id : I64, role : Str, content : Str }
+	RouterEvent : [ModelResponse(Str), ToolResult(Str), Inbox(Message)]
 	router_log! : Storage, I64 => Try(List(RouterEvent), Error)
-	router_log! = |Storage.{ db, .. }, source| {
-		rows = Database.many!(db, Queries.router_log({ source: Some(source) }))?
+	router_log! = |Storage.{ db, .. }, turn| {
+		rows = Database.many!(db, Queries.router_log({ turn: Some(turn) }))?
 		var $events = []
-		for { router_turn_kind, content } in rows {
-			event = match router_turn_kind {
-				Some("model_response") => ModelResponse(content)
-				Some("tool_result") => ToolResult(content)
-				Some("inbox") => Inbox(content)
-				Some(kind) => return Err(UnknownEvent(kind))
-				None => return Err(DecodeFailed("router_log.router_turn_kind"))
+		for row in rows {
+			content = required(row.content, row.event_id, "content")?
+			event = match row.kind {
+				"model_response" => ModelResponse(content)
+				"tool_result" => ToolResult(content)
+				"message_received" => Inbox({ role: required(row.message_role, row.event_id, "message role")?, content })
+				kind => return Err(UnknownEvent(kind))
 			}
 			$events = $events.append(event)
 		}
 		Ok($events)
 	}
 
-	Incoming : { id : I64, role : Str, content : Str }
-	attach_router_messages! : Storage, I64, List(Incoming) => Try(List(Message), Error)
-	attach_router_messages! = |Storage.{ db, .. }, source, batch| transaction!(
-		db,
-		|| {
-			for entry in batch {
-				Database.execute!(db, Queries.attach_router_message({ source: Some(source), message_id: entry.id }))?
-			}
-			# An input may arrive during a tool call. Replay it after the result, where it was consumed.
-			messages = batch.map(|{ role, content, .. }| { role, content })
-			append_router_event!(db, source, "inbox", Json.to_str(messages))?
-			Ok(messages)
-		},
-	)
-
-	accept_router_block! = |Storage.{ db, .. }, source, response| append_router_event!(db, source, "model_response", response)
+	accept_router_block! : Storage, I64, Str => Try(I64, Error)
+	accept_router_block! = |Storage.{ db, .. }, turn, response| {
+		source = router_source!(db, turn)?
+		append_router_step!(db, turn, "model_response", response)?
+		Ok(source)
+	}
 
 	finish_router_call! : Storage, I64, Str, Str => Try({}, Error)
-	finish_router_call! = |Storage.{ db, .. }, source, call_id, output| append_router_event!(db, source, "tool_result", Json.to_str({ call_id, output }))
+	finish_router_call! = |Storage.{ db, .. }, turn, call_id, output| append_router_step!(db, turn, "tool_result", Json.to_str({ call_id, output }))
 
 	append_user_message! : Storage, Str => Try(I64, Error)
-	append_user_message! = |Storage.{ db, .. }, message| transaction!(db, || Database.one!(db, Queries.insert_user_message({ message: message })).map_ok(|row| row.id))
+	append_user_message! = |Storage.{ db, .. }, message| transaction!(db, || receive!(db, router_session_id, "user", message, None))
 
 	append_session_message! : Storage, Str, Str => Try(I64, Error)
 	append_session_message! = |Storage.{ db, .. }, session, message| transaction!(
 		db,
 		|| {
-			{ id } = Database.one!(db, Queries.insert_direct_message({ message: message }))?
-			insert_input!(db, session, message, id)
+			{ event_id } = Database.one!(db, Queries.record_direct_message({ content: Some(message) }))?
+			insert_input!(db, session, message, event_id)
 		},
 	)
 
@@ -100,30 +94,27 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 			return Err(EmptyInstruction)
 		}
 		content = Json.to_str({ session_id, summary })
-		{ id } = Database.one!(db, Queries.queue_summary({ content: content }))?
+		id = receive!(db, router_session_id, "worker", content, None)?
 		Ok({ id, role: "worker", content })
 	}
 
 	pending_sessions! : Storage => Try(List(Str), Error)
 	pending_sessions! = |Storage.{ db, .. }| {
-		rows = Database.many!(db, Queries.pending_sessions({ router: router_session.id }))?
+		rows = Database.many!(db, Queries.pending_sessions())?
 		Ok(rows.map(|row| row.session_id))
 	}
 
-	pending_routes! = |Storage.{ db, .. }| Database.many!(db, Queries.pending_routes())
-	interrupted_turn! = |Storage.{ db, .. }, session| Database.optional!(db, Queries.interrupted_turn({ session: session }))
-
-	create_worker! = |Storage.{ db, .. }, source, session, text| transaction!(
+	create_worker! = |Storage.{ db, .. }, turn, session, text| transaction!(
 		db,
 		|| {
-			Database.execute!(db, Queries.create_session({ id: session }))?
-			insert_input!(db, session, text, source)
+			_ = Database.one!(db, Queries.create_session({ id: session }))?
+			insert_input!(db, session, text, router_source!(db, turn)?)
 		},
 	)
 
-	send_input! = |Storage.{ db, .. }, source, session, text| transaction!(db, || insert_input!(db, session, text, source))
+	send_input! = |Storage.{ db, .. }, turn, session, text| transaction!(db, || insert_input!(db, session, text, router_source!(db, turn)?))
 
-	finish_route! = |Storage.{ db, .. }, source, text| transaction!(db, || close_route!(db, source, text))
+	finish_route! = |Storage.{ db, .. }, turn, reply| append_router_step!(db, turn, "turn_finished", reply)
 
 	claim_input! : Storage, Str, I64 => Try(I64, Error)
 	claim_input! = |Storage.{ db, .. }, session_id, event_id| transaction!(
@@ -132,22 +123,28 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 			match Database.optional!(db, Queries.claim_input({ input: event_id, session: session_id }))? {
 				None => Err(InputUnavailable)
 				Some({ event_id: turn_id }) => {
-					_ = attach_input!(db, event_id, turn_id, turn_id)?
+					attach_input!(db, event_id, turn_id, turn_id)?
 					Ok(turn_id)
 				}
 			}
 		},
 	)
 
-	pending_messages! : Storage, Str => Try(List(Incoming), Error)
-	pending_messages! = |Storage.{ db, .. }, session| {
+	load_turn! : Storage, Str => Try({ id : I64, opening : Incoming, inbox : List(Incoming) }, Error)
+	load_turn! = |storage, session| {
+		Storage.{ db, .. } = storage
 		rows = Database.many!(db, Queries.pending_messages({ session: session }))?
 		var $inbox = []
-		for { event_id, content } in rows {
-			text = required(content, event_id, "content")?
-			$inbox = $inbox.append({ id: event_id, role: "user", content: text })
+		for { event_id, message_role, content } in rows {
+			$inbox = $inbox.append(incoming(event_id, message_role, content)?)
 		}
-		Ok($inbox)
+		match Database.optional!(db, Queries.interrupted_turn({ session: session }))? {
+			Some({ turn_id, input_id, role, content }) => Ok({ id: turn_id, opening: incoming(input_id, role, content)?, inbox: $inbox })
+			None => match $inbox {
+				[] => Err(InputUnavailable)
+				[opening, .. as inbox] => Ok({ id: storage.claim_input!(session, opening.id)?, opening, inbox })
+			}
+		}
 	}
 
 	ToolCall : OpenAI.ToolCall
@@ -158,7 +155,7 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 
 	turn_events! : Storage, I64 => Try(List(TurnEvent), Error)
 	turn_events! = |Storage.{ db, .. }, turn| {
-		rows = Database.many!(db, Queries.turn_events({ turn: Some(turn) }))?
+		rows = Database.many!(db, Queries.turn_events({ turn: turn }))?
 		var $events = []
 		for row in rows {
 			$events = $events.append(turn_event(row)?)
@@ -220,16 +217,16 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 		},
 	)
 
-	attach_messages! : Storage, I64, List(Incoming) => Try(List(Str), Error)
+	attach_messages! : Storage, I64, List(Incoming) => Try({}, Error)
 	attach_messages! = |Storage.{ db, .. }, turn, batch| transaction!(
 		db,
 		|| {
 			var $parent = turn_tail!(db, turn)?
 			for entry in batch {
-				_ = attach_input!(db, entry.id, $parent, turn)?
+				attach_input!(db, entry.id, $parent, turn)?
 				$parent = entry.id
 			}
-			Ok(batch.map(|entry| entry.content))
+			Ok({})
 		},
 	)
 
@@ -257,7 +254,7 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 
 	prior_messages! : Storage, Str, I64 => Try(List(Message), Error)
 	prior_messages! = |Storage.{ db, .. }, session, turn| {
-		_ = Database.one!(db, Queries.require_session({ id: session }))?
+		_ = Database.one!(db, Queries.require_worker({ id: session }))?
 		rows = Database.many!(db, Queries.prior_messages({ session, turn }))?
 		var $messages = []
 		for row in rows {
@@ -272,44 +269,43 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 		Ok($messages)
 	}
 
-	router_session : SessionInfo
-	router_session = { id: "router", kind: "router", title: Some("Router"), auto_title: "", created_at: "", updated_at: "", deleted_at: None, summary: "" }
-
 	list_sessions! : Storage, SessionCursor, I64 => Try(List({ session : SessionInfo, activity : I64 }), Error)
 	list_sessions! = |Storage.{ db, .. }, after, page_size| {
 		rows = Database.many!(db, Queries.list_sessions({ cursor_id: after.id, activity: after.activity, page_size }))?
-		Ok(rows.map(|row| { session: worker_session(row), activity: row.activity }))
+		Ok(
+			rows.map(
+				|{ id, kind, title, auto_title, created_at, updated_at, deleted_at, summary, activity }| {
+					session: { id, kind, title, auto_title, created_at, updated_at, deleted_at, summary },
+					activity,
+				},
+			),
+		)
 	}
 
 	session_info! : Storage, Str => Try(SessionInfo, Error)
-	session_info! = |Storage.{ db, .. }, id| if id == router_session.id {
-		Ok(router_session)
-	} else {
-		Database.one!(db, Queries.session_info({ id: id })).map_ok(worker_session)
-	}
+	session_info! = |Storage.{ db, .. }, id| Database.one!(db, Queries.session_info({ id: id }))
 
 	rename_session! : Storage, Str, Option(Str) => Try(SessionInfo, Error)
-	rename_session! = |Storage.{ db, .. }, id, title| transaction!(db, || Database.one!(db, Queries.rename_session({ id, title })).map_ok(worker_session))
+	rename_session! = |Storage.{ db, .. }, id, title| transaction!(
+		db,
+		|| {
+			_ = Database.one!(db, Queries.require_live_worker({ id: id }))?
+			Database.execute!(db, Queries.rename_session({ id, title }))?
+			Database.one!(db, Queries.session_info({ id: id }))
+		},
+	)
 
 	delete_session! : Storage, Str => Try({}, Error)
 	delete_session! = |Storage.{ db, .. }, id| transaction!(
 		db,
 		|| {
-			_ = Database.one!(db, Queries.require_session({ id: id }))?
+			_ = Database.one!(db, Queries.require_worker({ id: id }))?
 			Database.execute!(db, Queries.delete_session({ id: id }))
 		},
 	)
 
 	session_events! : Storage, Str, I64, I64 => Try(List(AuditEvent), Error)
-	session_events! = |Storage.{ db, .. }, id, after_id, page_size| {
-		if id == router_session.id {
-			rows = Database.many!(db, Queries.router_events({ after_id, page_size }))?
-			Ok(rows.map(router_audit_event))
-		} else {
-			rows = Database.many!(db, Queries.worker_events({ session: id, after_id, page_size }))?
-			Ok(rows.map(worker_audit_event))
-		}
-	}
+	session_events! = |Storage.{ db, .. }, session, after_id, page_size| Database.many!(db, Queries.session_events({ session, after_id, page_size }))
 
 	recent_chat! : Storage, I64 => Try(List(Message), Error)
 	recent_chat! = |Storage.{ db, .. }, before_id| Database.many!(db, Queries.recent_chat({ before_id: before_id }))
@@ -320,7 +316,7 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 	Dialogue : { turn_id : I64, kind : Str, content : Str }
 	read_turns! : Storage, Str, U32, U32 => Try(List(Dialogue), Error)
 	read_turns! = |Storage.{ db, .. }, session, offset, count| {
-		_ = Database.one!(db, Queries.require_session({ id: session }))?
+		_ = Database.one!(db, Queries.require_worker({ id: session }))?
 		Database.many!(db, Queries.read_turns({ session, turn_count: count.to_i64(), turn_offset: offset.to_i64() }))
 	}
 
@@ -328,13 +324,12 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 	error_message = |error| match error {
 		EmptyInstruction => "Expected a nonempty instruction"
 		NotFound => "Session not found"
-		SourceNotFound => "Source chat message not found"
-		InputUnavailable => "Worker input is missing or already consumed"
+		InputUnavailable => "Input is missing or already consumed"
 		UnexpectedRow => "Unexpected SQLite row"
 		DecodeFailed(name) => "Unexpected SQLite row for ${name}"
 		UnknownEvent(kind) => "Unexpected turn event: ${kind}"
-		MissingEventField(id, field) => "Worker event ${id.to_str()} is missing ${field}"
-		TurnNotFound(id) => "Worker turn ${id.to_str()} not found"
+		MissingEventField(id, field) => "Event ${id.to_str()} is missing ${field}"
+		TurnNotFound(id) => "Turn ${id.to_str()} not found"
 		CallNotFound(id) => "Worker tool call ${id.to_str()} not found in this turn"
 		MigrationFailed(detail) => detail
 		InvalidConnection => "Invalid SQLite connection"
@@ -348,17 +343,7 @@ required = |value, id, field| match value {
 	None => Err(MissingEventField(id, field))
 }
 
-append_router_event! = |db, source, kind, content| Database.execute!(db, Queries.append_router_event({ content, source: Some(source), kind: Some(kind) }))
-
-close_route! = |db, source, reply| {
-	match Database.optional!(db, Queries.route_status({ source: source }))? {
-		Some({ routed: 1 }) => return Ok({})
-		Some({ routed: 0 }) => {}
-		_ => return Err(SourceNotFound)
-	}
-	Database.execute!(db, Queries.insert_router_reply({ reply, source: Some(source) }))?
-	Database.execute!(db, Queries.mark_routed({ source: source }))
-}
+router_source! = |db, turn| Database.one!(db, Queries.router_source({ turn: turn })).map_ok(|row| row.input_id)
 
 turn_event = |{ event_id, kind, content, tool, call_id, arguments, tool_call_event_id }| match kind {
 	"message_received" => Ok(Message(required(content, event_id, "content")?))
@@ -404,64 +389,33 @@ expect {
 	turn_event(row) == Ok(Reasoning(item)) and turn_event({ ..row, content: Some("{}") }) == Err(DecodeFailed("reasoning"))
 }
 
-router_audit_event = |{ id, role, router_turn_kind, content, source_chat_event_id, worker_outcome_event_id, created_at }| {
-	kind = match router_turn_kind {
-		Some(name) => name
-		None if worker_outcome_event_id != None => "worker_update"
-		None if source_chat_event_id != None => "router_reply"
-		None => role
-	}
-	turn_id = match router_turn_kind {
-		Some("turn_started") => Some(id)
-		_ => source_chat_event_id
-	}
-	{
-		id,
-		kind,
-		content: Some(content),
-		parent_id: None,
-		turn_id,
-		source_chat_event_id,
-		worker_outcome_event_id,
-		tool_call_event_id: None,
-		tool: None,
-		call_id: None,
-		arguments: None,
-		created_at,
-	}
-}
+incoming = |id, role, content| Ok({ id, role: required(role, id, "message role")?, content: required(content, id, "content")? })
 
-worker_audit_event = |{ id, kind, content, parent_id, turn_id, source_chat_event_id, tool_call_event_id, tool, call_id, arguments, created_at }| {
-	id,
-	kind,
-	content,
-	parent_id,
-	turn_id,
-	source_chat_event_id,
-	worker_outcome_event_id: None,
-	tool_call_event_id,
-	tool,
-	call_id,
-	arguments,
-	created_at,
-}
+receive! = |db, session, role, content, source| Database.one!(db, Queries.insert_input({ session, role: Some(role), content: Some(content), source })).map_ok(|row| row.event_id)
 
-worker_session = |{ id, title, auto_title, created_at, updated_at, deleted_at, summary, .. }| { id, kind: "worker", title, auto_title, created_at, updated_at, deleted_at, summary }
+append_router_step! = |db, turn, kind, content| transaction!(
+	db,
+	|| {
+		parent = turn_tail!(db, turn)?
+		step = Queries.append_router_event({ kind, content: Some(content), turn, parent: Some(parent) })
+		match Database.optional!(db, step)? {
+			Some(_) => Ok({})
+			None if kind == "turn_finished" => Database.one!(db, Queries.finished_router_turn({ turn: Some(turn) })).map_ok(|_| {})
+			None => Err(TurnNotFound(turn))
+		}
+	},
+)
 
 insert_input! : Sqlite.Connection, Str, Str, I64 => Try(I64, Storage.Error)
 insert_input! = |db, session, text, source| {
 	if text.trim().is_empty() {
 		return Err(EmptyInstruction)
 	}
-	_ = Database.one!(db, Queries.require_live_session({ id: session }))?
-	{ event_id } = Database.one!(db, Queries.insert_input({ session, content: Some(text), source: Some(source) }))?
-	Ok(event_id)
+	_ = Database.one!(db, Queries.require_live_worker({ id: session }))?
+	receive!(db, session, "user", text, Some(source))
 }
 
-attach_input! = |db, input, parent, turn| {
-	row = Database.one!(db, Queries.attach_input({ input, parent: Some(parent), turn: Some(turn) }))?
-	required(row.content, input, "content")
-}
+attach_input! = |db, input, parent, turn| Database.one!(db, Queries.attach_input({ input, parent: Some(parent), turn })).map_ok(|_| {})
 
 turn_tail! = |db, turn| match Database.optional!(db, Queries.turn_tail({ turn: Some(turn) }))? {
 	Some({ event_id }) => Ok(event_id)
@@ -486,6 +440,8 @@ initialize! = |db, target| {
 	applied = Migrations.applied!(db)?
 	changes = Migrations.plan(MigrationRegistry.entries, applied, target).map_err(|why| MigrationFailed(why))?
 	Sqlite.enable_wal!(db).map_err(Database.connection_error)?
+	# SQLite REPLACE bypasses delete triggers unless recursive triggers are enabled.
+	exec!(db, "PRAGMA recursive_triggers = ON")?
 	exec!(db, "PRAGMA foreign_keys = ON")?
 	for change in changes {
 		rebuild = match change.action {
