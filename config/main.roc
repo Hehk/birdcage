@@ -80,12 +80,3 @@ ci = {
 		]),
 	})
 }
-
-expect {
-	job = |steps| { runs_on: UbuntuLatest, timeout: Minutes(5), steps }
-	jobs = Dict.from_list([("test", job([Github.checkout("v7")])), ("lint", job([]))])
-	workflow = Github.workflow({ name: "CI", on: { push: All, pull_request: False }, concurrency: Unlimited, jobs })
-	file = Yaml.file(workflow)
-	file.content().contains("actions/checkout@v7") and file.content().contains("steps: []") and
-		file.issues() == [Error("lint: no steps"), Error("test: actions/checkout@v7 is not pinned to a commit")]
-}

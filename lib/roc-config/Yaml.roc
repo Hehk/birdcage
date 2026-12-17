@@ -44,5 +44,6 @@ expect Yaml.encode(Map([("a: b", Text("hello\n\"world\""))])) == "\"a: b\": \"he
 expect {
 	jobs : List({ enabled : Bool, engine : [Sqlite, Mysql], retries : U64 })
 	jobs = [{ enabled: True, engine: Sqlite, retries: 2 }]
-	Yaml.encode(Value.from({ jobs: jobs })) == "jobs:\n  - enabled: true\n    engine: \"sqlite\"\n    retries: 2\n"
+	file = Yaml.file({ value: Value.from({ jobs: jobs }), issues: [Warning("review")] })
+	file.content() == "jobs:\n  - enabled: true\n    engine: \"sqlite\"\n    retries: 2\n" and file.issues() == [Warning("review")]
 }
