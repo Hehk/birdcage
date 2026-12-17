@@ -226,11 +226,11 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 	search_sessions! : Storage, Str => Try(List(Candidate), Error)
 	search_sessions! = |Storage.{ db, .. }, query| Database.many!(db, Queries.routing_candidates({ term: query.trim() }))
 
-	Dialogue : { turn_id : I64, kind : Str, content : Str }
-	read_turns! : Storage, Str, U32, U32 => Try(List(Dialogue), Error)
-	read_turns! = |Storage.{ db, .. }, session, offset, count| {
+	Dialogue : { event_id : I64, turn_id : Option(I64), kind : Str, phase : Option(Str), content : Str }
+	read_dialogue! : Storage, Str, I64, I64 => Try(List(Dialogue), Error)
+	read_dialogue! = |Storage.{ db, .. }, session, from_id, page_size| {
 		_ = Database.one!(db, Queries.require_worker({ id: session }))?
-		Database.many!(db, Queries.read_turns({ session, turn_count: count.to_i64(), turn_offset: offset.to_i64() }))
+		Database.many!(db, Queries.read_dialogue({ session, from_id, page_size }))
 	}
 
 	error_message : Error -> Str

@@ -212,26 +212,35 @@ Queries := [].{
 		}
 	}
 
-	read_turns : { session : Str, turn_offset : I64, turn_count : I64 } -> Query([Many], { turn_id : I64, kind : Str, content : Str })
-	read_turns = |args| {
+	read_dialogue : { session : Str, from_id : I64, page_size : I64 } -> Query([Many], { event_id : I64, turn_id : Option(I64), kind : Str, phase : Option(Str), content : Str })
+	read_dialogue = |args| {
 		sql =
-			\\WITH selected AS (
-			\\    SELECT turn_id, input_id, end_id FROM turns WHERE session_id = ?1
-			\\    ORDER BY turn_id LIMIT ?3 OFFSET ?2
-			\\)
-			\\SELECT t.turn_id, e.kind, substr(e.content, 1, 1600) AS content
-			\\FROM selected t JOIN session_events e ON e.session_id = ?1
-			\\    AND e.event_id BETWEEN t.input_id AND coalesce(t.end_id, (SELECT max(event_id) FROM session_events))
-			\\WHERE e.kind IN ('message_received', 'assistant', 'turn_failed')
-			\\  AND e.content IS NOT NULL
-			\\ORDER BY t.turn_id, e.event_id LIMIT 100
+			\\SELECT event_id, turn_id, kind, phase, coalesce(content, '') AS content
+			\\FROM session_events
+			\\WHERE session_id = ?1 AND event_id >= ?2
+			\\  AND kind IN ('message_received', 'assistant', 'turn_failed')
+			\\ORDER BY event_id LIMIT ?3
 		{
 			sql,
-			params: [Text(args.session), Integer(args.turn_offset), Integer(args.turn_count)],
+			params: [Text(args.session), Integer(args.from_id), Integer(args.page_size)],
 			mode: Many,
 			parse: |row| match row {
-				[Integer(v0), Text(v1), Text(v2)] => Ok({ turn_id: v0, kind: v1, content: v2 })
-				_ => Err(DecodeFailed("read_turns"))
+				[Integer(v0), v1, Text(v2), v3, Text(v4)] => Ok({
+					event_id: v0,
+					turn_id: match v1 {
+						Null => None
+						Integer(x) => Some(x)
+						_ => return Err(DecodeFailed("read_dialogue.turn_id"))
+					},
+					kind: v2,
+					phase: match v3 {
+						Null => None
+						Text(x) => Some(x)
+						_ => return Err(DecodeFailed("read_dialogue.phase"))
+					},
+					content: v4,
+				})
+				_ => Err(DecodeFailed("read_dialogue"))
 			},
 		}
 	}
@@ -265,7 +274,12 @@ Queries := [].{
 			\\    SELECT min(event_id) FROM session_events WHERE session_id = c.id AND kind = 'message_received'
 			\\)
 			\\LEFT JOIN excerpts AS outcome ON outcome.event_id = coalesce(
-			\\    (SELECT max(event_id) FROM session_events WHERE session_id = c.id AND kind IN ('turn_succeeded', 'turn_failed')),
+			\\    (SELECT CASE f.kind WHEN 'turn_failed' THEN f.event_id ELSE (
+			\\        SELECT max(a.event_id) FROM session_events AS a
+			\\        WHERE a.turn_id = f.turn_id AND a.session_id = c.id AND a.kind = 'assistant'
+			\\    ) END FROM session_events AS f
+			\\    WHERE f.session_id = c.id AND f.kind IN ('turn_succeeded', 'turn_failed')
+			\\    ORDER BY f.event_id DESC LIMIT 1),
 			\\    (SELECT max(event_id) FROM session_events WHERE session_id = c.id AND kind = 'assistant')
 			\\)
 			\\LEFT JOIN excerpts AS active ON active.event_id = (

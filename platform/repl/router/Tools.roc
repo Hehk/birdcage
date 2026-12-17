@@ -7,9 +7,10 @@ Tools := [].{
 	## Find live sessions by ID or literal text in titles, summaries, or message history (ASCII case-insensitive).
 	sessions_search! : Str => Try(Str, Str)
 
-	## Read dialogue from a window of turns: session ID, zero-based offset from oldest, count (1–20).
-	## Returns ordered JSON rows with turn_id, kind and content excerpts, up to 16 KiB.
-	sessions_read! : Str, U32, U32 => Try(Str, Str)
+	## Read worker dialogue by session ID and cursor. Pass "" to start, then pass the returned next_cursor until it is "".
+	## Returns JSON { entries, next_cursor }. Entries contain event_id, turn_id, kind, phase, and content, all strings.
+	## turn_id and phase are "" when absent. Join consecutive content fragments with the same event_id, without a separator.
+	sessions_read! : Str, Str => Try(Str, Str)
 
 	## Start a worker with this instruction. Returns its new session ID.
 	create_session! : Str => Try(Str, Str)

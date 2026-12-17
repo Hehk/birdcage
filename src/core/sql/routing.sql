@@ -1,14 +1,9 @@
--- name: read_turns :many
-WITH selected AS (
-    SELECT turn_id, input_id, end_id FROM turns WHERE session_id = sqlc.arg(session)
-    ORDER BY turn_id LIMIT sqlc.arg(turn_count) OFFSET sqlc.arg(turn_offset)
-)
-SELECT t.turn_id, e.kind, substr(e.content, 1, 1600) AS content
-FROM selected t JOIN session_events e ON e.session_id = sqlc.arg(session)
-    AND e.event_id BETWEEN t.input_id AND coalesce(t.end_id, (SELECT max(event_id) FROM session_events))
-WHERE e.kind IN ('message_received', 'assistant', 'turn_failed')
-  AND e.content IS NOT NULL
-ORDER BY t.turn_id, e.event_id LIMIT 100;
+-- name: read_dialogue :many
+SELECT event_id, turn_id, kind, phase, coalesce(content, '') AS content
+FROM session_events
+WHERE session_id = sqlc.arg(session) AND event_id >= sqlc.arg(from_id)
+  AND kind IN ('message_received', 'assistant', 'turn_failed')
+ORDER BY event_id LIMIT sqlc.arg(page_size);
 
 -- name: routing_candidates :many
 WITH candidates AS (
@@ -37,7 +32,12 @@ LEFT JOIN excerpts AS first ON first.event_id = (
     SELECT min(event_id) FROM session_events WHERE session_id = c.id AND kind = 'message_received'
 )
 LEFT JOIN excerpts AS outcome ON outcome.event_id = coalesce(
-    (SELECT max(event_id) FROM session_events WHERE session_id = c.id AND kind IN ('turn_succeeded', 'turn_failed')),
+    (SELECT CASE f.kind WHEN 'turn_failed' THEN f.event_id ELSE (
+        SELECT max(a.event_id) FROM session_events AS a
+        WHERE a.turn_id = f.turn_id AND a.session_id = c.id AND a.kind = 'assistant'
+    ) END FROM session_events AS f
+    WHERE f.session_id = c.id AND f.kind IN ('turn_succeeded', 'turn_failed')
+    ORDER BY f.event_id DESC LIMIT 1),
     (SELECT max(event_id) FROM session_events WHERE session_id = c.id AND kind = 'assistant')
 )
 LEFT JOIN excerpts AS active ON active.event_id = (
