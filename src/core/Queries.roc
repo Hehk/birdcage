@@ -111,29 +111,6 @@ Queries := [].{
 		}
 	}
 
-	recent_chat : { before_id : I64 } -> Query([Many], { role : Str, content : Str })
-	recent_chat = |args| {
-		sql =
-			\\WITH recent AS (
-			\\    SELECT event_id, kind, content FROM session_events
-			\\    WHERE session_id = 'router' AND event_id < ?1
-			\\      AND (kind IN ('user', 'turn_succeeded', 'turn_failed') OR message_role = 'user')
-			\\    ORDER BY event_id DESC LIMIT 20
-			\\)
-			\\SELECT CAST(CASE kind WHEN 'turn_succeeded' THEN 'assistant' WHEN 'turn_failed' THEN 'error' ELSE 'user' END AS TEXT) AS role,
-			\\       substr(content, 1, 2000) AS content
-			\\FROM recent ORDER BY event_id
-		{
-			sql,
-			params: [Integer(args.before_id)],
-			mode: Many,
-			parse: |row| match row {
-				[Text(v0), Text(v1)] => Ok({ role: v0, content: v1 })
-				_ => Err(DecodeFailed("recent_chat"))
-			},
-		}
-	}
-
 	insert_input : { session : Str, role : Option(Str), content : Option(Str), source : Option(I64) } -> Query([One], { event_id : I64 })
 	insert_input = |args| {
 		sql =
@@ -514,24 +491,18 @@ Queries := [].{
 		}
 	}
 
-	turn_events : { session : Str, opening : I64, turn : Option(I64) } -> Query([Many], { event_id : I64, kind : Str, message_role : Option(Str), content : Option(Str), tool : Option(Str), call_id : Option(Str), arguments : Option(Str), tool_call_event_id : Option(I64) })
-	turn_events = |args| {
+	conversation_events : { session : Str, opening : I64 } -> Query([Many], { event_id : I64, kind : Str, message_role : Option(Str), content : Option(Str), tool : Option(Str), call_id : Option(Str), arguments : Option(Str), tool_call_event_id : Option(I64) })
+	conversation_events = |args| {
 		sql =
 			\\SELECT event_id, kind, message_role, content, tool, call_id, arguments, tool_call_event_id
-			\\FROM session_events
-			\\WHERE session_id = ?1 AND event_id > ?2
-			\\  AND (kind = 'message_received' OR turn_id = ?3)
+			\\FROM session_activity
+			\\WHERE session_id = ?1 AND kind != 'turn_started'
+			\\  -- Direct submissions are chat history, not new instructions to a running router.
+			\\  AND (kind != 'user' OR event_id < ?2)
 			\\ORDER BY event_id
 		{
 			sql,
-			params: [
-				Text(args.session),
-				Integer(args.opening),
-				match args.turn {
-					None => Null
-					Some(v) => Integer(v)
-				},
-			],
+			params: [Text(args.session), Integer(args.opening)],
 			mode: Many,
 			parse: |row| match row {
 				[Integer(v0), Text(v1), v2, v3, v4, v5, v6, v7] => Ok({
@@ -540,35 +511,35 @@ Queries := [].{
 					message_role: match v2 {
 						Null => None
 						Text(x) => Some(x)
-						_ => return Err(DecodeFailed("turn_events.message_role"))
+						_ => return Err(DecodeFailed("conversation_events.message_role"))
 					},
 					content: match v3 {
 						Null => None
 						Text(x) => Some(x)
-						_ => return Err(DecodeFailed("turn_events.content"))
+						_ => return Err(DecodeFailed("conversation_events.content"))
 					},
 					tool: match v4 {
 						Null => None
 						Text(x) => Some(x)
-						_ => return Err(DecodeFailed("turn_events.tool"))
+						_ => return Err(DecodeFailed("conversation_events.tool"))
 					},
 					call_id: match v5 {
 						Null => None
 						Text(x) => Some(x)
-						_ => return Err(DecodeFailed("turn_events.call_id"))
+						_ => return Err(DecodeFailed("conversation_events.call_id"))
 					},
 					arguments: match v6 {
 						Null => None
 						Text(x) => Some(x)
-						_ => return Err(DecodeFailed("turn_events.arguments"))
+						_ => return Err(DecodeFailed("conversation_events.arguments"))
 					},
 					tool_call_event_id: match v7 {
 						Null => None
 						Integer(x) => Some(x)
-						_ => return Err(DecodeFailed("turn_events.tool_call_event_id"))
+						_ => return Err(DecodeFailed("conversation_events.tool_call_event_id"))
 					},
 				})
-				_ => Err(DecodeFailed("turn_events"))
+				_ => Err(DecodeFailed("conversation_events"))
 			},
 		}
 	}
@@ -747,32 +718,6 @@ Queries := [].{
 			parse: |row| match row {
 				[Integer(v0)] => Ok({ event_id: v0 })
 				_ => Err(DecodeFailed("finish_turn"))
-			},
-		}
-	}
-
-	prior_messages : { session : Str, opening : I64 } -> Query([Many], { event_id : I64, kind : Str, content : Option(Str) })
-	prior_messages = |args| {
-		sql =
-			\\SELECT event_id, kind, content FROM session_events
-			\\WHERE session_id = ?1 AND event_id < ?2
-			\\  AND (kind IN ('assistant', 'message_received') OR (kind = 'turn_succeeded' AND content != ''))
-			\\ORDER BY event_id
-		{
-			sql,
-			params: [Text(args.session), Integer(args.opening)],
-			mode: Many,
-			parse: |row| match row {
-				[Integer(v0), Text(v1), v2] => Ok({
-					event_id: v0,
-					kind: v1,
-					content: match v2 {
-						Null => None
-						Text(x) => Some(x)
-						_ => return Err(DecodeFailed("prior_messages.content"))
-					},
-				})
-				_ => Err(DecodeFailed("prior_messages"))
 			},
 		}
 	}

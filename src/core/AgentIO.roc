@@ -1,4 +1,5 @@
 import AgentSession
+import Conversation
 import Storage
 import Repl
 import OpenAI
@@ -16,7 +17,7 @@ AgentIO := [].{
 			reasoning: { effort: "medium" },
 			tools: [repl_tool(tools)],
 		},
-	)
+	).map_err(OpenAI.error_message)
 
 	commit! : Storage, Str, I64, AgentSession.Write => Try(AgentSession.Ack, Storage.Error)
 	commit! = |storage, session, turn, write| match write {
@@ -40,7 +41,7 @@ AgentIO := [].{
 		}
 	}
 
-	run_tool! : Repl, Storage.PendingCall => Try(Str, Str)
+	run_tool! : Repl, Conversation.PendingCall => Try(Str, Str)
 	run_tool! = |runtime, call| {
 		result = match repl_source(call.arguments) {
 			Ok(source) => runtime.run!(call.event_id, source)?

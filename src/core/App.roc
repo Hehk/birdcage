@@ -1,6 +1,5 @@
 import AgentSession
 import Conversation
-import OpenAI
 import Storage
 
 App := [].{
@@ -90,10 +89,10 @@ remove = |state, id| { sessions: state.sessions.remove(id) }
 
 expect {
 	call = { name: "repl", call_id: "assign", arguments: "{}" }
-	router = Conversation.init(Router, []).apply([Call(9, call)]) ?? {
+	router = Conversation.init([]).apply([Call(9, call)]) ?? {
 		crash "invalid router history"
 	}
-	worker = Conversation.init(Worker, [{ role: "user", content: "review everything" }])
+	worker = Conversation.init([{ role: "user", content: "review everything" }])
 	(initial, _) = App.init([])
 	(routing, _) = App.update(initial, Loaded("router", { id: 7, conversation: router, follow_up: None }))
 	(both, work) = App.update(routing, Loaded("w", { id: 8, conversation: worker, follow_up: None }))
@@ -113,7 +112,7 @@ expect {
 			before_commit = sending == both and writes == [Deliver(delivery)] and unchanged == both and failed == [Send("router tool", Err("queue full"))]
 			isolated = immediate == [Send("router tool", Ok("w"))] and retrying.sessions.get("router") == Ok(sender)
 			corrected = match retry {
-				[Launch("w", next, Model(input))] => next != request and input == worker.input.append(OpenAI.message_item({ role: "user", content: "only the parser" }))
+				[Launch("w", next, Model(conversation))] => next != request and conversation.history == worker.history.append(Message({ role: "user", content: "only the parser" }))
 				_ => False
 			}
 			before_commit and isolated and corrected and late == retrying and duplicate == []
@@ -124,7 +123,7 @@ expect {
 
 expect {
 	call = { name: "repl", call_id: "report", arguments: "{}" }
-	conversation = Conversation.init(Worker, []).apply([Call(33, call)]) ?? {
+	conversation = Conversation.init([]).apply([Call(33, call)]) ?? {
 		crash "invalid worker history"
 	}
 	(initial, loads) = App.init(["w"])
@@ -144,7 +143,7 @@ expect {
 
 expect {
 	call = { name: "repl", call_id: "report", arguments: "{}" }
-	conversation = Conversation.init(Worker, []).apply([Call(33, call)]) ?? {
+	conversation = Conversation.init([]).apply([Call(33, call)]) ?? {
 		crash "invalid worker history"
 	}
 	(initial, _) = App.init([])
@@ -167,13 +166,13 @@ expect {
 	delivery = { to: "w", via: Create(7, "router tool"), content: "review" }
 	message = { id: 1, role: "user", content: "review" }
 	(delivered, receipt) = App.update(initial, DeliveryFinished(delivery, Ok(message)))
-	conversation = Conversation.init(Worker, [{ role: "user", content: "review" }])
+	conversation = Conversation.init([{ role: "user", content: "review" }])
 	(opened, jobs) = App.update(delivered, Loaded("w", { id: 2, conversation, follow_up: InitialMetadata("review") }))
 	(interrupted, reports) = App.update(opened, Interrupted("w", "QueueFull"))
 	(_, retry) = App.update(interrupted, DeliveryFinished({ ..delivery, via: Direct }, Ok({ ..message, id: 3 })))
 	match (opened.sessions.get("w"), jobs) {
 		(Ok(worker), [Launch("w", request, Model(input)), GenerateMetadata("w", "review")]) => {
-			receipt == [Send("router tool", Ok("w")), Load("w")] and request == worker.request and input == conversation.input and
+			receipt == [Send("router tool", Ok("w")), Load("w")] and request == worker.request and input == conversation and
 				reports == [Report("w", "QueueFull")] and retry == [Load("w")]
 		}
 		_ => False
@@ -182,7 +181,7 @@ expect {
 
 expect {
 	(initial, _) = App.init([])
-	conversation = Conversation.init(Router, [])
+	conversation = Conversation.init([])
 	(running, _) = App.update(initial, Loaded("router", { id: 7, conversation, follow_up: None }))
 	router = running.sessions.get("router") ?? {
 		crash "missing router"

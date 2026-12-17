@@ -1,8 +1,9 @@
--- name: turn_events :many
+-- name: conversation_events :many
 SELECT event_id, kind, message_role, content, tool, call_id, arguments, tool_call_event_id
-FROM session_events
-WHERE session_id = sqlc.arg(session) AND event_id > sqlc.arg(opening)
-  AND (kind = 'message_received' OR turn_id = sqlc.arg(turn))
+FROM session_activity
+WHERE session_id = sqlc.arg(session) AND kind != 'turn_started'
+  -- Direct submissions are chat history, not new instructions to a running router.
+  AND (kind != 'user' OR event_id < sqlc.arg(opening))
 ORDER BY event_id;
 
 -- name: turn_tail :one
@@ -38,9 +39,3 @@ SELECT o.session_id, sqlc.arg(kind), o.turn_id, sqlc.arg(content), sqlc.arg(pare
        strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
 FROM turns o WHERE o.turn_id = sqlc.arg(turn) AND o.session_id = sqlc.arg(session) AND o.end_id IS NULL
 RETURNING event_id;
-
--- name: prior_messages :many
-SELECT event_id, kind, content FROM session_events
-WHERE session_id = sqlc.arg(session) AND event_id < sqlc.arg(opening)
-  AND (kind IN ('assistant', 'message_received') OR (kind = 'turn_succeeded' AND content != ''))
-ORDER BY event_id;

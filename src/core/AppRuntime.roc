@@ -4,7 +4,6 @@ import pf.Stderr
 import AgentIO
 import AgentSession
 import App
-import OpenAI
 import Repl
 import RouterAgent
 import Session
@@ -113,13 +112,13 @@ perform! : AppRuntime.Inbox, Storage, Str, Str, AgentSession.Request, AgentSessi
 perform! = |inbox, storage, key, id, request, job| {
 	router = id == Storage.router_session_id
 	event = match job {
-		Model(input) => {
+		Model(conversation) => {
 			response = if router {
-				RouterAgent.model!(key, input)
+				RouterAgent.model!(key, conversation)
 			} else {
-				WorkerAgent.model!(key, input)
+				WorkerAgent.model!(key, conversation)
 			}
-			ModelReplied(request, response.map_err(OpenAI.error_message))
+			ModelReplied(request, response)
 		}
 		Tool(call) => {
 			runtime = Repl.{
