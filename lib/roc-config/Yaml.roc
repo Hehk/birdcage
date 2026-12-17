@@ -1,9 +1,15 @@
-Yaml := [Text(Str), Number(U64), Flag(Bool), Seq(List(Yaml)), Map(List((Str, Yaml)))].{
-	encode : Yaml -> Str
+import Config
+import Value
+
+Yaml := [].{
+	file : Config.Document -> Config.File
+	file = |doc| Config.text(encode(doc.value)).report(doc.issues)
+
+	encode : Value -> Str
 	encode = |value| "${render(value)}\n"
 }
 
-render : Yaml -> Str
+render : Value -> Str
 render = |value| match value {
 	Text(text) => Json.to_str(text)
 	Number(n) => n.to_str()
@@ -14,7 +20,7 @@ render = |value| match value {
 	Map(fields) => Str.join_with(fields.map(render_field), "\n")
 }
 
-render_field : (Str, Yaml) -> Str
+render_field : (Str, Value) -> Str
 render_field = |(key, item)| {
 	prefix = "${key_text(key)}:"
 	match item {
@@ -34,3 +40,10 @@ key_text = |key| {
 
 expect Yaml.encode(Map([("on", Seq([Text("push")])), ("name", Text("true"))])) == "\"on\":\n  - \"push\"\nname: \"true\"\n"
 expect Yaml.encode(Map([("a: b", Text("hello\n\"world\""))])) == "\"a: b\": \"hello\\n\\\"world\\\"\"\n"
+
+expect {
+	jobs : List({ enabled : Bool, engine : [Sqlite, Mysql], retries : U64 })
+	jobs = [{ enabled: True, engine: Sqlite, retries: 2 }]
+	file = Yaml.file({ value: Value.from({ jobs: jobs }), issues: [Warning("review")] })
+	file.content() == "jobs:\n  - enabled: true\n    engine: \"sqlite\"\n    retries: 2\n" and file.issues() == [Warning("review")]
+}
