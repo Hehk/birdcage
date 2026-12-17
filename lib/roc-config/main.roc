@@ -2,7 +2,7 @@ platform "roc-config"
 	requires {
 		main : Config
 	}
-	exposes [Config, Yaml]
+	exposes [Config, Value, Yaml]
 	packages {}
 	provides { "roc_main": render }
 	targets: {
@@ -13,6 +13,7 @@ platform "roc-config"
 	}
 
 import Config
+import Value
 import Yaml
 
 render : {} -> { files : List({ path : Str, content : Str }), issues : List(Config.Issue) }

@@ -1,6 +1,9 @@
+import Value
+
 Diagnostic : [At(Str, Config.Issue), Conflict(Str, Str)]
 
 Config :: { files : Dict(Str, Str), diagnostics : List(Diagnostic) }.{
+	Document : { value : Value, issues : List(Issue) }
 	Issue : [Error(Str), Warning(Str)]
 	Severity : [Error, Warning]
 

@@ -1,11 +1,11 @@
 import config.Config
-import config.Yaml
+import config.Value
 
 Github := [].{
 	Workflow : { name : Str, on : Triggers, concurrency : [Unlimited, CancelPrevious(Str)], jobs : Dict(JobId, Job) }
 	Triggers : { push : [Never, All, Branch(Str)], pull_request : Bool }
 	Job : { runs_on : [UbuntuLatest, Ubuntu2404], timeout : [Default, Minutes(U16)], steps : List(Step) }
-	Step : [Run(Str), Uses({ action : Str, ref : Str, inputs : List((Str, Yaml)) })]
+	Step : [Run(Str), Uses({ action : Str, ref : Str, inputs : List((Str, Value)) })]
 	Rule : Workflow -> List(Config.Issue)
 
 	JobId :: { value : Str }.{
@@ -44,14 +44,13 @@ Github := [].{
 	uses : Str, Str -> Step
 	uses = |action, ref| Uses({ action, ref, inputs: [] })
 
-	workflow : Workflow -> Config.File
+	workflow : Workflow -> Config.Document
 	workflow = |ci| workflow_with_rules(ci, [require_pinned_actions(Error), require_job_timeout(Warning)])
 
-	workflow_with_rules : Workflow, List(Rule) -> Config.File
+	workflow_with_rules : Workflow, List(Rule) -> Config.Document
 	workflow_with_rules = |ci, rules| {
-		Config.text(yaml(ci))
-			.report(validate(ci))
-			.report(rules.join_map(|rule| rule(ci)))
+		value: workflow_value(ci),
+		issues: validate(ci).concat(rules.join_map(|rule| rule(ci))),
 	}
 
 	require_pinned_actions : Config.Severity -> Rule
@@ -96,19 +95,19 @@ id_start = |c| (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or c == '_'
 id_char : U8 -> Bool
 id_char = |c| id_start(c) or c == '-' or (c >= '0' and c <= '9')
 
-yaml : Github.Workflow -> Str
-yaml = |ci| {
+workflow_value : Github.Workflow -> Value
+workflow_value = |ci| {
 	fields = [
 		("name", Text(ci.name)),
-		("on", triggers_yaml(ci.on)),
-		("permissions", Map([("contents", Text("read"))])),
+		("on", triggers_value(ci.on)),
+		("permissions", Value.from({ contents: "read" })),
 	]
 	with_concurrency = match ci.concurrency {
 		Unlimited => fields
 		CancelPrevious(group) => fields.append(("concurrency", Map([("group", Text(group)), ("cancel-in-progress", Flag(True))])))
 	}
-	jobs = ci.jobs.to_list().map(|(id, job)| (id.to_str(), job_yaml(job)))
-	Yaml.encode(Map(with_concurrency.append(("jobs", Map(jobs)))))
+	jobs = ci.jobs.to_list().map(|(id, job)| (id.to_str(), job_value(job)))
+	Map(with_concurrency.append(("jobs", Map(jobs))))
 }
 
 is_sha : Str -> Bool
@@ -117,18 +116,18 @@ is_sha = |ref| {
 	bytes.len() == 40 and bytes.all(|c| (c >= 'a' and c <= 'f') or (c >= '0' and c <= '9'))
 }
 
-triggers_yaml : Github.Triggers -> Yaml
-triggers_yaml = |triggers| {
+triggers_value : Github.Triggers -> Value
+triggers_value = |triggers| {
 	push = match triggers.push {
 		Never => []
 		All => [("push", Map([]))]
-		Branch(name) => [("push", Map([("branches", Seq([Text(name)]))]))]
+		Branch(name) => [("push", Value.from({ branches: [name] }))]
 	}
 	Map(if (triggers.pull_request) push.append(("pull_request", Map([]))) else push)
 }
 
-job_yaml : Github.Job -> Yaml
-job_yaml = |job| {
+job_value : Github.Job -> Value
+job_value = |job| {
 	runner = match job.runs_on {
 		UbuntuLatest => "ubuntu-latest"
 		Ubuntu2404 => "ubuntu-24.04"
@@ -138,12 +137,12 @@ job_yaml = |job| {
 		Default => fields
 		Minutes(n) => fields.append(("timeout-minutes", Number(n.to_u64())))
 	}
-	Map(timed.append(("steps", Seq(job.steps.map(step_yaml)))))
+	Map(timed.append(("steps", Seq(job.steps.map(step_value)))))
 }
 
-step_yaml : Github.Step -> Yaml
-step_yaml = |step| match step {
-	Run(command) => Map([("run", Text(command))])
+step_value : Github.Step -> Value
+step_value = |step| match step {
+	Run(command) => Value.from({ run: command })
 	Uses({ action, ref, inputs }) => {
 		fields = [("uses", Text("${action}@${ref}"))]
 		Map(if (inputs.is_empty()) fields else fields.append(("with", Map(inputs))))
@@ -153,8 +152,7 @@ step_yaml = |step| match step {
 expect {
 	job = { runs_on: UbuntuLatest, timeout: Default, steps: [Github.checkout("v7"), Run("just test")] }
 	workflow = { name: "CI", on: { push: All, pull_request: False }, concurrency: Unlimited, jobs: Dict.single("test", job) }
-	file = Github.workflow(workflow)
-	file.content().contains("actions/checkout@v7") and file.issues() == [Error("test: actions/checkout@v7 is not pinned to a commit"), Warning("test: no job timeout")]
+	Github.workflow(workflow).issues == [Error("test: actions/checkout@v7 is not pinned to a commit"), Warning("test: no job timeout")]
 }
 
 expect {
@@ -163,7 +161,7 @@ expect {
 	job = { runs_on: UbuntuLatest, timeout: Minutes(5), steps: [pinned, unpinned] }
 	workflow = { name: "CI", on: { push: Never, pull_request: True }, concurrency: Unlimited, jobs: Dict.single("test", job) }
 	rules = [Github.require_job_timeout(Error), Github.require_pinned_actions(Warning)]
-	match Github.workflow_with_rules(workflow, rules).issues() {
+	match Github.workflow_with_rules(workflow, rules).issues {
 		[Warning(message)] => message.contains("example/setup")
 		_ => False
 	}
@@ -172,11 +170,10 @@ expect {
 expect {
 	job = { runs_on: UbuntuLatest, timeout: Default, steps: [] }
 	ci = { name: "CI", on: { push: Never, pull_request: False }, concurrency: Unlimited, jobs: Dict.single("lint", job) }
-	file = Github.workflow_with_rules(ci, [])
-	file.content().contains("steps: []") and file.issues() == [Error("workflow has no triggers"), Error("lint: no steps")]
+	Github.workflow_with_rules(ci, []).issues == [Error("workflow has no triggers"), Error("lint: no steps")]
 }
 
-expect Github.workflow({ name: "CI", on: { push: All, pull_request: False }, concurrency: Unlimited, jobs: Dict.empty() }).issues() == [Error("workflow has no jobs")]
+expect Github.workflow({ name: "CI", on: { push: All, pull_request: False }, concurrency: Unlimited, jobs: Dict.empty() }).issues == [Error("workflow has no jobs")]
 
 expect Github.JobId.parse("") == Err(Empty)
 expect ["0test", "-lint", "é"].all(|raw| Github.JobId.parse(raw) == Err(InvalidStart))
