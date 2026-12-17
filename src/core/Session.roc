@@ -23,11 +23,11 @@ Session := [].{
 	}
 
 	continue! : Storage, Str, I64 => Try(List(Storage.Message), [InvalidSessionId, ReadSessionFailed(Storage.Error), CreateWorkspaceFailed(File.DirectoryError)])
-	continue! = |storage, id, turn| {
+	continue! = |storage, id, opening| {
 		if !is_session_id(id) {
 			return Err(InvalidSessionId)
 		}
-		history = storage.prior_messages!(id, turn).map_err(|error| ReadSessionFailed(error))?
+		history = storage.prior_messages!(id, opening).map_err(|error| ReadSessionFailed(error))?
 		File.create_dir_all!(paths(storage, id).workspace).map_err(|error| CreateWorkspaceFailed(error))?
 		Ok(history)
 	}

@@ -9,7 +9,7 @@ RouterAgent := [].{
 
 	load! : Storage => Try(App.Opening, Str)
 	load! = |storage| {
-		{ id, opening, inbox, events } = storage.load_turn!(Storage.router_session_id).map_err(Storage.error_message)?
+		{ id, opening, events } = storage.load_turn!(Storage.router_session_id).map_err(Storage.error_message)?
 		recent_chat = storage.recent_chat!(opening.id).map_err(Storage.error_message)?
 		message = { role: opening.role, content: opening.content }
 		messages = [
@@ -17,7 +17,7 @@ RouterAgent := [].{
 			{ role: "user", content: Json.to_str({ message, recent_chat }) },
 		]
 		conversation = Conversation.init(Router, messages).apply(events)?
-		Ok({ id, conversation, inbox, follow_up: None })
+		Ok({ id, conversation, follow_up: None })
 	}
 }
 

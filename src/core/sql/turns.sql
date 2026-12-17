@@ -1,18 +1,13 @@
--- name: interrupted_turn :one
-SELECT o.turn_id, o.input_id, o.role, o.content FROM turn_openings o
-JOIN open_turns t ON t.turn_id = o.turn_id
-WHERE o.session_id = sqlc.arg(session);
-
 -- name: turn_events :many
--- The agent already has the opening input. Later messages belong at attachment time.
 SELECT event_id, kind, message_role, content, tool, call_id, arguments, tool_call_event_id
-FROM turn_items WHERE turn_id = sqlc.arg(turn) AND parent_id != turn_id
-ORDER BY position;
+FROM session_events
+WHERE session_id = sqlc.arg(session) AND event_id > sqlc.arg(opening)
+  AND (kind = 'message_received' OR turn_id = sqlc.arg(turn))
+ORDER BY event_id;
 
 -- name: turn_tail :one
-SELECT e.event_id FROM turn_items AS e JOIN open_turns t ON t.turn_id = e.turn_id
-WHERE e.turn_id = sqlc.arg(turn)
-ORDER BY e.position DESC LIMIT 1;
+SELECT CAST(coalesce((SELECT max(event_id) FROM session_events WHERE turn_id = t.turn_id), t.input_id) AS INTEGER) AS event_id
+FROM turns t WHERE t.turn_id = sqlc.arg(turn) AND t.end_id IS NULL;
 
 -- name: append_text :exec
 INSERT INTO session_events (session_id, kind, content, turn_id, parent_id, created_at)
@@ -41,11 +36,11 @@ SELECT event_id FROM session_events WHERE turn_id = sqlc.arg(turn) AND kind IN (
 INSERT INTO session_events (session_id, kind, turn_id, content, parent_id, source_event_id, created_at)
 SELECT o.session_id, sqlc.arg(kind), o.turn_id, sqlc.arg(content), sqlc.arg(parent), o.input_id,
        strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-FROM turn_openings o WHERE o.turn_id = sqlc.arg(turn) AND o.session_id = sqlc.arg(session)
+FROM turns o WHERE o.turn_id = sqlc.arg(turn) AND o.session_id = sqlc.arg(session) AND o.end_id IS NULL
 RETURNING event_id;
 
 -- name: prior_messages :many
-SELECT event_id, kind, content FROM turn_items
-WHERE session_id = sqlc.arg(session) AND turn_id < CAST(sqlc.arg(turn) AS INTEGER)
+SELECT event_id, kind, content FROM session_events
+WHERE session_id = sqlc.arg(session) AND event_id < sqlc.arg(opening)
   AND (kind IN ('assistant', 'message_received') OR (kind = 'turn_succeeded' AND content != ''))
-ORDER BY position;
+ORDER BY event_id;

@@ -5,7 +5,7 @@ VALUES ('router', 'user', sqlc.arg(content), strftime('%Y-%m-%dT%H:%M:%fZ', 'now
 RETURNING event_id;
 
 -- name: router_source :one
-SELECT input_id FROM turn_openings WHERE session_id = 'router' AND turn_id = sqlc.arg(turn);
+SELECT CAST(input_id AS INTEGER) AS input_id FROM turns WHERE session_id = 'router' AND turn_id = sqlc.arg(turn);
 
 -- name: recent_chat :many
 WITH recent AS (

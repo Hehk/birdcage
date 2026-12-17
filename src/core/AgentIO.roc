@@ -20,10 +20,6 @@ AgentIO := [].{
 
 	commit! : Storage, Str, I64, AgentSession.Write => Try(AgentSession.Ack, Storage.Error)
 	commit! = |storage, session, turn, write| match write {
-		Attach(batch) => {
-			storage.attach_messages!(turn, batch)?
-			Ok(Attached)
-		}
 		Accept(items) => Ok(BlockAccepted(storage.accept_block!(session, turn, items)?))
 		Save(call, output) => {
 			storage.finish_call!(session, turn, call, output)?

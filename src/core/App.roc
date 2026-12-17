@@ -7,7 +7,7 @@ App := [].{
 	State : { sessions : Dict(Str, AgentSession.State) }
 	Submission : [Route(Str), Direct({ to : Str, content : Str })]
 	Delivery(mailbox) : { to : Str, content : Str, via : [Chat, Direct, Create(I64, mailbox), To(I64, mailbox), Summary(Str, mailbox)] }
-	Opening : { id : I64, conversation : Conversation, inbox : List(Storage.Incoming), follow_up : [None, InitialMetadata(Str)] }
+	Opening : { id : I64, conversation : Conversation, follow_up : [None, InitialMetadata(Str)] }
 	Action(mailbox) : [
 		Submit(Submission),
 		SendRequested(Str, AgentSession.Request, AgentSession.Send, mailbox),
@@ -51,7 +51,7 @@ App := [].{
 		DeliveryFinished({ to, via, .. }, Ok(message)) => {
 			(next, effects) = match state.sessions.get(to) {
 				Err(_) => (state, [Load(to)])
-				Ok(session) => apply(state, to, AgentSession.update(session, Received(message)))
+				Ok(session) => apply(state, to, AgentSession.update(session, Received({ role: message.role, content: message.content })))
 			}
 			match via {
 				Chat | Direct => (next, effects)
@@ -60,7 +60,7 @@ App := [].{
 			}
 		}
 		Loaded(id, opening) => {
-			(next, effects) = apply(state, id, AgentSession.init(opening.id, opening.conversation, opening.inbox))
+			(next, effects) = apply(state, id, AgentSession.init(opening.id, opening.conversation))
 			match opening.follow_up {
 				None => (next, effects)
 				InitialMetadata(text) => (next, effects.append(GenerateMetadata(id, text)))
@@ -95,8 +95,8 @@ expect {
 	}
 	worker = Conversation.init(Worker, [{ role: "user", content: "review everything" }])
 	(initial, _) = App.init([])
-	(routing, _) = App.update(initial, Loaded("router", { id: 7, conversation: router, inbox: [], follow_up: None }))
-	(both, work) = App.update(routing, Loaded("w", { id: 8, conversation: worker, inbox: [], follow_up: None }))
+	(routing, _) = App.update(initial, Loaded("router", { id: 7, conversation: router, follow_up: None }))
+	(both, work) = App.update(routing, Loaded("w", { id: 8, conversation: worker, follow_up: None }))
 
 	match (routing.sessions.get("router"), work) {
 		(Ok(sender), [Launch("w", request, Model(_))]) => {
@@ -107,8 +107,7 @@ expect {
 			(unchanged, failed) = App.update(sending, DeliveryFinished(delivery, Err("queue full")))
 			(delivered, immediate) = App.update(sending, DeliveryFinished(delivery, Ok(message)))
 			reply = SessionAction("w", ModelReplied(request, Ok([ToolCall(call)])))
-			(stale, effects) = App.update(delivered, reply)
-			(retrying, retry) = App.update(stale, SessionAction("w", Committed(Attached)))
+			(retrying, retry) = App.update(delivered, reply)
 			(late, duplicate) = App.update(retrying, reply)
 
 			before_commit = sending == both and writes == [Deliver(delivery)] and unchanged == both and failed == [Send("router tool", Err("queue full"))]
@@ -117,7 +116,7 @@ expect {
 				[Launch("w", next, Model(input))] => next != request and input == worker.input.append(OpenAI.message_item({ role: "user", content: "only the parser" }))
 				_ => False
 			}
-			before_commit and isolated and effects == [Commit("w", 8, Attach([message]))] and corrected and late == retrying and duplicate == []
+			before_commit and isolated and corrected and late == retrying and duplicate == []
 		}
 		_ => False
 	}
@@ -129,7 +128,7 @@ expect {
 		crash "invalid worker history"
 	}
 	(initial, loads) = App.init(["w"])
-	(running, jobs) = App.update(initial, Loaded("w", { id: 20, conversation, inbox: [], follow_up: None }))
+	(running, jobs) = App.update(initial, Loaded("w", { id: 20, conversation, follow_up: None }))
 	match jobs {
 		[Launch("w", request, Tool(_))] => {
 			(_, summary) = App.update(running, SendRequested("w", request, Summary("tested"), "worker tool"))
@@ -149,7 +148,7 @@ expect {
 		crash "invalid worker history"
 	}
 	(initial, _) = App.init([])
-	(running, jobs) = App.update(initial, Loaded("w", { id: 20, conversation, inbox: [], follow_up: None }))
+	(running, jobs) = App.update(initial, Loaded("w", { id: 20, conversation, follow_up: None }))
 	match jobs {
 		[Launch("w", request, Tool(_))] => {
 			send = SendRequested("w", request, Summary("late"), "old tool")
@@ -169,7 +168,7 @@ expect {
 	message = { id: 1, role: "user", content: "review" }
 	(delivered, receipt) = App.update(initial, DeliveryFinished(delivery, Ok(message)))
 	conversation = Conversation.init(Worker, [{ role: "user", content: "review" }])
-	(opened, jobs) = App.update(delivered, Loaded("w", { id: 2, conversation, inbox: [], follow_up: InitialMetadata("review") }))
+	(opened, jobs) = App.update(delivered, Loaded("w", { id: 2, conversation, follow_up: InitialMetadata("review") }))
 	(interrupted, reports) = App.update(opened, Interrupted("w", "QueueFull"))
 	(_, retry) = App.update(interrupted, DeliveryFinished({ ..delivery, via: Direct }, Ok({ ..message, id: 3 })))
 	match (opened.sessions.get("w"), jobs) {
@@ -184,7 +183,7 @@ expect {
 expect {
 	(initial, _) = App.init([])
 	conversation = Conversation.init(Router, [])
-	(running, _) = App.update(initial, Loaded("router", { id: 7, conversation, inbox: [], follow_up: None }))
+	(running, _) = App.update(initial, Loaded("router", { id: 7, conversation, follow_up: None }))
 	router = running.sessions.get("router") ?? {
 		crash "missing router"
 	}

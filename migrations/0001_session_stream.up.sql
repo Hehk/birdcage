@@ -19,7 +19,7 @@ CREATE TABLE session_events (
     event_id INTEGER PRIMARY KEY,
     session_id TEXT NOT NULL REFERENCES sessions(id),
     kind TEXT NOT NULL CHECK (kind IN (
-        'session_state', 'user', 'message_received', 'turn_started', 'input_attached',
+        'session_state', 'user', 'message_received', 'turn_started',
         'assistant', 'reasoning', 'tool_call', 'tool_result', 'turn_succeeded', 'turn_failed'
     )),
     message_role TEXT CHECK (message_role IN ('user', 'worker')),
@@ -35,8 +35,8 @@ CREATE TABLE session_events (
     CHECK ((kind = 'message_received') = (message_role IS NOT NULL)),
     CHECK ((kind IN ('session_state', 'user', 'message_received', 'turn_started')) = (turn_id IS NULL)),
     CHECK ((turn_id IS NULL) = (parent_id IS NULL)),
-    CHECK ((kind IN ('turn_started', 'input_attached', 'tool_call')) = (content IS NULL)),
-    CHECK (kind != 'input_attached' OR source_event_id IS NOT NULL),
+    CHECK ((kind IN ('turn_started', 'tool_call')) = (content IS NULL)),
+    CHECK (kind != 'turn_started' OR source_event_id IS NOT NULL),
     CHECK ((kind = 'tool_result') = (tool_call_event_id IS NOT NULL))
 ) STRICT;
 
@@ -71,43 +71,32 @@ FROM sessions s;
 
 CREATE INDEX session_event_order ON session_events(session_id, event_id);
 CREATE INDEX activity_order ON session_events(session_id, event_id)
-    WHERE kind NOT IN ('input_attached', 'session_state');
+    WHERE kind != 'session_state';
 CREATE INDEX inbox ON session_events(session_id, event_id) WHERE kind = 'message_received';
 CREATE INDEX turn_starts ON session_events(session_id, event_id) WHERE kind = 'turn_started';
 CREATE INDEX turn_events ON session_events(turn_id) WHERE turn_id IS NOT NULL;
 CREATE UNIQUE INDEX tool_result ON session_events(tool_call_event_id) WHERE kind = 'tool_result';
 CREATE UNIQUE INDEX terminal_event ON session_events(turn_id) WHERE kind IN ('turn_succeeded', 'turn_failed');
-CREATE UNIQUE INDEX one_attachment_per_input ON session_events(source_event_id) WHERE kind = 'input_attached';
-CREATE UNIQUE INDEX turn_opening ON session_events(turn_id) WHERE kind = 'input_attached' AND parent_id = turn_id;
+CREATE UNIQUE INDEX turn_opening ON session_events(source_event_id) WHERE kind = 'turn_started';
+CREATE INDEX session_outcomes ON session_events(session_id, event_id) WHERE kind IN ('turn_succeeded', 'turn_failed');
 
 CREATE VIEW session_activity AS
-SELECT * FROM session_events WHERE kind NOT IN ('input_attached', 'session_state');
+SELECT * FROM session_events WHERE kind != 'session_state';
 
-CREATE VIEW pending_inputs AS
-SELECT e.session_id, e.event_id, e.message_role, e.content
-FROM session_events e WHERE e.kind = 'message_received' AND NOT EXISTS (
-    SELECT 1 FROM session_events a WHERE a.kind = 'input_attached' AND a.source_event_id = e.event_id
-);
+CREATE VIEW turns AS
+SELECT t.session_id, t.event_id AS turn_id, t.source_event_id AS input_id, f.event_id AS end_id
+FROM session_events t LEFT JOIN session_events f
+    ON f.turn_id = t.event_id AND f.kind IN ('turn_succeeded', 'turn_failed')
+WHERE t.kind = 'turn_started';
 
-CREATE VIEW open_turns AS
-SELECT started.session_id, started.event_id AS turn_id
-FROM session_events started WHERE started.kind = 'turn_started' AND NOT EXISTS (
-    SELECT 1 FROM session_events finished
-    WHERE finished.kind IN ('turn_succeeded', 'turn_failed') AND finished.turn_id = started.event_id
-);
-
-CREATE VIEW turn_openings AS
-SELECT t.session_id, t.event_id AS turn_id, m.event_id AS input_id, m.message_role AS role, m.content
-FROM session_events a
-JOIN session_events t ON t.event_id = a.turn_id
-JOIN session_events m ON m.event_id = a.source_event_id
-WHERE a.kind = 'input_attached' AND a.parent_id = a.turn_id
-  AND t.kind = 'turn_started' AND m.kind = 'message_received';
-
--- The attachment supplies the position in the turn, the message keeps its identity.
-CREATE VIEW turn_items AS
-SELECT step.event_id AS position, step.session_id, step.turn_id, step.parent_id,
-       e.event_id, e.kind, e.message_role, e.content, e.tool, e.call_id, e.arguments, e.tool_call_event_id
-FROM session_events step JOIN session_events e ON e.event_id =
-    CASE WHEN step.kind = 'input_attached' THEN step.source_event_id ELSE step.event_id END
-WHERE step.turn_id IS NOT NULL;
+-- A turn can only finish with an empty inbox. The first receipt after it opens the next turn.
+CREATE VIEW pending_turns AS
+SELECT s.id AS session_id, m.event_id AS input_id, m.message_role, m.content, t.event_id AS turn_id
+FROM sessions s JOIN session_events m ON m.event_id = (
+    SELECT min(event_id) FROM session_events
+    WHERE session_id = s.id AND kind = 'message_received' AND event_id > coalesce((
+        SELECT max(event_id) FROM session_events
+        WHERE session_id = s.id AND kind IN ('turn_succeeded', 'turn_failed')
+    ), 0)
+)
+LEFT JOIN session_events t ON t.kind = 'turn_started' AND t.source_event_id = m.event_id;

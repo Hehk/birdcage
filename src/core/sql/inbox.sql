@@ -4,24 +4,13 @@ VALUES (sqlc.arg(session), 'message_received', sqlc.arg(role), sqlc.arg(content)
 RETURNING event_id;
 
 -- name: pending_sessions :many
-SELECT session_id FROM open_turns
-UNION
-SELECT session_id FROM pending_inputs;
+SELECT session_id FROM pending_turns ORDER BY session_id;
 
--- name: claim_input :one
-INSERT INTO session_events (session_id, kind, created_at)
-SELECT e.session_id, 'turn_started', strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-FROM pending_inputs AS e
-WHERE e.event_id = sqlc.arg(input) AND e.session_id = sqlc.arg(session)
-  AND NOT EXISTS (SELECT 1 FROM open_turns AS active WHERE active.session_id = e.session_id)
+-- name: pending_turn :one
+SELECT input_id, message_role, content, turn_id FROM pending_turns WHERE session_id = sqlc.arg(session);
+
+-- name: start_turn :one
+INSERT INTO session_events (session_id, kind, source_event_id, created_at)
+SELECT p.session_id, 'turn_started', p.input_id, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+FROM pending_turns p WHERE p.session_id = sqlc.arg(session) AND p.turn_id IS NULL
 RETURNING event_id;
-
--- name: attach_input :one
-INSERT INTO session_events (session_id, kind, source_event_id, parent_id, turn_id, created_at)
-SELECT e.session_id, 'input_attached', e.event_id, sqlc.arg(parent), t.turn_id, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-FROM pending_inputs e JOIN open_turns t ON t.session_id = e.session_id
-WHERE e.event_id = sqlc.arg(input) AND t.turn_id = sqlc.arg(turn)
-RETURNING event_id;
-
--- name: pending_messages :many
-SELECT event_id, message_role, content FROM pending_inputs WHERE session_id = sqlc.arg(session) ORDER BY event_id;

@@ -1,19 +1,19 @@
 -- name: read_turns :many
-WITH turns AS (
-    SELECT event_id FROM session_events
-    WHERE session_id = sqlc.arg(session) AND kind = 'turn_started'
-    ORDER BY event_id LIMIT sqlc.arg(turn_count) OFFSET sqlc.arg(turn_offset)
+WITH selected AS (
+    SELECT turn_id, input_id, end_id FROM turns WHERE session_id = sqlc.arg(session)
+    ORDER BY turn_id LIMIT sqlc.arg(turn_count) OFFSET sqlc.arg(turn_offset)
 )
-SELECT t.event_id AS turn_id, e.kind, substr(e.content, 1, 1600) AS content
-FROM turns AS t JOIN turn_items AS e ON e.turn_id = t.event_id
-WHERE e.session_id = sqlc.arg(session) AND e.kind IN ('message_received', 'assistant', 'turn_succeeded', 'turn_failed')
+SELECT t.turn_id, e.kind, substr(e.content, 1, 1600) AS content
+FROM selected t JOIN session_events e ON e.session_id = sqlc.arg(session)
+    AND e.event_id BETWEEN t.input_id AND coalesce(t.end_id, (SELECT max(event_id) FROM session_events))
+WHERE e.kind IN ('message_received', 'assistant', 'turn_succeeded', 'turn_failed')
   AND e.content IS NOT NULL
-ORDER BY t.event_id, e.position LIMIT 100;
+ORDER BY t.turn_id, e.event_id LIMIT 100;
 
 -- name: routing_candidates :many
 WITH candidates AS (
     SELECT s.id, coalesce(s.title, s.auto_title) AS title, s.summary,
-           (SELECT max(turn_id) FROM open_turns WHERE session_id = s.id) AS active_turn,
+           (SELECT turn_id FROM pending_turns WHERE session_id = s.id) AS active_turn,
            (SELECT max(event_id) FROM session_activity WHERE session_id = s.id) AS activity
     FROM sessions AS s
     WHERE s.kind = 'worker' AND s.deleted_at IS NULL AND (
@@ -41,7 +41,7 @@ LEFT JOIN excerpts AS outcome ON outcome.event_id = coalesce(
     (SELECT max(event_id) FROM session_events WHERE session_id = c.id AND kind = 'assistant')
 )
 LEFT JOIN excerpts AS active ON active.event_id = (
-    SELECT max(event_id) FROM turn_items
-    WHERE turn_id = c.active_turn AND session_id = c.id AND kind = 'message_received'
+    SELECT max(event_id) FROM session_events
+    WHERE c.active_turn IS NOT NULL AND session_id = c.id AND kind = 'message_received'
 )
 ORDER BY c.active_turn IS NOT NULL DESC, c.activity DESC, c.id;

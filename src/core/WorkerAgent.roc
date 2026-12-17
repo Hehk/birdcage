@@ -12,8 +12,8 @@ WorkerAgent := [].{
 
 	load! : Storage, Str => Try(App.Opening, Str)
 	load! = |storage, session| {
-		{ id, opening, inbox, events } = storage.load_turn!(session).map_err(Storage.error_message)?
-		history = Session.continue!(storage, session, id).map_err(|error| continue_session_message(session, error))?
+		{ id, opening, events } = storage.load_turn!(session).map_err(Storage.error_message)?
+		history = Session.continue!(storage, session, opening.id).map_err(|error| continue_session_message(session, error))?
 		messages = history.append({ role: opening.role, content: opening.content })
 		conversation = Conversation.init(Worker, messages).apply(events)?
 		follow_up = if storage.needs_initial_metadata!(session, id) == Ok(True) {
@@ -21,7 +21,7 @@ WorkerAgent := [].{
 		} else {
 			None
 		}
-		Ok({ id, conversation, inbox, follow_up })
+		Ok({ id, conversation, follow_up })
 	}
 
 	generate_metadata! : Storage, Str, Str, Str => {}

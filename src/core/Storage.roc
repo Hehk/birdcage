@@ -90,54 +90,28 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 
 	send_input! = |Storage.{ db, .. }, turn, session, text| transaction!(db, || insert_input!(db, session, text, router_source!(db, turn)?))
 
-	claim_input! : Storage, Str, I64 => Try(I64, Error)
-	claim_input! = |Storage.{ db, .. }, session_id, event_id| transaction!(
-		db,
-		|| {
-			match Database.optional!(db, Queries.claim_input({ input: event_id, session: session_id }))? {
-				None => Err(InputUnavailable)
-				Some({ event_id: turn_id }) => {
-					attach_input!(db, event_id, turn_id, turn_id)?
-					Ok(turn_id)
-				}
-			}
-		},
-	)
-
-	load_turn! : Storage, Str => Try({ id : I64, opening : Incoming, inbox : List(Incoming), events : List(TurnEvent) }, Error)
-	load_turn! = |storage, session| {
-		Storage.{ db, .. } = storage
-		rows = Database.many!(db, Queries.pending_messages({ session: session }))?
-		var $inbox = []
-		for { event_id, message_role, content } in rows {
-			$inbox = $inbox.append(incoming(event_id, message_role, content)?)
-		}
-		match Database.optional!(db, Queries.interrupted_turn({ session: session }))? {
-			Some({ turn_id, input_id, role, content }) => {
-				opening = incoming(input_id, role, content)?
-				events = storage.turn_events!(turn_id)?
-				Ok({ id: turn_id, opening, inbox: $inbox, events })
-			}
-			None => match $inbox {
-				[] => Err(InputUnavailable)
-				[opening, .. as inbox] => Ok({ id: storage.claim_input!(session, opening.id)?, opening, inbox, events: [] })
-			}
-		}
-	}
-
 	ToolCall : OpenAI.ToolCall
 	PendingCall : { name : Str, call_id : Str, arguments : Str, event_id : I64 }
 	Answer : { reasoning : List(OpenAI.ReasoningItem), text : Str }
 	TurnEvent : [Message(Message), Assistant(Str), Reasoning(OpenAI.ReasoningItem), Call(I64, ToolCall), ToolResult({ call_event_id : I64, output : Str })]
 
-	turn_events! : Storage, I64 => Try(List(TurnEvent), Error)
-	turn_events! = |Storage.{ db, .. }, turn| {
-		rows = Database.many!(db, Queries.turn_events({ turn: Some(turn) }))?
+	load_turn! : Storage, Str => Try({ id : I64, opening : Incoming, events : List(TurnEvent) }, Error)
+	load_turn! = |Storage.{ db, .. }, session| {
+		pending = match Database.optional!(db, Queries.pending_turn({ session: session }))? {
+			None => return Err(InputUnavailable)
+			Some(row) => row
+		}
+		opening = incoming(pending.input_id, pending.message_role, pending.content)?
+		id = match pending.turn_id {
+			Some(turn) => turn
+			None => Database.one!(db, Queries.start_turn({ session: session }))?.event_id
+		}
+		rows = Database.many!(db, Queries.turn_events({ session, opening: opening.id, turn: Some(id) }))?
 		var $events = []
 		for row in rows {
 			$events = $events.append(turn_event(row)?)
 		}
-		Ok($events)
+		Ok({ id, opening, events: $events })
 	}
 
 	accept_block! : Storage, Str, I64, List(OpenAI.Reply) => Try(List(I64), Error)
@@ -189,19 +163,6 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 		},
 	)
 
-	attach_messages! : Storage, I64, List(Incoming) => Try({}, Error)
-	attach_messages! = |Storage.{ db, .. }, turn, batch| transaction!(
-		db,
-		|| {
-			var $parent = turn_tail!(db, turn)?
-			for entry in batch {
-				attach_input!(db, entry.id, $parent, turn)?
-				$parent = entry.id
-			}
-			Ok({})
-		},
-	)
-
 	needs_initial_metadata! : Storage, Str, I64 => Try(Bool, Error)
 	needs_initial_metadata! = |Storage.{ db, .. }, session, turn| {
 		row = Database.optional!(db, Queries.needs_initial_metadata({ session, turn }))?
@@ -234,9 +195,9 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 	)
 
 	prior_messages! : Storage, Str, I64 => Try(List(Message), Error)
-	prior_messages! = |Storage.{ db, .. }, session, turn| {
+	prior_messages! = |Storage.{ db, .. }, session, opening| {
 		_ = Database.one!(db, Queries.require_worker({ id: session }))?
-		rows = Database.many!(db, Queries.prior_messages({ session, turn }))?
+		rows = Database.many!(db, Queries.prior_messages({ session, opening }))?
 		var $messages = []
 		for row in rows {
 			role = if row.kind == "message_received" {
@@ -305,7 +266,7 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 	error_message = |error| match error {
 		EmptyInstruction => "Expected a nonempty instruction"
 		NotFound => "Session not found"
-		InputUnavailable => "Input is missing or already consumed"
+		InputUnavailable => "No pending input"
 		UnexpectedRow => "Unexpected SQLite row"
 		DecodeFailed(name) => "Unexpected SQLite row for ${name}"
 		UnknownEvent(kind) => "Unexpected turn event: ${kind}"
@@ -381,9 +342,7 @@ insert_input! = |db, session, text, source| {
 	receive!(db, session, "user", text, Some(source))
 }
 
-attach_input! = |db, input, parent, turn| Database.one!(db, Queries.attach_input({ input, parent: Some(parent), turn })).map_ok(|_| {})
-
-turn_tail! = |db, turn| match Database.optional!(db, Queries.turn_tail({ turn: Some(turn) }))? {
+turn_tail! = |db, turn| match Database.optional!(db, Queries.turn_tail({ turn: turn }))? {
 	Some({ event_id }) => Ok(event_id)
 	None => Err(TurnNotFound(turn))
 }
