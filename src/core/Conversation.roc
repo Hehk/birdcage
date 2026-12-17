@@ -4,15 +4,40 @@ Conversation := {
 	calls : List(PendingCall),
 	round : U64,
 }.{
-	Message : { role : Str, content : Str }
-	ToolCall : { name : Str, call_id : Str, arguments : Str }
-	PendingCall : { name : Str, call_id : Str, arguments : Str, event_id : I64 }
+	Role : [User, Worker, Direct, Developer]
+	Message : { role : Role, content : Str }
+	Tool : [Repl({ source : Str })]
+	ToolCall : { call_id : Str, tool : Tool }
+	PendingCall : { event_id : I64, call : ToolCall }
+	Phase : [Commentary, FinalAnswer, Unspecified]
 	# Reasoning is opaque replay data. Only the model provider interprets it.
-	Reply : [Text(Str), ToolCall(ToolCall), Reasoning(Str)]
+	Reply : [Assistant(Str, Phase), ToolCall(ToolCall), Reasoning(Str)]
 	Block : List(Reply)
-	Answer : { reasoning : List(Str), text : Str }
-	Event : [Message(Message), Assistant(Str), Reasoning(Str), Call(I64, ToolCall), ToolResult({ call_event_id : I64, output : Str }), Finished(Try(Str, Str))]
-	Item : [Message(Message), Assistant(Str), Reasoning(Str), Call(ToolCall), ToolResult({ call_id : Str, output : Str }), Failure(Str)]
+	Event : [Message(Message), Assistant(Str, Phase), Reasoning(Str), Call(I64, ToolCall), ToolResult({ call_event_id : I64, output : Str }), Finished(Try({}, Str))]
+	Item : [Message(Message), Assistant(Str, Phase), Reasoning(Str), Call(ToolCall), ToolResult({ call_id : Str, output : Str }), Failure(Str)]
+
+	role_name : Role -> Str
+	role_name = |role| match role {
+		User => "user"
+		Worker => "worker"
+		Direct => "direct"
+		Developer => "developer"
+	}
+
+	parse_phase : [None, Some(Str)] -> Try(Phase, [InvalidPhase(Str)])
+	parse_phase = |name| match name {
+		None => Ok(Unspecified)
+		Some("commentary") => Ok(Commentary)
+		Some("final_answer") => Ok(FinalAnswer)
+		Some(other) => Err(InvalidPhase(other))
+	}
+
+	phase_name : Phase -> [None, Some(Str)]
+	phase_name = |phase| match phase {
+		Unspecified => None
+		Commentary => Some("commentary")
+		FinalAnswer => Some("final_answer")
+	}
 
 	is_eq : Conversation, Conversation -> Bool
 	is_eq = |a, b| a.history == b.history and a.inbox == b.inbox and a.calls == b.calls and a.round == b.round
@@ -31,34 +56,31 @@ Conversation := {
 		self
 	}
 
-	block : Try(Block, Str) -> Try([Tools(Block), Answer(Answer)], Str)
+	block : Try(Block, Str) -> Try(Block, Str)
 	block = |response| {
 		replies = response?
 		var $ids = []
-		var $text = []
-		var $reasoning = []
 		for reply in replies {
 			match reply {
 				ToolCall(call) => {
-					if call.name != "repl" or call.call_id.trim().is_empty() or $ids.any(|id| id == call.call_id) {
+					if $ids.any(|id| id == call.call_id) {
 						return Err("Invalid tool call")
 					}
 					$ids = $ids.append(call.call_id)
 				}
-				Text(part) => {
-					$text = $text.append(part)
-				}
-				Reasoning(item) => {
-					$reasoning = $reasoning.append(item)
-				}
+				Assistant(_, _) | Reasoning(_) => {}
 			}
 		}
-		if $ids.is_empty() {
-			Ok(Answer({ reasoning: $reasoning, text: Str.join_with($text, "") }))
-		} else {
-			Ok(Tools(replies))
-		}
+		Ok(replies)
 	}
+
+	ends_turn : Block -> Bool
+	ends_turn = |items| !items.any(
+		|item| match item {
+			ToolCall(_) => True
+			_ => False
+		},
+	)
 
 	committed_events : Block, List(I64) -> Try(List(Event), Str)
 	committed_events = |proposal, ids| {
@@ -66,7 +88,7 @@ Conversation := {
 		var $events = []
 		for item in proposal {
 			event = match item {
-				Text(text) => Assistant(text)
+				Assistant(text, phase) => Assistant(text, phase)
 				Reasoning(reasoning) => Reasoning(reasoning)
 				ToolCall(call) => match $remaining {
 					[] => return Err("Missing committed tool call ID")
@@ -81,7 +103,11 @@ Conversation := {
 		if !$remaining.is_empty() {
 			return Err("Unexpected committed tool call ID")
 		}
-		Ok($events)
+		if ids.is_empty() {
+			Ok($events.append(Finished(Ok({}))))
+		} else {
+			Ok($events)
+		}
 	}
 
 	apply : Conversation, List(Event) -> Try(Conversation, Str)
@@ -95,17 +121,16 @@ Conversation := {
 					if !prior.calls.is_empty() {
 						return Err("Turn finished with pending tool calls")
 					}
-					item = match outcome {
-						Ok(answer) => Assistant(answer)
-						Err(detail) => Failure(detail)
+					match outcome {
+						Ok({}) => { ..prior, round: 0 }
+						Err(detail) => { ..prior, history: prior.history.append(Failure(detail)), round: 0 }
 					}
-					{ ..prior, history: prior.history.append(item), round: 0 }
 				}
 				Reasoning(item) => { ..prior, history: prior.history.append(Reasoning(item)) }
-				Assistant(text) => { ..prior, history: prior.history.append(Assistant(text)) }
+				Assistant(text, phase) => { ..prior, history: prior.history.append(Assistant(text, phase)) }
 				Call(event_id, call) => {
 					..prior,
-					calls: prior.calls.append({ name: call.name, call_id: call.call_id, arguments: call.arguments, event_id }),
+					calls: prior.calls.append({ event_id, call }),
 					history: prior.history.append(Call(call)),
 					round: if prior.calls.is_empty() {
 						prior.round + 1
@@ -114,7 +139,7 @@ Conversation := {
 					},
 				}
 				ToolResult({ call_event_id, output }) => match prior.calls {
-					[call, .. as rest] if call.event_id == call_event_id => {
+					[{ event_id, call }, .. as rest] if event_id == call_event_id => {
 						result = ToolResult({ call_id: call.call_id, output })
 						updated = { ..prior, calls: rest, history: prior.history.append(result) }
 						updated.drain()
@@ -128,11 +153,11 @@ Conversation := {
 }
 
 expect {
-	a = { name: "repl", call_id: "a", arguments: "{}" }
+	a = { call_id: "a", tool: Repl({ source: "1" }) }
 	b = { ..a, call_id: "b" }
 	c = { ..a, call_id: "c" }
-	first = { role: "user", content: "only the parser" }
-	second = { role: "user", content: "include tests" }
+	first = { role: User, content: "only the parser" }
+	second = { role: User, content: "include tests" }
 	log = [
 		Call(10, a),
 		Call(11, b),
@@ -147,6 +172,6 @@ expect {
 }
 
 expect {
-	log = [Call(10, { name: "repl", call_id: "a", arguments: "{}" }), ToolResult({ call_event_id: 11, output: "wrong" })]
+	log = [Call(10, { call_id: "a", tool: Repl({ source: "1" }) }), ToolResult({ call_event_id: 11, output: "wrong" })]
 	Conversation.init([]).apply(log).is_err()
 }

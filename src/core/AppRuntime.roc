@@ -153,5 +153,5 @@ deliver! = |storage, { via, to, content }| {
 		Create(turn, _) => storage.create_worker!(turn, to, content)
 		To(turn, _) => storage.send_input!(turn, to, content)
 	}
-	Ok({ id: id.map_err(Storage.error_message)?, role: "user", content })
+	Ok({ id: id.map_err(Storage.error_message)?, message: { role: User, content } })
 }

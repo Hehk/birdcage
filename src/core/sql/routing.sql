@@ -6,7 +6,7 @@ WITH selected AS (
 SELECT t.turn_id, e.kind, substr(e.content, 1, 1600) AS content
 FROM selected t JOIN session_events e ON e.session_id = sqlc.arg(session)
     AND e.event_id BETWEEN t.input_id AND coalesce(t.end_id, (SELECT max(event_id) FROM session_events))
-WHERE e.kind IN ('message_received', 'assistant', 'turn_succeeded', 'turn_failed')
+WHERE e.kind IN ('message_received', 'assistant', 'turn_failed')
   AND e.content IS NOT NULL
 ORDER BY t.turn_id, e.event_id LIMIT 100;
 
@@ -22,7 +22,7 @@ WITH candidates AS (
         OR instr(lower(s.summary), lower(sqlc.arg(term)))
         OR EXISTS (
             SELECT 1 FROM session_events AS e
-            WHERE e.session_id = s.id AND e.kind IN ('message_received', 'assistant', 'turn_succeeded', 'turn_failed')
+            WHERE e.session_id = s.id AND e.kind IN ('message_received', 'assistant', 'turn_failed')
               AND instr(lower(e.content), lower(sqlc.arg(term)))
         )
     )

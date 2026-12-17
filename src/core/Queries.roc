@@ -5,10 +5,10 @@ Queries := [].{
 	Command : { sql : Str, params : List(Cell) }
 	Query(mode, row) : { mode : mode, sql : Str, params : List(Cell), parse : List(Cell) -> Try(row, [DecodeFailed(Str)]) }
 
-	session_events : { session : Str, after_id : I64, page_size : I64 } -> Query([Many], { id : I64, kind : Str, message_role : Option(Str), content : Option(Str), parent_id : Option(I64), turn_id : Option(I64), source_event_id : Option(I64), tool_call_event_id : Option(I64), tool : Option(Str), call_id : Option(Str), arguments : Option(Str), created_at : Str })
+	session_events : { session : Str, after_id : I64, page_size : I64 } -> Query([Many], { id : I64, kind : Str, message_role : Option(Str), phase : Option(Str), content : Option(Str), parent_id : Option(I64), turn_id : Option(I64), source_event_id : Option(I64), tool_call_event_id : Option(I64), tool : Option(Str), call_id : Option(Str), arguments : Option(Str), created_at : Str })
 	session_events = |args| {
 		sql =
-			\\SELECT e.event_id AS id, e.kind, e.message_role, e.content,
+			\\SELECT e.event_id AS id, e.kind, e.message_role, e.phase, e.content,
 			\\       e.parent_id, e.turn_id, e.source_event_id,
 			\\       e.tool_call_event_id, e.tool, e.call_id, e.arguments, e.created_at
 			\\FROM session_activity e
@@ -19,7 +19,7 @@ Queries := [].{
 			params: [Text(args.session), Integer(args.after_id), Integer(args.page_size)],
 			mode: Many,
 			parse: |row| match row {
-				[Integer(v0), Text(v1), v2, v3, v4, v5, v6, v7, v8, v9, v10, Text(v11)] => Ok({
+				[Integer(v0), Text(v1), v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, Text(v12)] => Ok({
 					id: v0,
 					kind: v1,
 					message_role: match v2 {
@@ -27,47 +27,52 @@ Queries := [].{
 						Text(x) => Some(x)
 						_ => return Err(DecodeFailed("session_events.message_role"))
 					},
-					content: match v3 {
+					phase: match v3 {
+						Null => None
+						Text(x) => Some(x)
+						_ => return Err(DecodeFailed("session_events.phase"))
+					},
+					content: match v4 {
 						Null => None
 						Text(x) => Some(x)
 						_ => return Err(DecodeFailed("session_events.content"))
 					},
-					parent_id: match v4 {
+					parent_id: match v5 {
 						Null => None
 						Integer(x) => Some(x)
 						_ => return Err(DecodeFailed("session_events.parent_id"))
 					},
-					turn_id: match v5 {
+					turn_id: match v6 {
 						Null => None
 						Integer(x) => Some(x)
 						_ => return Err(DecodeFailed("session_events.turn_id"))
 					},
-					source_event_id: match v6 {
+					source_event_id: match v7 {
 						Null => None
 						Integer(x) => Some(x)
 						_ => return Err(DecodeFailed("session_events.source_event_id"))
 					},
-					tool_call_event_id: match v7 {
+					tool_call_event_id: match v8 {
 						Null => None
 						Integer(x) => Some(x)
 						_ => return Err(DecodeFailed("session_events.tool_call_event_id"))
 					},
-					tool: match v8 {
+					tool: match v9 {
 						Null => None
 						Text(x) => Some(x)
 						_ => return Err(DecodeFailed("session_events.tool"))
 					},
-					call_id: match v9 {
+					call_id: match v10 {
 						Null => None
 						Text(x) => Some(x)
 						_ => return Err(DecodeFailed("session_events.call_id"))
 					},
-					arguments: match v10 {
+					arguments: match v11 {
 						Null => None
 						Text(x) => Some(x)
 						_ => return Err(DecodeFailed("session_events.arguments"))
 					},
-					created_at: v11,
+					created_at: v12,
 				})
 				_ => Err(DecodeFailed("session_events"))
 			},
@@ -217,7 +222,7 @@ Queries := [].{
 			\\SELECT t.turn_id, e.kind, substr(e.content, 1, 1600) AS content
 			\\FROM selected t JOIN session_events e ON e.session_id = ?1
 			\\    AND e.event_id BETWEEN t.input_id AND coalesce(t.end_id, (SELECT max(event_id) FROM session_events))
-			\\WHERE e.kind IN ('message_received', 'assistant', 'turn_succeeded', 'turn_failed')
+			\\WHERE e.kind IN ('message_received', 'assistant', 'turn_failed')
 			\\  AND e.content IS NOT NULL
 			\\ORDER BY t.turn_id, e.event_id LIMIT 100
 		{
@@ -245,7 +250,7 @@ Queries := [].{
 			\\        OR instr(lower(s.summary), lower(?1))
 			\\        OR EXISTS (
 			\\            SELECT 1 FROM session_events AS e
-			\\            WHERE e.session_id = s.id AND e.kind IN ('message_received', 'assistant', 'turn_succeeded', 'turn_failed')
+			\\            WHERE e.session_id = s.id AND e.kind IN ('message_received', 'assistant', 'turn_failed')
 			\\              AND instr(lower(e.content), lower(?1))
 			\\        )
 			\\    )
@@ -491,10 +496,10 @@ Queries := [].{
 		}
 	}
 
-	conversation_events : { session : Str, opening : I64 } -> Query([Many], { event_id : I64, kind : Str, message_role : Option(Str), content : Option(Str), tool : Option(Str), call_id : Option(Str), arguments : Option(Str), tool_call_event_id : Option(I64) })
+	conversation_events : { session : Str, opening : I64 } -> Query([Many], { event_id : I64, kind : Str, message_role : Option(Str), phase : Option(Str), content : Option(Str), tool : Option(Str), call_id : Option(Str), arguments : Option(Str), tool_call_event_id : Option(I64) })
 	conversation_events = |args| {
 		sql =
-			\\SELECT event_id, kind, message_role, content, tool, call_id, arguments, tool_call_event_id
+			\\SELECT event_id, kind, message_role, phase, content, tool, call_id, arguments, tool_call_event_id
 			\\FROM session_activity
 			\\WHERE session_id = ?1 AND kind != 'turn_started'
 			\\  -- Direct submissions are chat history, not new instructions to a running router.
@@ -505,7 +510,7 @@ Queries := [].{
 			params: [Text(args.session), Integer(args.opening)],
 			mode: Many,
 			parse: |row| match row {
-				[Integer(v0), Text(v1), v2, v3, v4, v5, v6, v7] => Ok({
+				[Integer(v0), Text(v1), v2, v3, v4, v5, v6, v7, v8] => Ok({
 					event_id: v0,
 					kind: v1,
 					message_role: match v2 {
@@ -513,27 +518,32 @@ Queries := [].{
 						Text(x) => Some(x)
 						_ => return Err(DecodeFailed("conversation_events.message_role"))
 					},
-					content: match v3 {
+					phase: match v3 {
+						Null => None
+						Text(x) => Some(x)
+						_ => return Err(DecodeFailed("conversation_events.phase"))
+					},
+					content: match v4 {
 						Null => None
 						Text(x) => Some(x)
 						_ => return Err(DecodeFailed("conversation_events.content"))
 					},
-					tool: match v4 {
+					tool: match v5 {
 						Null => None
 						Text(x) => Some(x)
 						_ => return Err(DecodeFailed("conversation_events.tool"))
 					},
-					call_id: match v5 {
+					call_id: match v6 {
 						Null => None
 						Text(x) => Some(x)
 						_ => return Err(DecodeFailed("conversation_events.call_id"))
 					},
-					arguments: match v6 {
+					arguments: match v7 {
 						Null => None
 						Text(x) => Some(x)
 						_ => return Err(DecodeFailed("conversation_events.arguments"))
 					},
-					tool_call_event_id: match v7 {
+					tool_call_event_id: match v8 {
 						Null => None
 						Integer(x) => Some(x)
 						_ => return Err(DecodeFailed("conversation_events.tool_call_event_id"))
@@ -560,11 +570,11 @@ Queries := [].{
 		}
 	}
 
-	append_text : { session : Str, kind : Str, content : Option(Str), turn : Option(I64), parent : Option(I64) } -> Command
+	append_text : { session : Str, kind : Str, content : Option(Str), phase : Option(Str), turn : Option(I64), parent : Option(I64) } -> Command
 	append_text = |args| {
 		sql =
-			\\INSERT INTO session_events (session_id, kind, content, turn_id, parent_id, created_at)
-			\\VALUES (?1, ?2, ?3, ?4, ?5,
+			\\INSERT INTO session_events (session_id, kind, content, phase, turn_id, parent_id, created_at)
+			\\VALUES (?1, ?2, ?3, ?4, ?5, ?6,
 			\\        strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 		{
 			sql,
@@ -572,6 +582,10 @@ Queries := [].{
 				Text(args.session),
 				Text(args.kind),
 				match args.content {
+					None => Null
+					Some(v) => Text(v)
+				},
+				match args.phase {
 					None => Null
 					Some(v) => Text(v)
 				},

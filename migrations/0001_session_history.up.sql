@@ -23,6 +23,7 @@ CREATE TABLE session_events (
         'assistant', 'reasoning', 'tool_call', 'tool_result', 'turn_succeeded', 'turn_failed'
     )),
     message_role TEXT CHECK (message_role IN ('user', 'worker')),
+    phase TEXT CHECK (phase IS NULL OR (kind = 'assistant' AND phase IN ('commentary', 'final_answer'))),
     content TEXT,
     tool TEXT,
     call_id TEXT,
@@ -35,7 +36,7 @@ CREATE TABLE session_events (
     CHECK ((kind = 'message_received') = (message_role IS NOT NULL)),
     CHECK ((kind IN ('session_state', 'user', 'message_received', 'turn_started')) = (turn_id IS NULL)),
     CHECK ((turn_id IS NULL) = (parent_id IS NULL)),
-    CHECK ((kind IN ('turn_started', 'tool_call')) = (content IS NULL)),
+    CHECK ((kind IN ('turn_started', 'tool_call', 'turn_succeeded')) = (content IS NULL)),
     CHECK (kind != 'turn_started' OR source_event_id IS NOT NULL),
     CHECK ((kind = 'tool_result') = (tool_call_event_id IS NOT NULL))
 ) STRICT;

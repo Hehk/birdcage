@@ -1,5 +1,6 @@
 import pf.Sqlite
 import Conversation
+import ToolCodec
 import Database
 import Queries
 import Migrations
@@ -17,6 +18,7 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 		id : I64,
 		kind : Str,
 		message_role : Option(Str),
+		phase : Option(Str),
 		content : Option(Str),
 		parent_id : Option(I64),
 		turn_id : Option(I64),
@@ -49,10 +51,10 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 	ensure_router! : Storage => Try({}, Error)
 	ensure_router! = |Storage.{ db, .. }| Database.optional!(db, Queries.create_session({ id: router_session_id })).map_ok(|_| {})
 
-	Incoming : { id : I64, role : Str, content : Str }
+	Incoming : { id : I64, message : Conversation.Message }
 
 	append_user_message! : Storage, Str => Try(I64, Error)
-	append_user_message! = |Storage.{ db, .. }, message| transaction!(db, || receive!(db, router_session_id, "user", message, None))
+	append_user_message! = |Storage.{ db, .. }, message| transaction!(db, || receive!(db, router_session_id, User, message, None))
 
 	append_session_message! : Storage, Str, Str => Try(I64, Error)
 	append_session_message! = |Storage.{ db, .. }, session, message| transaction!(
@@ -69,8 +71,8 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 			return Err(EmptyInstruction)
 		}
 		content = Json.to_str({ session_id, summary })
-		id = receive!(db, router_session_id, "worker", content, None)?
-		Ok({ id, role: "worker", content })
+		id = receive!(db, router_session_id, Worker, content, None)?
+		Ok({ id, message: { role: Worker, content } })
 	}
 
 	pending_sessions! : Storage => Try(List(Str), Error)
@@ -112,18 +114,22 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 	accept_block! = |Storage.{ db, .. }, session, turn, items| transaction!(
 		db,
 		|| {
+			terminal = Conversation.ends_turn(items)
+			if terminal and finished!(db, turn)? {
+				return Ok([])
+			}
 			var $queue = []
 			for item in items {
 				match item {
-					Text(text) => append_text!(db, session, turn, "assistant", text)?
-					Reasoning(reasoning) => append_text!(db, session, turn, "reasoning", reasoning)?
+					Assistant(text, phase) => append_text!(db, session, turn, "assistant", text, Conversation.phase_name(phase))?
+					Reasoning(reasoning) => append_text!(db, session, turn, "reasoning", reasoning, None)?
 					ToolCall(call) => {
 						parent = turn_tail!(db, turn)?
 						query = Queries.insert_call({
 							session,
-							tool: Some(call.name),
+							tool: Some(ToolCodec.name(call.tool)),
 							call_id: Some(call.call_id),
-							arguments: Some(call.arguments),
+							arguments: Some(ToolCodec.arguments(call.tool)),
 							turn: Some(turn),
 							parent: Some(parent),
 						})
@@ -132,27 +138,30 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 					}
 				}
 			}
+			if terminal {
+				finish_turn!(db, session, turn, "turn_succeeded", None)?
+			}
 			Ok($queue)
 		},
 	)
 
 	finish_call! : Storage, Str, I64, Conversation.PendingCall, Str => Try({}, Error)
-	finish_call! = |Storage.{ db, .. }, session, turn, call, output| transaction!(
+	finish_call! = |Storage.{ db, .. }, session, turn, { event_id, call }, output| transaction!(
 		db,
 		|| {
 			parent = turn_tail!(db, turn)?
 			query = Queries.finish_call({
 				output: Some(output),
 				parent: Some(parent),
-				event: call.event_id,
+				event: event_id,
 				session,
 				turn: Some(turn),
-				tool: Some(call.name),
+				tool: Some(ToolCodec.name(call.tool)),
 				call_id: Some(call.call_id),
 			})
 			match Database.optional!(db, query)? {
 				Some(_) => Ok({})
-				None => Err(CallNotFound(call.event_id))
+				None => Err(CallNotFound(event_id))
 			}
 		},
 	)
@@ -166,25 +175,13 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 	save_initial_metadata! : Storage, Str, Str, Str => Try({}, Error)
 	save_initial_metadata! = |Storage.{ db, .. }, session, title, summary| transaction!(db, || Database.execute!(db, Queries.save_initial_metadata({ session, title, summary })))
 
-	finish_turn! : Storage, Str, I64, Try(Conversation.Answer, Str) => Try({}, Error)
-	finish_turn! = |Storage.{ db, .. }, session, turn, outcome| transaction!(
+	fail_turn! : Storage, Str, I64, Str => Try({}, Error)
+	fail_turn! = |Storage.{ db, .. }, session, turn, detail| transaction!(
 		db,
-		|| {
-			if Database.optional!(db, Queries.finished_turn({ turn: Some(turn) }))? != None {
-				return Ok({})
-			}
-			(kind, content) = match outcome {
-				Ok({ reasoning, text }) => {
-					for item in reasoning {
-						append_text!(db, session, turn, "reasoning", item)?
-					}
-					("turn_succeeded", text)
-				}
-				Err(detail) => ("turn_failed", detail)
-			}
-			parent = turn_tail!(db, turn)?
-			_ = Database.one!(db, Queries.finish_turn({ session, turn, kind, content: Some(content), parent: Some(parent) }))?
+		|| if finished!(db, turn)? {
 			Ok({})
+		} else {
+			finish_turn!(db, session, turn, "turn_failed", Some(detail))
 		},
 	)
 
@@ -261,23 +258,24 @@ required = |value, id, field| match value {
 
 router_source! = |db, turn| Database.one!(db, Queries.router_source({ turn: turn })).map_ok(|row| row.input_id)
 
-turn_event = |{ event_id, kind, message_role, content, tool, call_id, arguments, tool_call_event_id }| match kind {
-	"message_received" => Ok(Message({ role: required(message_role, event_id, "message role")?, content: required(content, event_id, "content")? }))
-	"user" => Ok(Message({ role: "direct", content: required(content, event_id, "content")? }))
-	"assistant" => Ok(Assistant(required(content, event_id, "content")?))
-	"turn_succeeded" => Ok(Finished(Ok(required(content, event_id, "content")?)))
+turn_event = |{ event_id, kind, message_role, phase, content, tool, call_id, arguments, tool_call_event_id }| match kind {
+	"message_received" => Ok(Message(incoming(event_id, message_role, content)?.message))
+	"user" => Ok(Message({ role: Direct, content: required(content, event_id, "content")? }))
+	"assistant" => {
+		parsed = Conversation.parse_phase(phase).map_err(|InvalidPhase(name)| DecodeFailed("event ${event_id.to_str()} phase: ${name}"))?
+		Ok(Assistant(required(content, event_id, "content")?, parsed))
+	}
+	"turn_succeeded" => Ok(Finished(Ok({})))
 	"turn_failed" => Ok(Finished(Err(required(content, event_id, "content")?)))
 	"reasoning" => Ok(Reasoning(required(content, event_id, "content")?))
-	"tool_call" => Ok(
-		Call(
-			event_id,
-			{
-				name: required(tool, event_id, "tool")?,
-				call_id: required(call_id, event_id, "call_id")?,
-				arguments: required(arguments, event_id, "arguments")?,
-			},
-		),
-	)
+	"tool_call" => {
+		call = ToolCodec.decode(
+			required(call_id, event_id, "call_id")?,
+			required(tool, event_id, "tool")?,
+			required(arguments, event_id, "arguments")?,
+		).map_err(|_| DecodeFailed("event ${event_id.to_str()} tool call"))?
+		Ok(Call(event_id, call))
+	}
 	"tool_result" => Ok(
 		ToolResult({
 			call_event_id: required(tool_call_event_id, event_id, "tool_call_event_id")?,
@@ -288,20 +286,45 @@ turn_event = |{ event_id, kind, message_role, content, tool, call_id, arguments,
 }
 
 expect {
-	result = { event_id: 9.I64, kind: "tool_result", message_role: None, content: Some(""), tool: None, call_id: None, arguments: None, tool_call_event_id: Some(7.I64) }
+	row = { event_id: 5.I64, kind: "tool_call", message_role: None, phase: None, content: None, tool: Some("repl"), call_id: Some("a"), arguments: Some("{\"source\":\"123\"}"), tool_call_event_id: None }
+	turn_event(row) == Ok(Call(5, { call_id: "a", tool: Repl({ source: "123" }) })) and turn_event({ ..row, tool: Some("other") }).is_err() and
+		turn_event({ ..row, arguments: Some("{}") }).is_err() and turn_event({ ..row, call_id: Some(" ") }).is_err()
+}
+
+expect {
+	incoming(4.I64, Some("developer"), Some("not an instruction")).is_err()
+}
+
+expect {
+	result = { event_id: 9.I64, kind: "tool_result", message_role: None, phase: None, content: Some(""), tool: None, call_id: None, arguments: None, tool_call_event_id: Some(7.I64) }
 	turn_event(result) == Ok(ToolResult({ call_event_id: 7, output: "" })) and
 		turn_event({ ..result, content: None }) == Err(MissingEventField(9, "content")) and
 			turn_event({ ..result, tool_call_event_id: None }) == Err(MissingEventField(9, "tool_call_event_id"))
 }
 
 expect {
-	row = { event_id: 7.I64, kind: "reasoning", message_role: None, content: Some("opaque"), tool: None, call_id: None, arguments: None, tool_call_event_id: None }
+	row = { event_id: 7.I64, kind: "assistant", message_role: None, phase: Some("final_answer"), content: Some("done"), tool: None, call_id: None, arguments: None, tool_call_event_id: None }
+	end = { ..row, event_id: 8, kind: "turn_succeeded", phase: None, content: None }
+	turn_event(row) == Ok(Assistant("done", FinalAnswer)) and turn_event(end) == Ok(Finished(Ok({}))) and
+		turn_event({ ..row, phase: Some("draft") }) == Err(DecodeFailed("event 7 phase: draft"))
+}
+
+expect {
+	row = { event_id: 7.I64, kind: "reasoning", message_role: None, phase: None, content: Some("opaque"), tool: None, call_id: None, arguments: None, tool_call_event_id: None }
 	turn_event(row) == Ok(Reasoning("opaque")) and turn_event({ ..row, content: None }) == Err(MissingEventField(7, "content"))
 }
 
-incoming = |id, role, content| Ok({ id, role: required(role, id, "message role")?, content: required(content, id, "content")? })
+incoming : I64, Storage.Option(Str), Storage.Option(Str) -> Try(Storage.Incoming, Storage.Error)
+incoming = |id, name, content| {
+	role = match required(name, id, "message role")? {
+		"user" => User
+		"worker" => Worker
+		other => return Err(DecodeFailed("event ${id.to_str()} message role: ${other}"))
+	}
+	Ok({ id, message: { role, content: required(content, id, "content")? } })
+}
 
-receive! = |db, session, role, content, source| Database.one!(db, Queries.insert_input({ session, role: Some(role), content: Some(content), source })).map_ok(|row| row.event_id)
+receive! = |db, session, role, content, source| Database.one!(db, Queries.insert_input({ session, role: Some(Conversation.role_name(role)), content: Some(content), source })).map_ok(|row| row.event_id)
 
 insert_input! : Sqlite.Connection, Str, Str, I64 => Try(I64, Storage.Error)
 insert_input! = |db, session, text, source| {
@@ -309,7 +332,7 @@ insert_input! = |db, session, text, source| {
 		return Err(EmptyInstruction)
 	}
 	_ = Database.one!(db, Queries.require_live_worker({ id: session }))?
-	receive!(db, session, "user", text, Some(source))
+	receive!(db, session, User, text, Some(source))
 }
 
 turn_tail! = |db, turn| match Database.optional!(db, Queries.turn_tail({ turn: turn }))? {
@@ -317,9 +340,17 @@ turn_tail! = |db, turn| match Database.optional!(db, Queries.turn_tail({ turn: t
 	None => Err(TurnNotFound(turn))
 }
 
-append_text! = |db, session, turn, kind, content| {
+append_text! = |db, session, turn, kind, content, phase| {
 	parent = turn_tail!(db, turn)?
-	Database.execute!(db, Queries.append_text({ session, kind, content: Some(content), turn: Some(turn), parent: Some(parent) }))
+	Database.execute!(db, Queries.append_text({ session, kind, phase, content: Some(content), turn: Some(turn), parent: Some(parent) }))
+}
+
+finished! = |db, turn| Ok(Database.optional!(db, Queries.finished_turn({ turn: Some(turn) }))? != None)
+
+finish_turn! = |db, session, turn, kind, content| {
+	parent = turn_tail!(db, turn)?
+	_ = Database.one!(db, Queries.finish_turn({ session, turn, kind, content, parent: Some(parent) }))?
+	Ok({})
 }
 
 initialize! : Sqlite.Connection, Migrations.Target => Try({}, Storage.Error)

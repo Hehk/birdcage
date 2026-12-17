@@ -93,6 +93,10 @@ Repl := { agent : [Worker(Str), Router], storage : Storage, send : (AgentSession
 	# Replay a synced outcome; retry an effect if it has no synced outcome.
 	run! : Repl, I64, Str => Try(Outcome, Str)
 	run! = |runtime, event_id, source| {
+		match validate_source(source) {
+			Err(detail) => return Ok(Err(detail))
+			Ok(_) => {}
+		}
 		Repl.{ agent, .. } = runtime
 		hash = Hash.sha256!(source.to_utf8())
 		directory = "${session_paths(runtime).repl}/${event_id.to_str()}-${hash}"

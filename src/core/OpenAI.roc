@@ -1,16 +1,86 @@
 import pf.Http
 import Conversation
+import ToolCodec
+
+# Read the discriminator, then decode the matching record from the same JSON cursor.
+parse_at : _, _ -> Try({ value : a, rest : _ }, err) where [a.Json.Parseable(err)]
+parse_at = |encoding, state| {
+	Shape : a
+	parse = Shape.parser_for(encoding)
+	parse(state)
+}
+
+MessagePhase := { value : Conversation.Phase }.{
+	parser_for = |encoding| |state| match Json.parse_null(encoding, state) {
+		Ok(rest) => Ok({ value: MessagePhase.{ value: Unspecified }, rest })
+		Err(_) => {
+			{ value, rest } = Json.parse_str(encoding, state)?
+			Ok({ value: MessagePhase.{ value: Conversation.parse_phase(Some(value))? }, rest })
+		}
+	}
+}
+
+Output := [Reply(Conversation.Reply), UnencryptedReasoning].{
+	parser_for = |encoding| |state| {
+		header : Try({ value : { type : Str }, rest : _ }, _)
+		header = parse_at(encoding, state)
+		match header?.value.type {
+			"function_call" => {
+				parsed : Try({ value : { call_id : Str, name : Str, arguments : Str }, rest : _ }, _)
+				parsed = parse_at(encoding, state)
+				{ value, rest } = parsed.map_err(|_| InvalidToolCall)?
+				call = ToolCodec.decode(value.call_id, value.name, value.arguments)?
+				Ok({ value: Output.Reply(ToolCall(call)), rest })
+			}
+			"reasoning" => {
+				parsed : Try({ value : { id ?: Str, encrypted_content ?: Str, summary ?: List(OpenAI.SummaryPart) }, rest : _ }, _)
+				parsed = parse_at(encoding, state)
+				{ value, rest } = parsed?
+				match value.?encrypted_content {
+					Err(_) => Ok({ value: Output.UnencryptedReasoning, rest })
+					Ok(encrypted_content) => {
+						id = value.?id.map_err(|_| InvalidReasoning)?
+						data = Json.to_str({ id, encrypted_content, summary: value.?summary ?? [] })
+						Ok({ value: Output.Reply(Reasoning(data)), rest })
+					}
+				}
+			}
+			"message" => {
+				parsed : Try({ value : { phase ?: MessagePhase, content : List({ type : Str, text ?: Str, refusal ?: Str }) }, rest : _ }, _)
+				parsed = parse_at(encoding, state)
+				{ value, rest } = parsed?
+				if value.content.is_empty() {
+					return Err(MissingContent)
+				}
+				var $parts = []
+				for part in value.content {
+					match part.type {
+						"output_text" => {
+							$parts = $parts.append(part.?text.map_err(|_| MissingRequiredField("text"))?)
+						}
+						"refusal" => return Err(Refused(part.?refusal.map_err(|_| MissingRequiredField("refusal"))?))
+						other => return Err(UnsupportedContent(other))
+					}
+				}
+				text = Str.join_with($parts, "")
+				phase = (value.?phase ?? MessagePhase.{ value: Unspecified }).value
+				Ok({ value: Output.Reply(Assistant(text, phase)), rest })
+			}
+			other => Err(UnsupportedOutput(other))
+		}
+	}
+}
 
 OpenAI := [].{
-	Error : [TransportError(Http.SendError), HttpError(U16, Str), InvalidUnicode, InvalidResponse, ResponseNotCompleted({ status : Str, reason : Str }), MissingContent, MissingText, Refused, InvalidToolCall, InvalidReasoning]
+	Error : [TransportError(Http.SendError), HttpError(U16, Str), InvalidUnicode, InvalidResponse, InvalidJson(Str), MissingRequiredField(Str), InvalidPhase(Str), ResponseNotCompleted({ status : Str, reason : Str }), MissingContent, Refused(Str), InvalidToolCall, InvalidReasoning, UnsupportedOutput(Str), UnsupportedContent(Str), InvalidRole]
 	SummaryPart : { type : Str, text : Str }
-	Output : { type : Str, content ?: List({ type : Str, text ?: Str }), call_id ?: Str, name ?: Str, arguments ?: Str, id ?: Str, summary ?: List(SummaryPart), encrypted_content ?: Str }
 	ReasoningItem : { id : Str, encrypted_content : Str, summary : List(SummaryPart) }
-	Response : { status : Str, output : List(Output) }
+	Response : { output : List(Output) }
 
 	InputItem : {
 		type : Str,
 		role ?: Str,
+		phase ?: Str,
 		content ?: Str,
 		call_id ?: Str,
 		name ?: Str,
@@ -50,9 +120,9 @@ OpenAI := [].{
 				Err(_) => Err(HttpError(status, "Unexpected error response"))
 			}
 		}
-		parsed : Try(Response, _)
-		parsed = Json.parse(json)
-		response = parsed.map_err(|_| InvalidResponse)?
+		header : Try({ status : Str }, _)
+		header = Json.parse(json)
+		response = header.map_err(|_| InvalidResponse)?
 		if response.status != "completed" {
 			details : Try({ incomplete_details : { reason : Str } }, _)
 			details = Json.parse(json)
@@ -62,47 +132,32 @@ OpenAI := [].{
 			}
 			return Err(ResponseNotCompleted({ status: response.status, reason }))
 		}
-		var $replies : Conversation.Block
+		parsed : Try(Response, _)
+		parsed = Json.parse(json)
+		{ output } = parsed?
 		var $replies = []
-		for output in response.output {
-			if output.type == "function_call" {
-				call_id = output.?call_id.map_err(|_| InvalidToolCall)?
-				name = output.?name.map_err(|_| InvalidToolCall)?
-				arguments = output.?arguments.map_err(|_| InvalidToolCall)?
-				$replies = $replies.append(ToolCall({ call_id, name, arguments }))
-			} else if output.type == "reasoning" {
-				match (output.?id, output.?encrypted_content) {
-					(Ok(id), Ok(encrypted_content)) => {
-						$replies = $replies.append(Reasoning(Json.to_str({ id, encrypted_content, summary: output.?summary ?? [] })))
-					}
-					_ => {}
+		for item in output {
+			match item {
+				Reply(reply) => {
+					$replies = $replies.append(reply)
 				}
-			} else if output.type == "message" {
-				var $message_parts = []
-				content = output.?content.map_err(|_| MissingContent)?
-				for part in content {
-					match part.type {
-						"output_text" => {
-							text = part.?text.map_err(|_| MissingText)?
-							$message_parts = $message_parts.append(text)
-						}
-						"refusal" => return Err(Refused)
-						_ => {}
-					}
-				}
-				if !$message_parts.is_empty() {
-					$replies = $replies.append(Text(Str.join_with($message_parts, "")))
-				}
+				UnencryptedReasoning => {}
 			}
 		}
-		Ok($replies)
+		if $replies.is_empty() {
+			Err(MissingContent)
+		} else {
+			Ok($replies)
+		}
 	}
 	error_message : Error -> Str
 	error_message = |error| match error {
 		TransportError(detail) => "OpenAI request failed: ${Str.inspect(detail)}"
 		HttpError(status, detail) => "OpenAI HTTP ${Str.inspect(status)}: ${detail}"
 		InvalidUnicode => "OpenAI returned invalid UTF-8"
-		InvalidResponse => "OpenAI returned an invalid response"
+		InvalidResponse | InvalidJson(_) => "OpenAI returned an invalid response"
+		MissingRequiredField(field) => "OpenAI response is missing ${field}"
+		InvalidPhase(name) => "OpenAI returned an unknown message phase: ${name}"
 		ResponseNotCompleted(details) => {
 			summary = "OpenAI response was not completed: ${details.status}"
 			if details.reason.is_empty() {
@@ -112,10 +167,12 @@ OpenAI := [].{
 			}
 		}
 		MissingContent => "OpenAI message has no content"
-		MissingText => "OpenAI text output has no text"
-		Refused => "OpenAI refused the request"
+		Refused(reason) => "OpenAI refused the request: ${reason}"
+		UnsupportedOutput(kind) => "Unsupported OpenAI output: ${kind}"
+		UnsupportedContent(kind) => "Unsupported OpenAI content: ${kind}"
+		InvalidRole => "Router messages must be formatted before sending them to OpenAI"
 		InvalidToolCall => "OpenAI returned an invalid tool call"
-		InvalidReasoning => "Invalid saved OpenAI reasoning item"
+		InvalidReasoning => "Invalid OpenAI reasoning item"
 	}
 }
 
@@ -126,10 +183,16 @@ input_items = |history| {
 	for item in history {
 		encoded : OpenAI.InputItem
 		encoded = match item {
-			Message({ role, content }) => { type: "message", role, content }
-			Assistant(content) => { type: "message", role: "assistant", content }
+			Message({ role, content }) => match role {
+				User | Developer => { type: "message", role: Conversation.role_name(role), content }
+				Direct | Worker => return Err(InvalidRole)
+			}
+			Assistant(content, phase) => match Conversation.phase_name(phase) {
+				None => { type: "message", role: "assistant", content }
+				Some(name) => { type: "message", role: "assistant", content, phase: name }
+			}
 			Failure(detail) => { type: "message", role: "assistant", content: Json.to_str({ turn_failed: detail }) }
-			Call({ call_id, name, arguments }) => { type: "function_call", call_id, name, arguments }
+			Call({ call_id, tool }) => { type: "function_call", call_id, name: ToolCodec.name(tool), arguments: ToolCodec.arguments(tool) }
 			ToolResult({ call_id, output }) => { type: "function_call_output", call_id, output }
 			Reasoning(data) => {
 				parsed : Try(OpenAI.ReasoningItem, _)
@@ -173,7 +236,7 @@ optional_field = |name, field| match field {
 }
 
 expect {
-	input = [Message({ role: "user", content: "Hello \"world\"" })]
+	input = [Message({ role: User, content: "Hello \"world\"" })]
 	options : OpenAI.RequestOptions({}, {})
 	options = { model: "test-model", input, store: False }
 	request = build_request("test-key", options) ?? {
@@ -211,7 +274,7 @@ expect {
 	body == Ok({ text: { format: { type: "json_schema" } }, tools: [{ name: "fixture" }] })
 }
 
-expect OpenAI.decode(200, "{\"id\":\"resp_test\",\"status\":\"completed\",\"incomplete_details\":null,\"output\":[{\"type\":\"reasoning\",\"summary\":[]},{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Hello \"},{\"type\":\"output_text\",\"text\":\"🦜\"}]}]}".to_utf8()) == Ok([Text("Hello 🦜")])
+expect OpenAI.decode(200, "{\"id\":\"resp_test\",\"status\":\"completed\",\"incomplete_details\":null,\"output\":[{\"type\":\"reasoning\",\"summary\":[]},{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Hello \"},{\"type\":\"output_text\",\"text\":\"🦜\"}]}]}".to_utf8()) == Ok([Assistant("Hello 🦜", Unspecified)])
 
 expect OpenAI.decode(401, "{\"error\":{\"message\":\"Invalid API key\",\"type\":\"invalid_request_error\"}}".to_utf8()) == Err(HttpError(401, "Invalid API key"))
 
@@ -219,7 +282,32 @@ expect OpenAI.decode(502, "Bad Gateway".to_utf8()) == Err(HttpError(502, "Unexpe
 
 expect OpenAI.decode(200, "not json".to_utf8()) == Err(InvalidResponse)
 
+expect {
+	unknown = "{\"status\":\"completed\",\"output\":[{\"type\":\"future_output\"}]}"
+	OpenAI.decode(200, unknown.to_utf8()) == Err(UnsupportedOutput("future_output"))
+}
+
+expect {
+	mixed = "{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"partial\"},{\"type\":\"unknown\"}]}]}"
+	OpenAI.decode(200, mixed.to_utf8()) == Err(UnsupportedContent("unknown"))
+}
+
+expect {
+	bad = "{\"status\":\"completed\",\"output\":[{\"type\":\"function_call\",\"name\":\"repl\",\"call_id\":\"1\",\"arguments\":\"{}\"}]}"
+	OpenAI.decode(200, bad.to_utf8()) == Err(InvalidToolCall)
+}
+
+expect {
+	response = "{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"phase\":\"draft\",\"content\":[{\"type\":\"output_text\",\"text\":\"draft\"}]}]}"
+	OpenAI.decode(200, response.to_utf8()) == Err(InvalidPhase("draft"))
+}
+
 expect OpenAI.decode(200, [255]) == Err(InvalidUnicode)
+
+expect {
+	malformed = "{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\"}]}]}"
+	OpenAI.decode(200, malformed.to_utf8()) == Err(MissingRequiredField("text"))
+}
 
 expect OpenAI.decode(200, "{\"status\":\"incomplete\",\"output\":[],\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}".to_utf8()) == Err(ResponseNotCompleted({ status: "incomplete", reason: "max_output_tokens" }))
 
@@ -227,22 +315,36 @@ expect OpenAI.decode(200, "{\"status\":\"failed\",\"output\":[],\"incomplete_det
 
 expect OpenAI.decode(200, "{\"status\":\"incomplete\",\"output\":[]}".to_utf8()) == Err(ResponseNotCompleted({ status: "incomplete", reason: "" }))
 
-expect OpenAI.decode(200, "{\"status\":\"completed\",\"output\":[]}".to_utf8()) == Ok([])
+expect OpenAI.decode(200, "{\"status\":\"completed\",\"output\":[]}".to_utf8()) == Err(MissingContent)
 
-expect OpenAI.decode(200, "{\"status\":\"completed\",\"output\":[{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"notes.txt\\\"}\"}]}".to_utf8()) == Ok([ToolCall({ call_id: "call_1", name: "read", arguments: "{\"path\":\"notes.txt\"}" })])
+expect OpenAI.decode(200, "{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"phase\":null,\"content\":[{\"type\":\"output_text\",\"text\":\"done\"}]}]}".to_utf8()) == Ok([Assistant("done", Unspecified)])
 
-expect OpenAI.decode(200, "{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"Checking\"}]},{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"read\",\"arguments\":\"{}\"},{\"type\":\"function_call\",\"call_id\":\"call_2\",\"name\":\"read\",\"arguments\":\"{}\"}]}".to_utf8()) == Ok([Text("Checking"), ToolCall({ call_id: "call_1", name: "read", arguments: "{}" }), ToolCall({ call_id: "call_2", name: "read", arguments: "{}" })])
+expect OpenAI.decode(200, "{\"status\":\"completed\",\"output\":[{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"notes.txt\\\"}\"}]}".to_utf8()) == Err(InvalidToolCall)
 
 expect {
-	response = "{\"status\":\"completed\",\"output\":[{\"type\":\"reasoning\",\"id\":\"rs_1\",\"encrypted_content\":\"opaque\",\"summary\":[]},{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"read\",\"arguments\":\"{}\"}]}"
+	response =
+		\\{"status":"completed","output":[
+		\\  {"type":"message","content":[{"type":"output_text","text":"Checking"}]},
+		\\  {"type":"function_call","call_id":"call_1","name":"repl","arguments":"{\\"source\\":\\"1\\"}"},
+		\\  {"call_id":"call_2","name":"repl","arguments":"{\\"source\\":\\"2\\"}","type":"function_call"}
+		\\]}
+	OpenAI.decode(200, response.to_utf8()) == Ok([Assistant("Checking", Unspecified), ToolCall({ call_id: "call_1", tool: Repl({ source: "1" }) }), ToolCall({ call_id: "call_2", tool: Repl({ source: "2" }) })])
+}
+
+expect {
+	response =
+		\\{"status":"completed","output":[
+		\\  {"type":"reasoning","id":"rs_1","encrypted_content":"opaque","summary":[]},
+		\\  {"type":"function_call","call_id":"call_1","name":"repl","arguments":"{\\"source\\":\\"123\\"}"}
+		\\]}
 	match OpenAI.decode(200, response.to_utf8()) {
 		Ok([Reasoning(reasoning), ToolCall(call)]) => {
-			input = input_items([Reasoning(reasoning), Assistant("Checking"), Call(call), ToolResult({ call_id: call.call_id, output: "file contents" })])
+			input = input_items([Reasoning(reasoning), Assistant("Checking", Unspecified), Call(call), ToolResult({ call_id: call.call_id, output: "file contents" })])
 			expected : List(OpenAI.InputItem)
 			expected = [
 				{ type: "reasoning", id: "rs_1", encrypted_content: "opaque", summary: [] },
 				{ type: "message", role: "assistant", content: "Checking" },
-				{ type: "function_call", call_id: "call_1", name: "read", arguments: "{}" },
+				{ type: "function_call", call_id: "call_1", name: "repl", arguments: "{\"source\":\"123\"}" },
 				{ type: "function_call_output", call_id: "call_1", output: "file contents" },
 			]
 			input == Ok(expected)
@@ -251,8 +353,43 @@ expect {
 	}
 }
 
+expect {
+	response =
+		\\{"status":"completed","output":[
+		\\  {"type":"message","phase":"commentary","content":[{"type":"output_text","text":"Checking."}]},
+		\\  {"type":"reasoning","id":"rs_1","encrypted_content":"opaque","summary":[]},
+		\\  {"type":"message","phase":"final_answer","content":[{"type":"output_text","text":"Done."}]}
+		\\]}
+	replies = OpenAI.decode(200, response.to_utf8()) ?? {
+		crash "invalid fixture"
+	}
+	events = Conversation.committed_events(replies, []) ?? {
+		crash "invalid response"
+	}
+	conversation = Conversation.init([]).apply(events) ?? {
+		crash "invalid history"
+	}
+	options : OpenAI.RequestOptions({}, {})
+	options = { model: "test", input: conversation.history, store: False }
+	request = build_request("key", options) ?? {
+		crash "invalid replay"
+	}
+	body : Try({ input : List({ type : Str, phase ?: Str, content ?: Str }) }, _)
+	body = Json.parse(Str.from_utf8(request.body) ?? "")
+	expected : List({ type : Str, phase ?: Str, content ?: Str })
+	expected = [
+		{ type: "message", phase: "commentary", content: "Checking." },
+		{ type: "reasoning" },
+		{ type: "message", phase: "final_answer", content: "Done." },
+	]
+	body == Ok({ input: expected })
+}
+
 expect input_items([Reasoning("{}")]) == Err(InvalidReasoning)
+
+expect input_items([Message({ role: Worker, content: "report" })]) == Err(InvalidRole)
+expect input_items([Message({ role: Direct, content: "delivered" })]) == Err(InvalidRole)
 
 expect OpenAI.decode(200, "{\"status\":\"completed\",\"output\":[{\"type\":\"function_call\",\"name\":\"read\",\"arguments\":\"{}\"}]}".to_utf8()) == Err(InvalidToolCall)
 
-expect OpenAI.decode(200, "{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"refusal\",\"refusal\":\"No\"}]}]}".to_utf8()) == Err(Refused)
+expect OpenAI.decode(200, "{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"refusal\",\"refusal\":\"No\"}]}]}".to_utf8()) == Err(Refused("No"))

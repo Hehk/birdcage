@@ -1,5 +1,5 @@
 -- name: conversation_events :many
-SELECT event_id, kind, message_role, content, tool, call_id, arguments, tool_call_event_id
+SELECT event_id, kind, message_role, phase, content, tool, call_id, arguments, tool_call_event_id
 FROM session_activity
 WHERE session_id = sqlc.arg(session) AND kind != 'turn_started'
   -- Direct submissions are chat history, not new instructions to a running router.
@@ -11,8 +11,8 @@ SELECT CAST(coalesce((SELECT max(event_id) FROM session_events WHERE turn_id = t
 FROM turns t WHERE t.turn_id = sqlc.arg(turn) AND t.end_id IS NULL;
 
 -- name: append_text :exec
-INSERT INTO session_events (session_id, kind, content, turn_id, parent_id, created_at)
-VALUES (sqlc.arg(session), sqlc.arg(kind), sqlc.arg(content), sqlc.arg(turn), sqlc.arg(parent),
+INSERT INTO session_events (session_id, kind, content, phase, turn_id, parent_id, created_at)
+VALUES (sqlc.arg(session), sqlc.arg(kind), sqlc.arg(content), sqlc.arg(phase), sqlc.arg(turn), sqlc.arg(parent),
         strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
 
 -- name: insert_call :one

@@ -26,26 +26,21 @@ AgentIO := [].{
 			storage.finish_call!(session, turn, call, output)?
 			Ok(ResultSaved)
 		}
-		Finish(answer) => {
-			storage.finish_turn!(session, turn, Ok(answer))?
-			Ok(FinishSaved)
-		}
 		Fail(detail) => {
 			message = if session == Storage.router_session_id {
 				"Routing stopped for turn ${turn.to_str()}: ${detail}"
 			} else {
 				"Session ${session} failed: ${detail}"
 			}
-			storage.finish_turn!(session, turn, Err(message))?
+			storage.fail_turn!(session, turn, message)?
 			Ok(FailureSaved)
 		}
 	}
 
 	run_tool! : Repl, Conversation.PendingCall => Try(Str, Str)
-	run_tool! = |runtime, call| {
-		result = match repl_source(call.arguments) {
-			Ok(source) => runtime.run!(call.event_id, source)?
-			Err(detail) => Err(detail)
+	run_tool! = |runtime, { event_id, call }| {
+		result = match call.tool {
+			Repl({ source }) => runtime.run!(event_id, source)?
 		}
 		match result {
 			Ok(text) => Ok(text)
@@ -63,14 +58,6 @@ repl_tool = |api| {
 	strict: True,
 	description: "Write only the body of Roc main! in source. Birdcage supplies the app, platform, imports and braces. No Markdown fences. Your platform\n\n```roc\n${api}```",
 	parameters: { type: "object", properties: { source: { type: "string" } }, required: ["source"], additionalProperties: False },
-}
-
-repl_source : Str -> Try(Str, Str)
-repl_source = |arguments| {
-	parsed : Try({ source : Str }, _)
-	parsed = Json.parse(arguments)
-	{ source } = parsed.map_err(|_| "expected {source: string}")?
-	Repl.validate_source(source)
 }
 
 expect {

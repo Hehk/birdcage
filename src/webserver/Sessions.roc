@@ -112,6 +112,7 @@ event_json = |event| {
 	id: event.id.to_str(),
 	kind: event.kind,
 	message_role: JsonText.{ value: event.message_role },
+	phase: JsonText.{ value: event.phase },
 	content: match event.content {
 		None => ""
 		Some(text) => text

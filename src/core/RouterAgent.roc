@@ -17,24 +17,24 @@ RouterAgent := [].{
 }
 
 prompt : List(Conversation.Item) -> List(Conversation.Item)
-prompt = |history| history.map(format_message).prepend(Message({ role: "developer", content: instructions }))
+prompt = |history| history.map(format_message).prepend(Message({ role: Developer, content: instructions }))
 
 format_message : Conversation.Item -> Conversation.Item
 format_message = |item| match item {
-	Message(message) => Message({ role: "user", content: Json.to_str({ message: message }) })
+	Message({ role, content }) => Message({ role: User, content: Json.to_str({ message: { role: Conversation.role_name(role), content } }) })
 	_ => item
 }
 
 expect {
-	opening = { role: "user", content: "start" }
-	report = { role: "worker", content: "done" }
-	direct = { role: "direct", content: "already delivered" }
-	prompt([Message(opening), Assistant("checking"), Message(direct), Message(report)]) == [
-		Message({ role: "developer", content: instructions }),
-		Message({ role: "user", content: Json.to_str({ message: opening }) }),
-		Assistant("checking"),
-		Message({ role: "user", content: Json.to_str({ message: direct }) }),
-		Message({ role: "user", content: Json.to_str({ message: report }) }),
+	opening = { role: User, content: "start" }
+	report = { role: Worker, content: "done" }
+	direct = { role: Direct, content: "already delivered" }
+	prompt([Message(opening), Assistant("checking", Commentary), Message(direct), Message(report)]) == [
+		Message({ role: Developer, content: instructions }),
+		Message({ role: User, content: Json.to_str({ message: { role: "user", content: "start" } }) }),
+		Assistant("checking", Commentary),
+		Message({ role: User, content: Json.to_str({ message: { role: "direct", content: "already delivered" } }) }),
+		Message({ role: User, content: Json.to_str({ message: { role: "worker", content: "done" } }) }),
 	]
 }
 
