@@ -105,8 +105,14 @@ OpenAI := [].{
 
 	request! : Str, RequestOptions(text, tools) => Try(Conversation.Block, Error) where [text.Json.Encodable([]), tools.Json.Encodable([])]
 	request! = |openai_api_key, options| {
-		http_response = Http.send!(build_request(openai_api_key, options)?).map_err(|error| TransportError(error))?
-		decode(http_response.status, http_response.body)
+		input = input_items(options.input)?
+		send! = |items| Http.send!(build_request(openai_api_key, options, items)).map_err(|error| TransportError(error))
+		response = send!(input)?
+		final = match retry_input(response.status, response.body, input) {
+			Some(retry) => send!(retry)?
+			None => response
+		}
+		decode(final.status, final.body)
 	}
 
 	decode : U16, List(U8) -> Try(Conversation.Block, Error)
@@ -176,6 +182,38 @@ OpenAI := [].{
 	}
 }
 
+reasoning_notice : OpenAI.InputItem
+reasoning_notice = { type: "message", role: "developer", content: "Birdcage: Historical reasoning was omitted." }
+
+is_reasoning : OpenAI.InputItem -> Bool
+is_reasoning = |item| item.type == "reasoning"
+
+retry_input : U16, List(U8), List(OpenAI.InputItem) -> [None, Some(List(OpenAI.InputItem))]
+retry_input = |status, body, input| {
+	if status != 400 or !input.any(is_reasoning) {
+		return None
+	}
+	json = match Str.from_utf8(body) {
+		Ok(value) => value
+		Err(_) => return None
+	}
+	parsed : Try({ error : { code : Str } }, _)
+	parsed = Json.parse(json)
+	if parsed == Ok({ error: { code: "invalid_encrypted_content" } }) {
+		Some(
+			input.map(
+				|item| if is_reasoning(item) {
+					reasoning_notice
+				} else {
+					item
+				},
+			),
+		)
+	} else {
+		None
+	}
+}
+
 input_items : List(Conversation.Item) -> Try(List(OpenAI.InputItem), OpenAI.Error)
 input_items = |history| {
 	var $input : List(OpenAI.InputItem)
@@ -197,8 +235,10 @@ input_items = |history| {
 			Reasoning(data) => {
 				parsed : Try(OpenAI.ReasoningItem, _)
 				parsed = Json.parse(data)
-				{ id, encrypted_content, summary } = parsed.map_err(|_| InvalidReasoning)?
-				{ type: "reasoning", id, encrypted_content, summary }
+				match parsed {
+					Ok({ id, encrypted_content, summary }) if !id.trim().is_empty() and !encrypted_content.trim().is_empty() => { type: "reasoning", id, encrypted_content, summary }
+					_ => reasoning_notice
+				}
 			}
 		}
 		$input = $input.append(encoded)
@@ -206,15 +246,15 @@ input_items = |history| {
 	Ok($input)
 }
 
-build_request : Str, OpenAI.RequestOptions(text, tools) -> Try(Http.Request, OpenAI.Error) where [text.Json.Encodable([]), tools.Json.Encodable([])]
-build_request = |openai_api_key, options| {
-	fields = [json_field("model", options.model), json_field("input", input_items(options.input)?), json_field("store", options.store)]
+build_request : Str, OpenAI.RequestOptions(text, tools), List(OpenAI.InputItem) -> Http.Request where [text.Json.Encodable([]), tools.Json.Encodable([])]
+build_request = |openai_api_key, options, input| {
+	fields = [json_field("model", options.model), json_field("input", input), json_field("store", options.store)]
 		.concat(optional_field("text", options.?text))
 		.concat(optional_field("tools", options.?tools))
 		.concat(optional_field("include", options.?include))
 		.concat(optional_field("reasoning", options.?reasoning))
 	body = "{".concat(Str.join_with(fields, ",")).concat("}")
-	Ok({
+	{
 		method: "POST",
 		url: "https://api.openai.com/v1/responses",
 		headers: [
@@ -223,7 +263,7 @@ build_request = |openai_api_key, options| {
 		],
 		body: body.to_utf8(),
 		timeout_ms: 60000,
-	})
+	}
 }
 
 json_field : Str, a -> Str where [a.Json.Encodable([])]
@@ -239,9 +279,7 @@ expect {
 	input = [Message({ role: User, content: "Hello \"world\"" })]
 	options : OpenAI.RequestOptions({}, {})
 	options = { model: "test-model", input, store: False }
-	request = build_request("test-key", options) ?? {
-		crash "invalid message"
-	}
+	request = build_request("test-key", options, input_items(input) ?? [])
 	body : Try({ model : Str, input : List(OpenAI.InputItem), store : Bool, key ?: Str }, _)
 	body = Json.parse(Str.from_utf8(request.body) ?? "")
 	body_matches = match body {
@@ -266,9 +304,7 @@ expect {
 		text: { format: { type: "json_schema" } },
 		tools: [{ name: "fixture" }],
 	}
-	request = build_request("fixture-key", options) ?? {
-		crash "invalid options"
-	}
+	request = build_request("fixture-key", options, [])
 	body : Try({ text : { format : { type : Str } }, tools : List({ name : Str }) }, _)
 	body = Json.parse(Str.from_utf8(request.body) ?? "")
 	body == Ok({ text: { format: { type: "json_schema" } }, tools: [{ name: "fixture" }] })
@@ -371,9 +407,7 @@ expect {
 	}
 	options : OpenAI.RequestOptions({}, {})
 	options = { model: "test", input: conversation.history, store: False }
-	request = build_request("key", options) ?? {
-		crash "invalid replay"
-	}
+	request = build_request("key", options, input_items(options.input) ?? [])
 	body : Try({ input : List({ type : Str, phase ?: Str, content ?: Str }) }, _)
 	body = Json.parse(Str.from_utf8(request.body) ?? "")
 	expected : List({ type : Str, phase ?: Str, content ?: Str })
@@ -393,9 +427,7 @@ expect {
 	}
 	options : OpenAI.RequestOptions({}, {})
 	options = { model: "test", input: conversation.history, store: False }
-	request = build_request("key", options) ?? {
-		crash "invalid replay"
-	}
+	request = build_request("key", options, input_items(options.input) ?? [])
 	json = Str.from_utf8(request.body) ?? ""
 	body : Try({ input : List(OpenAI.InputItem) }, _)
 	body = Json.parse(json)
@@ -408,7 +440,74 @@ expect {
 	body == Ok({ input: expected }) and !json.contains("private-diagnostic")
 }
 
-expect input_items([Reasoning("{}")]) == Err(InvalidReasoning)
+expect {
+	bad = "private-corrupt-reasoning"
+	good = Json.to_str({ id: "rs_saved", encrypted_content: "opaque", summary: [{ type: "summary_text", text: "saved summary" }] })
+	call = { call_id: "call_saved", tool: Repl({ source: "123" }) }
+	user = { role: User, content: "Continue." }
+	events = [Assistant("Checking.", Commentary), Reasoning(bad), Reasoning(good), Call(42, call), ToolResult({ call_event_id: 42, output: "tool output" }), Message(user)]
+	conversation = Conversation.init([]).apply(events) ?? {
+		crash "invalid history"
+	}
+	options : OpenAI.RequestOptions({}, {})
+	options = { model: "test", input: conversation.history, store: False }
+	input = input_items(options.input) ?? []
+	request = build_request("key", options, input)
+	body = Str.from_utf8(request.body) ?? ""
+	parsed : Try({ input : List(OpenAI.InputItem) }, _)
+	parsed = Json.parse(body)
+	notice : OpenAI.InputItem
+	notice = { type: "message", role: "developer", content: "Birdcage: Historical reasoning was omitted." }
+	before : List(OpenAI.InputItem)
+	before = [{ type: "message", role: "assistant", phase: "commentary", content: "Checking." }, notice]
+	after : List(OpenAI.InputItem)
+	after = [
+		{ type: "function_call", call_id: "call_saved", name: "repl", arguments: "{\"source\":\"123\"}" },
+		{ type: "function_call_output", call_id: "call_saved", output: "tool output" },
+		{ type: "message", role: "user", content: "Continue." },
+	]
+	expected = before.append({ type: "reasoning", id: "rs_saved", encrypted_content: "opaque", summary: [{ type: "summary_text", text: "saved summary" }] }).concat(after)
+	rejected = "{\"error\":{\"code\":\"invalid_encrypted_content\",\"message\":\"Rejected\"}}".to_utf8()
+	parsed == Ok({ input: expected }) and !body.contains(bad) and
+		retry_input(400, rejected, input) == Some(before.append(notice).concat(after)) and
+			conversation.history == [Assistant("Checking.", Commentary), Reasoning(bad), Reasoning(good), Call(call), ToolResult({ call_id: "call_saved", output: "tool output" }), Message(user)]
+}
+
+expect {
+	malformed = [
+		Reasoning("{}"),
+		Reasoning("{\"encrypted_content\":\"private\",\"summary\":[]}"),
+		Reasoning("{\"id\":\"private\",\"summary\":[]}"),
+		Reasoning("{\"id\":\" \\t\",\"encrypted_content\":\"private\",\"summary\":[]}"),
+		Reasoning("{\"id\":\"private\",\"encrypted_content\":\" \\t\",\"summary\":[]}"),
+	]
+	notice : OpenAI.InputItem
+	notice = { type: "message", role: "developer", content: "Birdcage: Historical reasoning was omitted." }
+	input_items(malformed) == Ok(malformed.map(|_| notice))
+}
+
+expect {
+	input : List(OpenAI.InputItem)
+	input = [{ type: "reasoning", id: "rs_saved", encrypted_content: "opaque", summary: [] }]
+	rejected = "{\"error\":{\"code\":\"invalid_encrypted_content\"}}".to_utf8()
+	without_replay = input_items([Reasoning("not JSON"), Message({ role: User, content: "Continue." })]) ?? []
+	other_errors = [
+		"{\"error\":{\"message\":\"invalid_encrypted_content\",\"code\":\"other\"}}",
+		"{\"error\":{\"code\":\"invalid_encrypted_content_extra\"}}",
+		"{\"error\":{\"code\":null,\"message\":\"invalid_encrypted_content\"}}",
+		"{\"error\":{\"message\":\"invalid_encrypted_content\"}}",
+		"{\"code\":\"invalid_encrypted_content\"}",
+		"{\"error\":{\"code\":\"invalid_encrypted_content\"}} trailing junk",
+		"not JSON: invalid_encrypted_content",
+	]
+	retry_input(400, rejected, without_replay) == None and
+		retry_input(401, rejected, input) == None and
+			retry_input(500, rejected, input) == None and
+				retry_input(400, [255], input) == None and
+					!other_errors.any(|body| retry_input(400, body.to_utf8(), input) != None)
+}
+
+expect OpenAI.decode(200, "{\"status\":\"completed\",\"output\":[{\"type\":\"reasoning\",\"encrypted_content\":\"opaque\"}]}".to_utf8()) == Err(InvalidReasoning)
 
 expect input_items([Message({ role: Worker, content: "report" })]) == Err(InvalidRole)
 expect input_items([Message({ role: Direct, content: "delivered" })]) == Err(InvalidRole)
