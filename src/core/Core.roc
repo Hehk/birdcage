@@ -44,7 +44,7 @@ Core := [].{
 	Option(a) : Storage.Option(a)
 	SessionInfo : Storage.SessionInfo
 	SessionCursor : Storage.SessionCursor
-	SessionError : [UnknownSession, ReadOnlySession, SessionStorageFailed(Str)]
+	SessionError : [UnknownSession, ReadOnlySession, SessionStorageFailed(Str), ApplicationStopped]
 
 	router_session_id : Str
 	router_session_id = Storage.router_session_id
@@ -62,11 +62,12 @@ Core := [].{
 		storage.rename_session!(id, title).map_err(session_error)
 	}
 
-	delete_session! : Storage, Str => Try({}, SessionError)
-	delete_session! = |storage, id| if id == router_session_id {
+	delete_session! : Inbox, Str => Try({}, SessionError)
+	delete_session! = |inbox, id| if id == router_session_id {
 		Err(ReadOnlySession)
 	} else {
-		storage.delete_session!(id).map_err(session_error)
+		result = AppRuntime.delete_session!(inbox, id).map_err(|Closed| ApplicationStopped)?
+		result.map_err(session_error)
 	}
 
 	Submission : App.Submission

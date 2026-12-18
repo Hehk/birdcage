@@ -52,7 +52,7 @@ Sessions := [].{
 		}
 	}
 
-	delete! = |storage, id| match Core.delete_session!(storage, id) {
+	delete! = |inbox, id| match Core.delete_session!(inbox, id) {
 		Ok({}) => HttpServer.plain(204, "")
 		Err(error) => session_failure!(error)
 	}
@@ -62,6 +62,7 @@ session_failure! : Core.SessionError => HttpServer.Response
 session_failure! = |error| match error {
 	UnknownSession => HttpServer.plain(404, "Session not found")
 	ReadOnlySession => HttpServer.plain(405, "Router session is read-only")
+	ApplicationStopped => HttpServer.plain(503, "Application stopped")
 	SessionStorageFailed(detail) => {
 		Stderr.line!("Session request failed: ${detail}")
 		HttpServer.plain(500, "Session request failed")

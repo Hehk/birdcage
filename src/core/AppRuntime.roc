@@ -12,10 +12,14 @@ import WorkerAgent
 
 AppRuntime := [].{
 	Receipt : Try(Str, Str)
-	Inbox : Mailbox(App.Action(Mailbox(Receipt)))
+	DeleteResult : Try({}, Storage.Error)
+	Inbox : Mailbox([Action(App.Action(Mailbox(Receipt))), Delete(Str, Mailbox(DeleteResult))])
 
 	submit! : Inbox, App.Submission => Try({}, [Closed])
-	submit! = |inbox, submission| inbox.send!(Submit(submission))
+	submit! = |inbox, submission| inbox.send!(Action(Submit(submission)))
+
+	delete_session! : Inbox, Str => Try(DeleteResult, [Closed])
+	delete_session! = |inbox, id| ask!(inbox, |reply| Delete(id, reply))
 
 	# One owner orders deliveries and commits. No model or tool runs on this fiber.
 	run! : Inbox, Storage, Str, List(Str) => {}
@@ -23,12 +27,20 @@ AppRuntime := [].{
 		(initial, loads) = App.init(pending)
 		var $state = drain!(inbox, storage, key, initial, loads)
 		while True {
-			action = match inbox.receive!() {
-				Ok(value) => value
+			match inbox.receive!() {
+				Ok(Action(action)) => {
+					(next, effects) = App.update($state, action)
+					$state = drain!(inbox, storage, key, next, effects)
+				}
+				Ok(Delete(id, reply)) => {
+					result = storage.delete_session!(id)
+					if result.is_ok() {
+						$state = App.remove($state, id)
+					}
+					_ = reply.send!(result)
+				}
 				Err(Closed) => return {}
 			}
-			(next, effects) = App.update($state, action)
-			$state = drain!(inbox, storage, key, next, effects)
 		}
 	}
 }
@@ -93,20 +105,18 @@ drain! = |inbox, storage, key, initial, effects| {
 	$state
 }
 
-send! : AppRuntime.Inbox, Str, AgentSession.Request, AgentSession.Send => AppRuntime.Receipt
-send! = |inbox, id, request, message| {
-	reply : Mailbox(AppRuntime.Receipt)
+ask! = |inbox, build| {
 	reply = Mailbox.new!()
-	result = match inbox.send!(SendRequested(id, request, message, reply)) {
+	result = match inbox.send!(build(reply)) {
 		Ok({}) => reply.receive!()
 		Err(Closed) => Err(Closed)
 	}
 	reply.close!()
-	match result {
-		Ok(receipt) => receipt
-		Err(Closed) => Err("Application stopped")
-	}
+	result
 }
+
+send! : AppRuntime.Inbox, Str, AgentSession.Request, AgentSession.Send => AppRuntime.Receipt
+send! = |inbox, id, request, message| ask!(inbox, |reply| Action(SendRequested(id, request, message, reply))) ?? Err("Application stopped")
 
 perform! : AppRuntime.Inbox, Storage, Str, Str, AgentSession.Request, AgentSession.Job => {}
 perform! = |inbox, storage, key, id, request, job| {
@@ -133,7 +143,7 @@ perform! = |inbox, storage, key, id, request, job| {
 			ToolCompleted(request, AgentIO.run_tool!(runtime, call))
 		}
 	}
-	match inbox.send!(SessionAction(id, event)) {
+	match inbox.send!(Action(SessionAction(id, event))) {
 		Ok({}) => {}
 		Err(Closed) => Stderr.line!("Session ${id}: application stopped before job completion")
 	}

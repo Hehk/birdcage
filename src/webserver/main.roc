@@ -51,7 +51,7 @@ respond! = |storage, inbox, token, request| {
 		}
 		["sessions", id] if !id.is_empty() => match request.method {
 			Patch => Sessions.rename!(storage, request, id)
-			Delete => Sessions.delete!(storage, id)
+			Delete => Sessions.delete!(inbox, id)
 			_ => method_not_allowed
 		}
 		["message"] => match request.method {

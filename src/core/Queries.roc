@@ -396,7 +396,7 @@ Queries := [].{
 	session_work : { session : Str } -> Query([One], { pending_input_id : Option(I64), open_turn_id : Option(I64) })
 	session_work = |args| {
 		sql =
-			\\SELECT pending_input_id, open_turn_id FROM sessions WHERE id = ?1
+			\\SELECT pending_input_id, open_turn_id FROM sessions WHERE id = ?1 AND deleted_at IS NULL
 		{
 			sql,
 			params: [Text(args.session)],
@@ -422,7 +422,7 @@ Queries := [].{
 	pending_sessions : () -> Query([Many], { id : Str })
 	pending_sessions = || {
 		sql =
-			\\SELECT id FROM sessions WHERE pending_input_id IS NOT NULL ORDER BY id
+			\\SELECT id FROM sessions WHERE deleted_at IS NULL AND pending_input_id IS NOT NULL ORDER BY id
 		{
 			sql,
 			params: [],

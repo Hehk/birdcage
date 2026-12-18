@@ -71,6 +71,9 @@ App := [].{
 		}
 		Interrupted(id, detail) => (remove(state, id), [Report(id, detail)])
 	}
+
+	remove : State, Str -> State
+	remove = |state, id| { sessions: state.sessions.remove(id) }
 }
 
 apply : App.State, Str, (AgentSession.State, AgentSession.Cmd) -> (App.State, List(App.Effect(mailbox)))
@@ -79,13 +82,11 @@ apply = |state, id, (session, command)| {
 		Keep => []
 		Launch(job) => [Launch(id, session.request, job)]
 		Commit(write) => [Commit(id, session.request.turn, write)]
-		Stopped(detail) => return (remove(state, id), [Report(id, detail)])
-		Closed => return (remove(state, id), [])
+		Stopped(detail) => return (App.remove(state, id), [Report(id, detail)])
+		Closed => return (App.remove(state, id), [])
 	}
 	({ ..state, sessions: state.sessions.insert(id, session) }, effects)
 }
-
-remove = |state, id| { sessions: state.sessions.remove(id) }
 
 expect {
 	call = { call_id: "assign", tool: Repl({ source: "1" }) }

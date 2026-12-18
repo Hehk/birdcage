@@ -27,10 +27,10 @@ UPDATE sessions SET deleted_at = CAST(sqlc.arg(stamp) AS TEXT), updated_at = sql
 WHERE id = sqlc.arg(id) RETURNING id;
 
 -- name: session_work :one
-SELECT pending_input_id, open_turn_id FROM sessions WHERE id = sqlc.arg(session);
+SELECT pending_input_id, open_turn_id FROM sessions WHERE id = sqlc.arg(session) AND deleted_at IS NULL;
 
 -- name: pending_sessions :many
-SELECT id FROM sessions WHERE pending_input_id IS NOT NULL ORDER BY id;
+SELECT id FROM sessions WHERE deleted_at IS NULL AND pending_input_id IS NOT NULL ORDER BY id;
 
 -- name: remember_input :exec
 UPDATE sessions SET pending_input_id = sqlc.arg(input_id)
