@@ -2,7 +2,7 @@ import pf.Sqlite
 import Database
 
 Migrations := [].{
-	Target : [Latest, DownTo(U64)]
+	Target : [Latest, RequireLatest, DownTo(U64)]
 	Action : [Sql(Str), Rebuild(Str), Run(Sqlite.Connection => Try({}, Sqlite.ConnectionError))]
 	Entry : { number : U64, name : Str, up : Action, down : [Sql(Str), Rebuild(Str), Run(Sqlite.Connection => Try({}, Sqlite.ConnectionError)), Irreversible(Str)] }
 	Applied : { number : U64, name : Str }
@@ -122,8 +122,21 @@ Migrations := [].{
 			}
 		}
 		match target {
+			RequireLatest if current < entries.len() => Err("Database has pending migrations. Run `birdcage-server migrate up` before rebuilding.")
 			DownTo(n) if n == 0 or n > current => Err("Downgrade target must be an applied version")
 			_ => Ok($changes)
 		}
 	}
+}
+
+expect {
+	entries = [
+		{ number: 1, name: "baseline", up: Sql(""), down: Sql("") },
+		{ number: 2, name: "next", up: Sql(""), down: Sql("") },
+	]
+	baseline = { number: 1, name: "baseline" }
+	plan = |applied| Migrations.plan(entries, applied, RequireLatest).map_ok(|changes| changes.len())
+	plan([]).is_err() and
+		plan([baseline]).is_err() and
+			plan([baseline, { number: 2, name: "next" }]) == Ok(0)
 }

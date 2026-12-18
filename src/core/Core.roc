@@ -34,7 +34,7 @@ Core := [].{
 
 	rebuild! : Str => Try({}, Str)
 	rebuild! = |directory| {
-		storage = open_database!(directory, Latest)?
+		storage = open_database!(directory, RequireLatest)?
 		result = storage.rebuild!()
 		closed = storage.close!()
 		result.map_err(Storage.error_message)?
