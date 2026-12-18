@@ -104,9 +104,9 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 
 	send_input! = |Storage.{ db, .. }, turn, session, text| transaction!(db, || insert_input!(db, session, text, router_source!(db, turn)?))
 
-	History : List({ id : I64, event : SessionEvent.Event })
+	SessionMessage : { id : I64, item : Conversation.Event }
 
-	open_turn! : Storage, Str => Try({ id : I64, input_id : I64, history : History }, Error)
+	open_turn! : Storage, Str => Try({ id : I64, input_id : I64, messages : List(SessionMessage) }, Error)
 	open_turn! = |Storage.{ db, .. }, session| transaction!(
 		db,
 		|| {
@@ -119,15 +119,15 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 				Some(turn) => turn
 				None => append!(db, TurnStarted({ session_id: session, input_id }))?
 			}
-			var $history = []
-			for { event_id, version, data } in Database.many!(db, Queries.history({ session: session }))? {
-				$history = $history.append({ id: event_id, event: decode_event(event_id, version, data)? })
+			var $messages = []
+			for row in Database.many!(db, Queries.history({ session: session }))? {
+				$messages = $messages.append({ id: row.event_id, item: conversation_item(row)? })
 			}
-			Ok({ id, input_id, history: $history })
+			Ok({ id, input_id, messages: $messages })
 		},
 	)
 
-	append_events! : Storage, Str, I64, List(SessionEvent.Change) => Try([Appended(History), AlreadyClosed], Error)
+	append_events! : Storage, Str, I64, List(SessionEvent.Change) => Try([Appended(List({ id : I64, event : SessionEvent.Event })), AlreadyClosed], Error)
 	append_events! = |Storage.{ db, .. }, session, turn, changes| transaction!(
 		db,
 		|| {
@@ -269,6 +269,22 @@ router_source! = |db, turn| Database.one!(db, Queries.router_source({ turn: turn
 turn_state! = |db, session, turn| match Database.optional!(db, Queries.turn_state({ session, turn }))? {
 	Some(row) => Ok(row)
 	None => Err(TurnNotFound(turn))
+}
+
+conversation_item = |{ event_id, kind, message_role, phase, content, call_id, call_event_id }| match (kind, message_role, call_id, call_event_id) {
+	("message_received", Some("user"), _, _) => Ok(Message({ role: User, content }))
+	("message_received", Some("worker"), _, _) => Ok(Message({ role: Worker, content }))
+	("user", _, _, _) => Ok(Message({ role: Direct, content }))
+	("assistant", _, _, _) => {
+		parsed = Conversation.parse_phase(phase).map_err(|InvalidPhase(name)| DecodeFailed(name))?
+		Ok(Assistant(content, parsed))
+	}
+	("reasoning", _, _, _) => Ok(Reasoning(content))
+	("tool_call", _, Some(id), _) => Ok(Call(event_id, { call_id: id, tool: Repl({ source: content }) }))
+	("tool_result", _, _, Some(id)) => Ok(ToolResult({ call_event_id: id, output: content }))
+	("turn_succeeded", _, _, _) => Ok(Finished(Ok({})))
+	("turn_failed", _, _, _) => Ok(Finished(Err(content)))
+	_ => Err(DecodeFailed("session message ${event_id.to_str()}"))
 }
 
 decode_event : I64, I64, Str -> Try(SessionEvent.Event, [DecodeFailed(Str), UnknownEvent(Str)])

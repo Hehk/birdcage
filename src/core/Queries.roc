@@ -38,30 +38,6 @@ Queries := [].{
 		}
 	}
 
-	history : { session : Str } -> Query([Many], { event_id : I64, version : I64, data : Str })
-	history = |args| {
-		sql =
-			\\SELECT e.event_id, e.version, e.data
-			\\FROM session_event_index AS i JOIN events AS e ON e.event_id = i.event_id
-			\\WHERE i.session_id = ?1 ORDER BY i.event_id
-		{
-			sql,
-			params: [Text(args.session)],
-			mode: Many,
-			parse: |row| match row {
-				[Integer(v0), Integer(v1), Text(v2)] => Ok({ event_id: v0, version: v1, data: v2 })
-				_ => Err(DecodeFailed("history"))
-			},
-		}
-	}
-
-	index_event : { event_id : I64, session : Str } -> Command
-	index_event = |args| {
-		sql =
-			\\INSERT INTO session_event_index (event_id, session_id) VALUES (?1, ?2)
-		{ sql, params: [Integer(args.event_id), Text(args.session)] }
-	}
-
 	clear_work : () -> Command
 	clear_work = || {
 		sql =
@@ -83,13 +59,6 @@ Queries := [].{
 		{ sql, params: [] }
 	}
 
-	clear_event_index : () -> Command
-	clear_event_index = || {
-		sql =
-			\\DELETE FROM session_event_index
-		{ sql, params: [] }
-	}
-
 	clear_sessions : () -> Command
 	clear_sessions = || {
 		sql =
@@ -97,11 +66,11 @@ Queries := [].{
 		{ sql, params: [] }
 	}
 
-	insert_message : { event_id : I64, session : Str, kind : Str, role : Option(Str), phase : Option(Str), content : Str, turn : Option(I64), source : Option(I64) } -> Command
+	insert_message : { event_id : I64, session : Str, kind : Str, role : Option(Str), phase : Option(Str), content : Str, turn : Option(I64), source : Option(I64), call_id : Option(Str), call_event_id : Option(I64) } -> Command
 	insert_message = |args| {
 		sql =
-			\\INSERT INTO session_messages (event_id, session_id, kind, message_role, phase, content, turn_id, source_event_id)
-			\\VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+			\\INSERT INTO session_messages (event_id, session_id, kind, message_role, phase, content, turn_id, source_event_id, call_id, call_event_id)
+			\\VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
 		{
 			sql,
 			params: [
@@ -125,7 +94,55 @@ Queries := [].{
 					None => Null
 					Some(v) => Integer(v)
 				},
+				match args.call_id {
+					None => Null
+					Some(v) => Text(v)
+				},
+				match args.call_event_id {
+					None => Null
+					Some(v) => Integer(v)
+				},
 			],
+		}
+	}
+
+	history : { session : Str } -> Query([Many], { event_id : I64, kind : Str, message_role : Option(Str), phase : Option(Str), content : Str, call_id : Option(Str), call_event_id : Option(I64) })
+	history = |args| {
+		sql =
+			\\SELECT event_id, kind, message_role, phase, content, call_id, call_event_id
+			\\FROM session_messages WHERE session_id = ?1 ORDER BY event_id
+		{
+			sql,
+			params: [Text(args.session)],
+			mode: Many,
+			parse: |row| match row {
+				[Integer(v0), Text(v1), v2, v3, Text(v4), v5, v6] => Ok({
+					event_id: v0,
+					kind: v1,
+					message_role: match v2 {
+						Null => None
+						Text(x) => Some(x)
+						_ => return Err(DecodeFailed("history.message_role"))
+					},
+					phase: match v3 {
+						Null => None
+						Text(x) => Some(x)
+						_ => return Err(DecodeFailed("history.phase"))
+					},
+					content: v4,
+					call_id: match v5 {
+						Null => None
+						Text(x) => Some(x)
+						_ => return Err(DecodeFailed("history.call_id"))
+					},
+					call_event_id: match v6 {
+						Null => None
+						Integer(x) => Some(x)
+						_ => return Err(DecodeFailed("history.call_event_id"))
+					},
+				})
+				_ => Err(DecodeFailed("history"))
+			},
 		}
 	}
 
@@ -133,7 +150,7 @@ Queries := [].{
 	read_dialogue = |args| {
 		sql =
 			\\SELECT event_id, turn_id, kind, phase, content
-			\\FROM session_messages WHERE session_id = ?1 AND event_id >= ?2 AND kind <> 'user'
+			\\FROM public_session_messages WHERE session_id = ?1 AND event_id >= ?2 AND kind <> 'user'
 			\\ORDER BY event_id LIMIT ?3
 		{
 			sql,
@@ -171,27 +188,27 @@ Queries := [].{
 			\\        OR instr(lower(coalesce(s.title, s.auto_title)), lower(?1))
 			\\        OR instr(lower(s.summary), lower(?1))
 			\\        OR EXISTS (
-			\\            SELECT 1 FROM session_messages AS m
+			\\            SELECT 1 FROM public_session_messages AS m
 			\\            WHERE m.session_id = s.id AND instr(lower(m.content), lower(?1))
 			\\        )
 			\\    )
 			\\    ORDER BY s.open_turn_id IS NOT NULL DESC, s.activity DESC, s.id LIMIT 20
 			\\), excerpts AS (
-			\\    SELECT event_id, substr(content, 1, 320) AS content FROM session_messages
+			\\    SELECT event_id, substr(content, 1, 320) AS content FROM public_session_messages
 			\\)
 			\\SELECT c.id, substr(c.title, 1, 120) AS title, substr(c.summary, 1, 320) AS summary,
 			\\       first.content AS opening, outcome.content AS latest_outcome, active.content AS active_instruction
 			\\FROM candidates AS c
 			\\LEFT JOIN excerpts AS first ON first.event_id = (
-			\\    SELECT min(event_id) FROM session_messages WHERE session_id = c.id AND kind = 'message_received'
+			\\    SELECT min(event_id) FROM public_session_messages WHERE session_id = c.id AND kind = 'message_received'
 			\\)
 			\\LEFT JOIN excerpts AS outcome ON outcome.event_id = coalesce(
-			\\    (SELECT (SELECT max(m.event_id) FROM session_messages AS m WHERE m.turn_id = t.turn_id)
+			\\    (SELECT (SELECT max(m.event_id) FROM public_session_messages AS m WHERE m.turn_id = t.turn_id)
 			\\     FROM turns AS t WHERE t.session_id = c.id AND t.end_id IS NOT NULL ORDER BY t.turn_id DESC LIMIT 1),
-			\\    (SELECT max(event_id) FROM session_messages WHERE session_id = c.id AND kind = 'assistant')
+			\\    (SELECT max(event_id) FROM public_session_messages WHERE session_id = c.id AND kind = 'assistant')
 			\\)
 			\\LEFT JOIN excerpts AS active ON active.event_id = (
-			\\    SELECT max(event_id) FROM session_messages
+			\\    SELECT max(event_id) FROM public_session_messages
 			\\    WHERE c.open_turn_id IS NOT NULL AND session_id = c.id AND kind = 'message_received'
 			\\)
 			\\ORDER BY c.open_turn_id IS NOT NULL DESC, c.activity DESC, c.id

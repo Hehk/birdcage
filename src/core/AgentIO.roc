@@ -22,8 +22,8 @@ AgentIO := [].{
 
 	load! : Storage, Str => Try({ id : I64, opening : Str, conversation : Conversation }, Str)
 	load! = |storage, session| {
-		{ id, input_id, history } = storage.open_turn!(session).map_err(Storage.error_message)?
-		{ opening, events } = replay(input_id, history)?
+		{ id, input_id, messages } = storage.open_turn!(session).map_err(Storage.error_message)?
+		{ opening, events } = conversation_input(input_id, messages)?
 		Ok({ id, opening, conversation: Conversation.init([]).apply(events)? })
 	}
 
@@ -72,34 +72,21 @@ turn_changes = |session, turn, write| match write {
 	Fail(detail) => [Failed("Session ${session} failed: ${detail}")]
 }
 
-replay : I64, Storage.History -> Try({ opening : Str, events : List(Conversation.Event) }, Str)
-replay = |input_id, history| {
+conversation_input : I64, List(Storage.SessionMessage) -> Try({ opening : Str, events : List(Conversation.Event) }, Str)
+conversation_input = |input_id, messages| {
 	var $opening = None
 	var $events = []
-	for { id, event } in history {
-		item = match event {
-			UserReceived({ content, .. }) | InstructionReceived({ content, .. }) => Some(Message({ role: User, content }))
-			ReportReceived(report) => Some(Message({ role: Worker, content: SessionEvent.report_text(report) }))
-			# Direct deliveries are context for the router's next turn, not its current one.
-			DirectSubmitted({ content, .. }) if id < input_id => Some(Message({ role: Direct, content }))
-			DirectSubmitted(_) | TurnStarted(_) => None
-			AssistantMessage({ content, phase, .. }) => Some(Assistant(content, phase))
-			ReasoningReceived({ content, .. }) => Some(Reasoning(content))
-			ToolCalled({ call_id, tool, .. }) => Some(Call(id, { call_id, tool }))
-			ToolReturned({ call_event_id, output, .. }) => Some(ToolResult({ call_event_id, output }))
-			TurnSucceeded(_) => Some(Finished(Ok({})))
-			TurnFailed({ detail, .. }) => Some(Finished(Err(detail)))
-			SessionCreated(_) | InitialMetadata(_) | SessionRenamed(_) | SessionDeleted(_) => None
-		}
+	for { id, item } in messages {
 		match item {
-			Some(Message(message)) if id == input_id => {
+			# Direct deliveries are context for the router's next turn, not its current one.
+			Message({ role: Direct, .. }) if id >= input_id => {}
+			Message(message) if id == input_id => {
 				$opening = Some(message.content)
-				$events = $events.append(Message(message))
+				$events = $events.append(item)
 			}
-			Some(value) => {
-				$events = $events.append(value)
+			_ => {
+				$events = $events.append(item)
 			}
-			None => {}
 		}
 	}
 	match $opening {
