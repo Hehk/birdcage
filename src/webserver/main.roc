@@ -75,29 +75,21 @@ message_response! = |inbox, request| {
 }
 
 main! : List(Str) => I32
-main! = |args| match args {
-	[] => exit_status!(serve!())
-	["rebuild"] => maintain!(Core.rebuild!)
-	["migrate", "up"] => maintain!(|directory| Core.migrate!(directory, Latest))
+main! = |args| exit_status!(run!(args))
+
+run! : List(Str) => Try({}, Str)
+run! = |args| match args {
+	[] => serve!()
+	["rebuild"] => Core.rebuild!(Config.directory!()?)
+	["migrate", "up"] => Core.migrate!(Config.directory!()?, Latest)
 	["migrate", "down", "--to", version] => {
 		target = match U64.from_str(version) {
 			Ok(n) => n
-			Err(_) => {
-				Stderr.line!("Expected a numeric migration version")
-				return 1
-			}
+			Err(_) => return Err("Expected a numeric migration version")
 		}
-		maintain!(|directory| Core.migrate!(directory, DownTo(target)))
+		Core.migrate!(Config.directory!()?, DownTo(target))
 	}
-	_ => {
-		Stderr.line!("Usage: birdcage-server [rebuild | migrate up | migrate down --to N]")
-		1
-	}
-}
-
-maintain! = |operation!| match Config.directory!() {
-	Ok(directory) => exit_status!(operation!(directory))
-	Err(detail) => exit_status!(Err(detail))
+	_ => Err("Usage: birdcage-server [rebuild | migrate up | migrate down --to N]")
 }
 
 exit_status! : Try({}, Str) => I32

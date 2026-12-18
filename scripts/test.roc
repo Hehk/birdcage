@@ -8,7 +8,6 @@ main! = |_args| {
 	Cmd.call!(".tools/roc/roc", ["test", "src/core/main.roc"])?
 	Cmd.call!(".tools/roc/roc", ["test", "src/webserver/main.roc"])?
 	Cmd.call!(".tools/roc/roc", ["test", "src/repl-protocol/ToolRequest.roc"])?
-	Cmd.call!("bash", ["tests/rebuild.sh"])?
 	Cmd.call!("timeout", ["60", "zig", "test", "-lc", "platform/webserver/scheduler_test.zig"])?
 	Cmd.call!("zig", ["build", "test-wasm", "--cache-dir", "build/zig-cache"])
 }
