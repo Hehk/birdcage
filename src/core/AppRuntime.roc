@@ -4,9 +4,11 @@ import pf.Stderr
 import AgentIO
 import AgentSession
 import App
+import Conversation
 import Repl
 import RouterAgent
 import Session
+import SessionEvent
 import Storage
 import WorkerAgent
 
@@ -61,22 +63,13 @@ drain! = |inbox, storage, key, initial, effects| {
 				_ = mailbox.send!(value)
 				None
 			}
-			Load(id) => {
-				opening = if id == Storage.router_session_id {
-					RouterAgent.load!(storage)
-				} else {
-					WorkerAgent.load!(storage, id)
-				}
-				match opening {
-					Ok(value) => Some(Loaded(id, value))
-					Err(detail) => Some(Interrupted(id, detail))
-				}
+			Load(id) => match load!(storage, id) {
+				Ok(opening) => Some(Loaded(id, opening))
+				Err(detail) => Some(Interrupted(id, detail))
 			}
-			Commit(id, turn, write) => {
-				match AgentIO.commit!(storage, id, turn, write) {
-					Ok(ack) => Some(SessionAction(id, Committed(ack)))
-					Err(error) => Some(Interrupted(id, Storage.error_message(error)))
-				}
+			Commit(id, turn, write) => match commit!(storage, id, turn, write) {
+				Ok(ack) => Some(SessionAction(id, Committed(ack)))
+				Err(error) => Some(Interrupted(id, Storage.error_message(error)))
 			}
 			Launch(id, request, job) => match Task.run!(|| perform!(inbox, storage, key, id, request, job)) {
 				Ok({}) => None
@@ -84,7 +77,7 @@ drain! = |inbox, storage, key, initial, effects| {
 			}
 			GenerateMetadata(id, opening) => {
 				if $state.sessions.contains(id) {
-					_ = Task.run!(|| WorkerAgent.generate_metadata!(storage, key, id, opening))
+					_ = Task.run!(|| generate_metadata!(storage, key, id, opening))
 				}
 				None
 			}
@@ -103,6 +96,113 @@ drain! = |inbox, storage, key, initial, effects| {
 		}
 	}
 	$state
+}
+
+load! : Storage, Str => Try(App.Opening, Str)
+load! = |storage, session| {
+	{ id, input_id, messages, first_turn_id, auto_title } = storage.open_turn!(session).map_err(Storage.error_message)?
+	{ opening, events } = conversation_input(input_id, messages)?
+	conversation = Conversation.init([]).apply(events)?
+	if session == Storage.router_session_id {
+		return Ok({ id, conversation, follow_up: None })
+	}
+	Session.prepare_workspace!(storage, session).map_err(|error| workspace_error(session, error))?
+	follow_up = if first_turn_id == id and auto_title.is_empty() {
+		InitialMetadata(opening)
+	} else {
+		None
+	}
+	Ok({ id, conversation, follow_up })
+}
+
+conversation_input : I64, List(Storage.SessionMessage) -> Try({ opening : Str, events : List(Conversation.Event) }, Str)
+conversation_input = |input_id, messages| {
+	var $opening = None
+	var $events = []
+	for { id, item } in messages {
+		match item {
+			# Direct deliveries are context for the router's next turn, not its current one.
+			Message({ role: Direct, .. }) if id >= input_id => {}
+			Message(message) if id == input_id => {
+				$opening = Some(message.content)
+				$events = $events.append(item)
+			}
+			_ => {
+				$events = $events.append(item)
+			}
+		}
+	}
+	match $opening {
+		Some(opening) => Ok({ opening, events: $events })
+		None => Err("Missing opening message")
+	}
+}
+
+workspace_error = |id, error| match error {
+	InvalidSessionId => "Invalid session ID"
+	CreateWorkspaceFailed(io) => "Could not create workspace for session ${id}: ${Str.inspect(io)}"
+}
+
+generate_metadata! : Storage, Str, Str, Str => {}
+generate_metadata! = |storage, key, session, opening| {
+	match WorkerAgent.request_metadata!(key, opening) {
+		Ok(metadata) => {
+			_ = storage.save_initial_metadata!(session, |info| merge_initial_metadata(metadata, info))
+			{}
+		}
+		Err(_) => {}
+	}
+}
+
+merge_initial_metadata : WorkerAgent.Metadata, Storage.SessionInfo -> Storage.Option(WorkerAgent.Metadata)
+merge_initial_metadata = |metadata, info| {
+	if info.kind != "worker" {
+		return None
+	}
+	title = if info.auto_title == "" {
+		metadata.title
+	} else {
+		info.auto_title
+	}
+	summary = if info.summary == "" {
+		metadata.summary
+	} else {
+		info.summary
+	}
+	Some({ title, summary })
+}
+
+commit! : Storage, Str, I64, AgentSession.Write => Try(AgentSession.Ack, Storage.Error)
+commit! = |storage, session, turn, write| {
+	changes = turn_changes(session, turn, write)
+	result = storage.append_events!(session, turn, changes)?
+	match (result, write) {
+		(Appended(events), Accept(_)) => Ok(BlockAccepted(events.keep_if(is_tool_call).map(|row| row.id)))
+		(Appended(_), Save(_, _)) => Ok(ResultSaved)
+		(_, Fail(_)) => Ok(FailureSaved)
+		(AlreadyClosed, Accept(items)) if Conversation.ends_turn(items) => Ok(BlockAccepted([]))
+		(AlreadyClosed, _) => Err(TurnNotFound(turn))
+	}
+}
+
+is_tool_call = |row| match row.event {
+	ToolCalled(_) => True
+	_ => False
+}
+
+turn_changes : Str, I64, AgentSession.Write -> List(SessionEvent.Change)
+turn_changes = |session, turn, write| match write {
+	Accept(items) => {
+		replies = items.map(|item| Reply(item))
+		if Conversation.ends_turn(items) {
+			replies.append(Succeeded)
+		} else {
+			replies
+		}
+	}
+	Save(call, output) => [Result(call.event_id, output)]
+	Fail(detail) if session == Storage.router_session_id => [Failed("Routing stopped for turn ${turn.to_str()}: ${detail}")]
+	Fail(detail) => [Failed("Session ${session} failed: ${detail}")]
 }
 
 ask! = |inbox, build| {
@@ -140,12 +240,23 @@ perform! = |inbox, storage, key, id, request, job| {
 				},
 				send: |message| send!(inbox, id, request, message),
 			}
-			ToolCompleted(request, AgentIO.run_tool!(runtime, call))
+			ToolCompleted(request, run_tool!(runtime, call))
 		}
 	}
 	match inbox.send!(Action(SessionAction(id, event))) {
 		Ok({}) => {}
 		Err(Closed) => Stderr.line!("Session ${id}: application stopped before job completion")
+	}
+}
+
+run_tool! : Repl, Conversation.PendingCall => Try(Str, Str)
+run_tool! = |runtime, { event_id, call }| {
+	result = match call.tool {
+		Repl({ source }) => runtime.run!(event_id, source)?
+	}
+	match result {
+		Ok(text) => Ok(text)
+		Err(detail) => Ok("Error: ${detail}")
 	}
 }
 

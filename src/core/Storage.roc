@@ -112,7 +112,7 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 
 	SessionMessage : { id : I64, item : Conversation.Event }
 
-	open_turn! : Storage, Str => Try({ id : I64, input_id : I64, messages : List(SessionMessage) }, Error)
+	open_turn! : Storage, Str => Try({ id : I64, input_id : I64, messages : List(SessionMessage), first_turn_id : I64, auto_title : Str }, Error)
 	open_turn! = |Storage.{ db, .. }, session| transaction!(
 		db,
 		|| {
@@ -129,7 +129,11 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 			for row in Database.many!(db, Queries.history({ session: session }))? {
 				$messages = $messages.append({ id: row.event_id, item: conversation_item(row)? })
 			}
-			Ok({ id, input_id, messages: $messages })
+			first_turn_id = match work.first_turn_id {
+				Some(first) => first
+				None => id
+			}
+			Ok({ id, input_id, messages: $messages, first_turn_id, auto_title: work.auto_title })
 		},
 	)
 
@@ -152,38 +156,16 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 		},
 	)
 
-	needs_initial_metadata! : Storage, Str, I64 => Try(Bool, Error)
-	needs_initial_metadata! = |Storage.{ db, .. }, session, turn| {
-		match Database.optional!(db, Queries.session_info({ id: session }))? {
-			Some(info) if info.kind == "worker" and info.auto_title == "" => {
-				first = Database.optional!(db, Queries.first_turn({ session: session }))?
-				Ok(first == Some({ turn_id: turn }))
-			}
-			_ => Ok(False)
-		}
-	}
-
-	save_initial_metadata! : Storage, Str, Str, Str => Try({}, Error)
-	save_initial_metadata! = |Storage.{ db, .. }, session, title, summary| transaction!(
+	save_initial_metadata! : Storage, Str, (SessionInfo -> Option({ title : Str, summary : Str })) => Try({}, Error)
+	save_initial_metadata! = |Storage.{ db, .. }, session, merge| transaction!(
 		db,
 		|| {
-			match Database.optional!(db, Queries.session_info({ id: session }))? {
-				Some(info) if info.kind == "worker" and info.deleted_at == None => {
-					next_title = if info.auto_title == "" {
-						title
-					} else {
-						info.auto_title
-					}
-					next_summary = if info.summary == "" {
-						summary
-					} else {
-						info.summary
-					}
-					if next_title != info.auto_title or next_summary != info.summary {
-						_ = append!(db, InitialMetadata({ session_id: session, title: next_title, summary: next_summary }))?
-					}
-					Ok({})
-				}
+			info = match Database.optional!(db, Queries.session_info({ id: session }))? {
+				Some(row) if row.deleted_at == None => row
+				_ => return Ok({})
+			}
+			match merge(info) {
+				Some({ title, summary }) if title != info.auto_title or summary != info.summary => append!(db, InitialMetadata({ session_id: session, title, summary })).map_ok(|_| {})
 				_ => Ok({})
 			}
 		},

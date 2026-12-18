@@ -11,9 +11,6 @@ SELECT id FROM sessions WHERE id = sqlc.arg(id) AND kind = 'worker';
 -- name: require_live_worker :one
 SELECT id FROM sessions WHERE id = sqlc.arg(id) AND kind = 'worker' AND deleted_at IS NULL;
 
--- name: first_turn :one
-SELECT turn_id FROM turns WHERE session_id = sqlc.arg(session) ORDER BY turn_id LIMIT 1;
-
 -- name: save_initial_metadata :one
 UPDATE sessions SET auto_title = sqlc.arg(title), summary = sqlc.arg(summary), updated_at = sqlc.arg(stamp)
 WHERE id = sqlc.arg(id) RETURNING id;
@@ -27,7 +24,12 @@ UPDATE sessions SET deleted_at = CAST(sqlc.arg(stamp) AS TEXT), updated_at = sql
 WHERE id = sqlc.arg(id) RETURNING id;
 
 -- name: session_work :one
-SELECT pending_input_id, open_turn_id FROM sessions WHERE id = sqlc.arg(session) AND deleted_at IS NULL;
+SELECT s.pending_input_id, s.open_turn_id, s.auto_title, first.turn_id AS first_turn_id
+FROM sessions AS s
+LEFT JOIN turns AS first ON first.turn_id = (
+    SELECT min(turn_id) FROM turns WHERE session_id = s.id
+)
+WHERE s.id = sqlc.arg(session) AND s.deleted_at IS NULL;
 
 -- name: pending_sessions :many
 SELECT id FROM sessions WHERE deleted_at IS NULL AND pending_input_id IS NOT NULL ORDER BY id;

@@ -1,18 +1,10 @@
 import AgentIO
-import App
 import Conversation
-import Storage
 import "../../platform/repl/router/Tools.roc" as router_tools : Str
 
 RouterAgent := [].{
 	model! : Str, Conversation => Try(Conversation.Block, Str)
 	model! = |key, conversation| AgentIO.request!(key, router_tools, prompt(conversation.history))
-
-	load! : Storage => Try(App.Opening, Str)
-	load! = |storage| {
-		{ id, conversation, .. } = AgentIO.load!(storage, Storage.router_session_id)?
-		Ok({ id, conversation, follow_up: None })
-	}
 }
 
 prompt : List(Conversation.Item) -> List(Conversation.Item)

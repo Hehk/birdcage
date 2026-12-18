@@ -323,21 +323,6 @@ Queries := [].{
 		}
 	}
 
-	first_turn : { session : Str } -> Query([One], { turn_id : I64 })
-	first_turn = |args| {
-		sql =
-			\\SELECT turn_id FROM turns WHERE session_id = ?1 ORDER BY turn_id LIMIT 1
-		{
-			sql,
-			params: [Text(args.session)],
-			mode: One,
-			parse: |row| match row {
-				[Integer(v0)] => Ok({ turn_id: v0 })
-				_ => Err(DecodeFailed("first_turn"))
-			},
-		}
-	}
-
 	save_initial_metadata : { title : Str, summary : Str, stamp : Str, id : Str } -> Query([One], { id : Str })
 	save_initial_metadata = |args| {
 		sql =
@@ -393,16 +378,21 @@ Queries := [].{
 		}
 	}
 
-	session_work : { session : Str } -> Query([One], { pending_input_id : Option(I64), open_turn_id : Option(I64) })
+	session_work : { session : Str } -> Query([One], { pending_input_id : Option(I64), open_turn_id : Option(I64), auto_title : Str, first_turn_id : Option(I64) })
 	session_work = |args| {
 		sql =
-			\\SELECT pending_input_id, open_turn_id FROM sessions WHERE id = ?1 AND deleted_at IS NULL
+			\\SELECT s.pending_input_id, s.open_turn_id, s.auto_title, first.turn_id AS first_turn_id
+			\\FROM sessions AS s
+			\\LEFT JOIN turns AS first ON first.turn_id = (
+			\\    SELECT min(turn_id) FROM turns WHERE session_id = s.id
+			\\)
+			\\WHERE s.id = ?1 AND s.deleted_at IS NULL
 		{
 			sql,
 			params: [Text(args.session)],
 			mode: One,
 			parse: |row| match row {
-				[v0, v1] => Ok({
+				[v0, v1, Text(v2), v3] => Ok({
 					pending_input_id: match v0 {
 						Null => None
 						Integer(x) => Some(x)
@@ -412,6 +402,12 @@ Queries := [].{
 						Null => None
 						Integer(x) => Some(x)
 						_ => return Err(DecodeFailed("session_work.open_turn_id"))
+					},
+					auto_title: v2,
+					first_turn_id: match v3 {
+						Null => None
+						Integer(x) => Some(x)
+						_ => return Err(DecodeFailed("session_work.first_turn_id"))
 					},
 				})
 				_ => Err(DecodeFailed("session_work"))
