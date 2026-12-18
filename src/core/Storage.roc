@@ -1,6 +1,5 @@
 import pf.Sqlite
 import Conversation
-import ToolCodec
 import Database
 import Queries
 import Migrations
@@ -12,25 +11,10 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 	sessions_directory : Storage -> Str
 	sessions_directory = |Storage.{ directory, .. }| directory
 
-	Error : [DatabaseFailed(Sqlite.Failure), InvalidConnection, InvalidStatement, NotFound, InputUnavailable, UnexpectedRow, DecodeFailed(Str), UnknownEvent(Str), TurnNotFound(I64), CallNotFound(I64), MigrationFailed(Str)]
+	Error : [DatabaseFailed(Sqlite.Failure), InvalidConnection, InvalidStatement, NotFound, InputUnavailable, UnexpectedRow, DecodeFailed(Str), UnknownEvent(Str), TurnNotFound(I64), MigrationFailed(Str)]
 	Option(a) : Queries.Option(a)
 	SessionInfo : { id : Str, kind : Str, title : Option(Str), auto_title : Str, created_at : Str, updated_at : Str, deleted_at : Option(Str), summary : Str }
 	SessionCursor : { activity : I64, id : Str }
-	AuditEvent : {
-		id : I64,
-		kind : Str,
-		message_role : Option(Str),
-		phase : Option(Str),
-		content : Option(Str),
-		parent_id : Option(I64),
-		turn_id : Option(I64),
-		source_event_id : Option(I64),
-		tool_call_event_id : Option(I64),
-		tool : Option(Str),
-		call_id : Option(Str),
-		arguments : Option(Str),
-		created_at : Str,
-	}
 	Candidate : { id : Str, title : Str, summary : Str, opening : Option(Str), latest_outcome : Option(Str), active_instruction : Option(Str) }
 
 	close! = |Storage.{ db, .. }| Sqlite.close!(db).map_err(Database.connection_error)
@@ -212,9 +196,6 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 		)
 	}
 
-	session_info! : Storage, Str => Try(SessionInfo, Error)
-	session_info! = |Storage.{ db, .. }, id| Database.one!(db, Queries.session_info({ id: id }))
-
 	rename_session! : Storage, Str, Option(Str) => Try(SessionInfo, Error)
 	rename_session! = |Storage.{ db, .. }, id, title| transaction!(
 		db,
@@ -246,16 +227,6 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 		},
 	)
 
-	session_events! : Storage, Str, I64, I64 => Try(List(AuditEvent), Error)
-	session_events! = |Storage.{ db, .. }, session, after_id, page_size| {
-		var $events = []
-		for { event_id, created_at, version, data } in Database.many!(db, Queries.session_events({ session, after_id, page_size }))? {
-			event = decode_event(event_id, version, data)?
-			$events = $events.append(audit!(db, session, event_id, created_at, event)?)
-		}
-		Ok($events)
-	}
-
 	search_sessions! : Storage, Str => Try(List(Candidate), Error)
 	search_sessions! = |Storage.{ db, .. }, query| Database.many!(db, Queries.routing_candidates({ term: query.trim() }))
 
@@ -274,7 +245,6 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 		DecodeFailed(name) => "Unexpected SQLite row for ${name}"
 		UnknownEvent(kind) => "Unexpected session event: ${kind}"
 		TurnNotFound(id) => "Turn ${id.to_str()} not found"
-		CallNotFound(id) => "Tool call ${id.to_str()} not found in this turn"
 		MigrationFailed(detail) => detail
 		InvalidConnection => "Invalid SQLite connection"
 		InvalidStatement => "Invalid SQLite statement"
@@ -310,34 +280,6 @@ decode_event = |id, stored_version, data| SessionEvent.decode(stored_version, da
 )
 
 expect decode_event(262, 2, "not JSON") == Err(UnknownEvent("event 262 version 2"))
-
-audit! : Sqlite.Connection, Str, I64, Str, SessionEvent.Event => Try(Storage.AuditEvent, Storage.Error)
-audit! = |db, session, id, created_at, event| {
-	base : Storage.AuditEvent
-	base = { id, created_at, kind: "", message_role: None, phase: None, content: None, parent_id: None, turn_id: None, source_event_id: None, tool_call_event_id: None, tool: None, call_id: None, arguments: None }
-	receive = |role, content, source| { ..base, kind: "message_received", message_role: Some(role), content: Some(content), source_event_id: source }
-	linked = |kind, turn_id, parent_id| { ..base, kind, turn_id: Some(turn_id), parent_id: Some(parent_id) }
-	match event {
-		UserReceived({ content, .. }) => Ok(receive("user", content, None))
-		ReportReceived(report) => Ok(receive("worker", SessionEvent.report_text(report), None))
-		InstructionReceived({ source, content, .. }) => Ok(receive("user", content, Some(source)))
-		DirectSubmitted({ content, .. }) => Ok({ ..base, kind: "user", content: Some(content) })
-		TurnStarted({ input_id, .. }) => Ok({ ..base, kind: "turn_started", source_event_id: Some(input_id) })
-		AssistantMessage({ turn_id, parent_id, content, phase, .. }) => Ok({ ..linked("assistant", turn_id, parent_id), content: Some(content), phase: Conversation.phase_name(phase) })
-		ReasoningReceived({ turn_id, parent_id, content, .. }) => Ok({ ..linked("reasoning", turn_id, parent_id), content: Some(content) })
-		ToolCalled({ turn_id, parent_id, call_id, tool, .. }) => Ok({ ..linked("tool_call", turn_id, parent_id), tool: Some(ToolCodec.name(tool)), call_id: Some(call_id), arguments: Some(ToolCodec.arguments(tool)) })
-		ToolReturned({ turn_id, parent_id, call_event_id, output, .. }) => {
-			row = Database.one!(db, Queries.session_event({ session, event_id: call_event_id }))?
-			match decode_event(call_event_id, row.version, row.data)? {
-				ToolCalled({ call_id, tool, .. }) => Ok({ ..linked("tool_result", turn_id, parent_id), tool: Some(ToolCodec.name(tool)), call_id: Some(call_id), content: Some(output), tool_call_event_id: Some(call_event_id) })
-				_ => Err(CallNotFound(call_event_id))
-			}
-		}
-		TurnSucceeded({ turn_id, parent_id, input_id, .. }) => Ok({ ..linked("turn_succeeded", turn_id, parent_id), source_event_id: Some(input_id) })
-		TurnFailed({ turn_id, parent_id, input_id, detail, .. }) => Ok({ ..linked("turn_failed", turn_id, parent_id), source_event_id: Some(input_id), content: Some(detail) })
-		_ => Err(UnknownEvent("metadata in session audit"))
-	}
-}
 
 initialize! : Sqlite.Connection, Migrations.Target => Try({}, Storage.Error)
 initialize! = |db, target| {

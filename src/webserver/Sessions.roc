@@ -3,12 +3,6 @@ import pf.Stderr
 import core.Core
 
 JsonText := { value : Core.Option(Str) }.{
-	from_id : Core.Option(I64) -> JsonText
-	from_id = |id| match id {
-		None => JsonText.{ value: None }
-		Some(n) => JsonText.{ value: Some(n.to_str()) }
-	}
-
 	encoder_for = |encoding| |JsonText.{ value }, state| match value {
 		None | Some("") => Json.encode_null(encoding, state)
 		Some(text) => Json.encode_str(encoding, text, state)
@@ -42,29 +36,6 @@ Sessions := [].{
 					},
 				)
 				HttpServer.json(Json.to_str({ items: page.items.map(|row| session_json(row.session)), next_cursor: JsonText.{ value: page.next_cursor } }))
-			}
-			Err(error) => session_failure!(error)
-		}
-	}
-
-	detail! = |storage, request, id| {
-		{ limit, cursor } = match pagination(request.query, 50) {
-			Ok(value) => value
-			Err(_) => return bad_page()
-		}
-		after = match event_cursor(cursor) {
-			Ok(value) => value
-			Err(_) => return bad_page()
-		}
-		match Core.session_detail!(storage, id, after, limit + 1) {
-			Ok({ session, events }) => {
-				page = paginate(events, limit, |event| event.id.to_str())
-				HttpServer.json(
-					Json.to_str({
-						session: session_json(session),
-						events: { items: page.items.map(event_json), next_cursor: JsonText.{ value: page.next_cursor } },
-					}),
-				)
 			}
 			Err(error) => session_failure!(error)
 		}
@@ -106,25 +77,6 @@ session_json = |session| {
 	created_at: JsonText.{ value: Some(session.created_at) },
 	updated_at: JsonText.{ value: Some(session.updated_at) },
 	deleted_at: JsonText.{ value: session.deleted_at },
-}
-
-event_json = |event| {
-	id: event.id.to_str(),
-	kind: event.kind,
-	message_role: JsonText.{ value: event.message_role },
-	phase: JsonText.{ value: event.phase },
-	content: match event.content {
-		None => ""
-		Some(text) => text
-	},
-	parent_id: JsonText.from_id(event.parent_id),
-	turn_id: JsonText.from_id(event.turn_id),
-	source_event_id: JsonText.from_id(event.source_event_id),
-	tool: JsonText.{ value: event.tool },
-	call_id: JsonText.{ value: event.call_id },
-	tool_call_event_id: JsonText.from_id(event.tool_call_event_id),
-	arguments: JsonText.{ value: event.arguments },
-	created_at: event.created_at,
 }
 
 decode_title : Str -> Try(Core.Option(Str), [InvalidTitle])
@@ -192,19 +144,6 @@ list_cursor = |cursor| {
 			Ok({ activity: value, id })
 		}
 		_ => Err(InvalidPage)
-	}
-}
-
-event_cursor : Str -> Try(I64, [InvalidPage])
-event_cursor = |cursor| {
-	if cursor.is_empty() {
-		return Ok(0)
-	}
-	value = I64.from_str(cursor).map_err(|_| InvalidPage)?
-	if value < 1 {
-		Err(InvalidPage)
-	} else {
-		Ok(value)
 	}
 }
 

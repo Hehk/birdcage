@@ -5,41 +5,6 @@ Queries := [].{
 	Command : { sql : Str, params : List(Cell) }
 	Query(mode, row) : { mode : mode, sql : Str, params : List(Cell), parse : List(Cell) -> Try(row, [DecodeFailed(Str)]) }
 
-	session_events : { session : Str, after_id : I64, page_size : I64 } -> Query([Many], { event_id : I64, created_at : Str, version : I64, data : Str })
-	session_events = |args| {
-		sql =
-			\\SELECT e.event_id, e.created_at, e.version, e.data
-			\\FROM session_event_index AS i JOIN events AS e ON e.event_id = i.event_id
-			\\WHERE i.session_id = ?1 AND i.event_id > ?2
-			\\ORDER BY i.event_id LIMIT ?3
-		{
-			sql,
-			params: [Text(args.session), Integer(args.after_id), Integer(args.page_size)],
-			mode: Many,
-			parse: |row| match row {
-				[Integer(v0), Text(v1), Integer(v2), Text(v3)] => Ok({ event_id: v0, created_at: v1, version: v2, data: v3 })
-				_ => Err(DecodeFailed("session_events"))
-			},
-		}
-	}
-
-	session_event : { session : Str, event_id : I64 } -> Query([One], { version : I64, data : Str })
-	session_event = |args| {
-		sql =
-			\\SELECT e.version, e.data
-			\\FROM session_event_index AS i JOIN events AS e ON e.event_id = i.event_id
-			\\WHERE i.session_id = ?1 AND i.event_id = ?2
-		{
-			sql,
-			params: [Text(args.session), Integer(args.event_id)],
-			mode: One,
-			parse: |row| match row {
-				[Integer(v0), Text(v1)] => Ok({ version: v0, data: v1 })
-				_ => Err(DecodeFailed("session_event"))
-			},
-		}
-	}
-
 	append_event : { version : I64, data : Str } -> Query([One], { event_id : I64, created_at : Str })
 	append_event = |args| {
 		sql =

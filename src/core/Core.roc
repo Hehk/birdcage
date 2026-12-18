@@ -44,7 +44,6 @@ Core := [].{
 	Option(a) : Storage.Option(a)
 	SessionInfo : Storage.SessionInfo
 	SessionCursor : Storage.SessionCursor
-	AuditEvent : Storage.AuditEvent
 	SessionError : [UnknownSession, ReadOnlySession, SessionStorageFailed(Str)]
 
 	router_session_id : Str
@@ -54,14 +53,6 @@ Core := [].{
 	list_sessions! = |storage, after, limit| {
 		page_size = limit.to_i64_try().map_err(|_| SessionStorageFailed("Invalid session limit"))?
 		storage.list_sessions!(after, page_size).map_err(session_error)
-	}
-
-	session_detail! : Storage, Str, I64, U64 => Try({ session : SessionInfo, events : List(AuditEvent) }, SessionError)
-	session_detail! = |storage, id, after, limit| {
-		session = storage.session_info!(id).map_err(session_error)?
-		page_size = limit.to_i64_try().map_err(|_| SessionStorageFailed("Invalid session event limit"))?
-		events = storage.session_events!(id, after, page_size).map_err(session_error)?
-		Ok({ session, events })
 	}
 
 	rename_session! : Storage, Str, Option(Str) => Try(SessionInfo, SessionError)
