@@ -1,56 +1,57 @@
 -- name: create_session :exec
-INSERT INTO worker_sessions (id, created_at, updated_at)
-VALUES (sqlc.arg(id), strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+INSERT INTO sessions (id, kind, title, created_at, updated_at)
+VALUES (sqlc.arg(id), sqlc.arg(kind), sqlc.narg(title), sqlc.arg(stamp), sqlc.arg(stamp));
 
 -- name: session_info :one
-SELECT id, title, auto_title, created_at, updated_at, deleted_at, summary
-FROM worker_sessions WHERE id = sqlc.arg(id);
+SELECT id, kind, title, auto_title, summary, created_at, updated_at, deleted_at FROM sessions WHERE id = sqlc.arg(id);
 
--- name: require_session :one
-SELECT id FROM worker_sessions WHERE id = sqlc.arg(id);
+-- name: require_worker :one
+SELECT id FROM sessions WHERE id = sqlc.arg(id) AND kind = 'worker';
 
--- name: require_live_session :one
-SELECT id FROM worker_sessions WHERE id = sqlc.arg(id) AND deleted_at IS NULL;
+-- name: require_live_worker :one
+SELECT id FROM sessions WHERE id = sqlc.arg(id) AND kind = 'worker' AND deleted_at IS NULL;
 
--- name: needs_initial_metadata :one
-SELECT id FROM worker_sessions
-WHERE id = sqlc.arg(session) AND auto_title = '' AND (
-    SELECT min(event_id) FROM worker_session_events
-    WHERE session_id = sqlc.arg(session) AND kind = 'turn_started'
-) = CAST(sqlc.arg(turn) AS INTEGER);
-
--- name: save_initial_metadata :exec
-UPDATE worker_sessions
-SET auto_title = CASE WHEN auto_title = '' THEN sqlc.arg(title) ELSE auto_title END,
-    summary = CASE WHEN summary = '' THEN sqlc.arg(summary) ELSE summary END,
-    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-WHERE id = sqlc.arg(session)
-  AND ((auto_title = '' AND sqlc.arg(title) != '') OR (summary = '' AND sqlc.arg(summary) != ''));
+-- name: save_initial_metadata :one
+UPDATE sessions SET auto_title = sqlc.arg(title), summary = sqlc.arg(summary), updated_at = sqlc.arg(stamp)
+WHERE id = sqlc.arg(id) RETURNING id;
 
 -- name: rename_session :one
-UPDATE worker_sessions
-SET title = sqlc.narg(title),
-    updated_at = CASE WHEN title IS NOT sqlc.narg(title)
-        THEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now') ELSE updated_at END
-WHERE id = sqlc.arg(id) AND deleted_at IS NULL
-RETURNING id, title, auto_title, created_at, updated_at, deleted_at, summary;
+UPDATE sessions SET title = sqlc.narg(title), updated_at = sqlc.arg(stamp)
+WHERE id = sqlc.arg(id) RETURNING id;
 
--- name: delete_session :exec
-UPDATE worker_sessions
-SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
-    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-WHERE id = sqlc.arg(id) AND deleted_at IS NULL;
+-- name: delete_session :one
+UPDATE sessions SET deleted_at = CAST(sqlc.arg(stamp) AS TEXT), updated_at = sqlc.arg(stamp)
+WHERE id = sqlc.arg(id) RETURNING id;
+
+-- name: session_work :one
+SELECT s.pending_input_id, s.open_turn_id, s.auto_title, first.turn_id AS first_turn_id
+FROM sessions AS s
+LEFT JOIN turns AS first ON first.turn_id = (
+    SELECT min(turn_id) FROM turns WHERE session_id = s.id
+)
+WHERE s.id = sqlc.arg(session) AND s.deleted_at IS NULL;
+
+-- name: pending_sessions :many
+SELECT id FROM sessions WHERE deleted_at IS NULL AND pending_input_id IS NOT NULL ORDER BY id;
+
+-- name: remember_input :exec
+UPDATE sessions SET pending_input_id = sqlc.arg(input_id)
+WHERE id = sqlc.arg(session) AND pending_input_id IS NULL;
+
+-- name: record_activity :exec
+UPDATE sessions SET activity = sqlc.arg(event_id) WHERE id = sqlc.arg(session);
+
+-- name: set_open_turn :exec
+UPDATE sessions SET open_turn_id = sqlc.arg(turn_id) WHERE id = sqlc.arg(session);
+
+-- name: clear_session_work :exec
+UPDATE sessions SET pending_input_id = NULL, open_turn_id = NULL WHERE id = sqlc.arg(session);
 
 -- name: list_sessions :many
-WITH sessions AS (
-    SELECT *, CAST(coalesce((
-        SELECT max(event_id) FROM worker_session_events WHERE session_id = worker_sessions.id
-    ), 0) AS INTEGER) AS activity
-    FROM worker_sessions WHERE deleted_at IS NULL
-)
-SELECT id, title, auto_title, created_at, updated_at, deleted_at, summary, activity
+SELECT id, kind, title, auto_title, summary, created_at, updated_at, deleted_at, activity
 FROM sessions
-WHERE activity < CAST(sqlc.arg(activity) AS INTEGER)
-   OR (activity = sqlc.arg(activity) AND id > sqlc.arg(cursor_id))
-   OR sqlc.arg(cursor_id) = ''
-ORDER BY activity DESC, id LIMIT sqlc.arg(page_size);
+WHERE deleted_at IS NULL AND (CAST(sqlc.arg(cursor_id) AS TEXT) = '' OR (kind = 'worker' AND (
+    sqlc.arg(cursor_id) = 'router' OR activity < sqlc.arg(activity)
+    OR (activity = sqlc.arg(activity) AND id > sqlc.arg(cursor_id))
+)))
+ORDER BY kind = 'router' DESC, activity DESC, id LIMIT sqlc.arg(page_size);

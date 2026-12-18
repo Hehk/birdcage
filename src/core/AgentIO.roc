@@ -1,5 +1,3 @@
-import Storage
-import Repl
 import OpenAI
 
 AgentIO := [].{
@@ -15,23 +13,7 @@ AgentIO := [].{
 			reasoning: { effort: "medium" },
 			tools: [repl_tool(tools)],
 		},
-	)
-
-	run_tool! : Repl, Storage.PendingCall => Try(Str, Str)
-	run_tool! = |runtime, call| {
-		event_id = match call.event_id {
-			WorkerCall(id) => id.to_str()
-			RouterCall(id) => id
-		}
-		result = match repl_source(call.arguments) {
-			Ok(source) => runtime.run!(event_id, source)?
-			Err(detail) => Err(detail)
-		}
-		match result {
-			Ok(text) => Ok(text)
-			Err(detail) => Ok("Error: ${detail}")
-		}
-	}
+	).map_err(OpenAI.error_message)
 }
 
 ReplTool : { type : Str, name : Str, strict : Bool, description : Str, parameters : { type : Str, properties : { source : { type : Str } }, required : List(Str), additionalProperties : Bool } }
@@ -43,14 +25,6 @@ repl_tool = |api| {
 	strict: True,
 	description: "Write only the body of Roc main! in source. Birdcage supplies the app, platform, imports and braces. No Markdown fences. Your platform\n\n```roc\n${api}```",
 	parameters: { type: "object", properties: { source: { type: "string" } }, required: ["source"], additionalProperties: False },
-}
-
-repl_source : Str -> Try(Str, Str)
-repl_source = |arguments| {
-	parsed : Try({ source : Str }, _)
-	parsed = Json.parse(arguments)
-	{ source } = parsed.map_err(|_| "expected {source: string}")?
-	Repl.validate_source(source)
 }
 
 expect {

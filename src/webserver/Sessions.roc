@@ -3,12 +3,6 @@ import pf.Stderr
 import core.Core
 
 JsonText := { value : Core.Option(Str) }.{
-	from_id : Core.Option(I64) -> JsonText
-	from_id = |id| match id {
-		None => JsonText.{ value: None }
-		Some(n) => JsonText.{ value: Some(n.to_str()) }
-	}
-
 	encoder_for = |encoding| |JsonText.{ value }, state| match value {
 		None | Some("") => Json.encode_null(encoding, state)
 		Some(text) => Json.encode_str(encoding, text, state)
@@ -31,45 +25,17 @@ Sessions := [].{
 			Err(_) => return bad_page()
 		}
 		match Core.list_sessions!(storage, after, limit + 1) {
-			Ok(workers) => {
-				rows = if cursor.is_empty() {
-					[{ session: Core.router_session, activity: 0 }].concat(workers)
-				} else {
-					workers
-				}
+			Ok(rows) => {
 				page = paginate(
 					rows,
 					limit,
-					|{ session, activity }| if session.id == Core.router_session.id {
-						Core.router_session.id
+					|{ session, activity }| if session.id == Core.router_session_id {
+						Core.router_session_id
 					} else {
 						"${activity.to_str()}.${session.id}"
 					},
 				)
 				HttpServer.json(Json.to_str({ items: page.items.map(|row| session_json(row.session)), next_cursor: JsonText.{ value: page.next_cursor } }))
-			}
-			Err(error) => session_failure!(error)
-		}
-	}
-
-	detail! = |storage, request, id| {
-		{ limit, cursor } = match pagination(request.query, 50) {
-			Ok(value) => value
-			Err(_) => return bad_page()
-		}
-		after = match event_cursor(cursor) {
-			Ok(value) => value
-			Err(_) => return bad_page()
-		}
-		match Core.session_detail!(storage, id, after, limit + 1) {
-			Ok({ session, events }) => {
-				page = paginate(events, limit, |event| event.id.to_str())
-				HttpServer.json(
-					Json.to_str({
-						session: session_json(session),
-						events: { items: page.items.map(event_json), next_cursor: JsonText.{ value: page.next_cursor } },
-					}),
-				)
 			}
 			Err(error) => session_failure!(error)
 		}
@@ -86,7 +52,7 @@ Sessions := [].{
 		}
 	}
 
-	delete! = |storage, id| match Core.delete_session!(storage, id) {
+	delete! = |inbox, id| match Core.delete_session!(inbox, id) {
 		Ok({}) => HttpServer.plain(204, "")
 		Err(error) => session_failure!(error)
 	}
@@ -96,6 +62,7 @@ session_failure! : Core.SessionError => HttpServer.Response
 session_failure! = |error| match error {
 	UnknownSession => HttpServer.plain(404, "Session not found")
 	ReadOnlySession => HttpServer.plain(405, "Router session is read-only")
+	ApplicationStopped => HttpServer.plain(503, "Application stopped")
 	SessionStorageFailed(detail) => {
 		Stderr.line!("Session request failed: ${detail}")
 		HttpServer.plain(500, "Session request failed")
@@ -111,24 +78,6 @@ session_json = |session| {
 	created_at: JsonText.{ value: Some(session.created_at) },
 	updated_at: JsonText.{ value: Some(session.updated_at) },
 	deleted_at: JsonText.{ value: session.deleted_at },
-}
-
-event_json = |event| {
-	id: event.id.to_str(),
-	kind: event.kind,
-	content: match event.content {
-		None => ""
-		Some(text) => text
-	},
-	parent_id: JsonText.from_id(event.parent_id),
-	turn_id: JsonText.from_id(event.turn_id),
-	source_chat_event_id: JsonText.from_id(event.source_chat_event_id),
-	worker_outcome_event_id: JsonText.from_id(event.worker_outcome_event_id),
-	tool: JsonText.{ value: event.tool },
-	call_id: JsonText.{ value: event.call_id },
-	tool_call_event_id: JsonText.from_id(event.tool_call_event_id),
-	arguments: JsonText.{ value: event.arguments },
-	created_at: event.created_at,
 }
 
 decode_title : Str -> Try(Core.Option(Str), [InvalidTitle])
@@ -184,8 +133,8 @@ expect pagination(Dict.single("cursor", ""), 20).is_err() and pagination(Dict.si
 
 list_cursor : Str -> Try(Core.SessionCursor, [InvalidPage])
 list_cursor = |cursor| {
-	if cursor.is_empty() or cursor == Core.router_session.id {
-		return Ok({ activity: 0, id: "" })
+	if cursor.is_empty() or cursor == Core.router_session_id {
+		return Ok({ activity: 0, id: cursor })
 	}
 	match cursor.split_on(".") {
 		[activity, id] if !id.is_empty() => {
@@ -196,19 +145,6 @@ list_cursor = |cursor| {
 			Ok({ activity: value, id })
 		}
 		_ => Err(InvalidPage)
-	}
-}
-
-event_cursor : Str -> Try(I64, [InvalidPage])
-event_cursor = |cursor| {
-	if cursor.is_empty() {
-		return Ok(0)
-	}
-	value = I64.from_str(cursor).map_err(|_| InvalidPage)?
-	if value < 1 {
-		Err(InvalidPage)
-	} else {
-		Ok(value)
 	}
 }
 

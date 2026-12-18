@@ -22,14 +22,12 @@ Session := [].{
 		Storage.open!(directory, target).map_err(|error| OpenStorageFailed(error))
 	}
 
-	continue! : Storage, Str, I64 => Try(List(Storage.Message), [InvalidSessionId, ReadSessionFailed(Storage.Error), CreateWorkspaceFailed(File.DirectoryError)])
-	continue! = |storage, id, turn| {
+	prepare_workspace! : Storage, Str => Try({}, [InvalidSessionId, CreateWorkspaceFailed(File.DirectoryError)])
+	prepare_workspace! = |storage, id| {
 		if !is_session_id(id) {
 			return Err(InvalidSessionId)
 		}
-		history = storage.prior_messages!(id, turn).map_err(|error| ReadSessionFailed(error))?
-		File.create_dir_all!(paths(storage, id).workspace).map_err(|error| CreateWorkspaceFailed(error))?
-		Ok(history)
+		File.create_dir_all!(paths(storage, id).workspace).map_err(|error| CreateWorkspaceFailed(error))
 	}
 
 }

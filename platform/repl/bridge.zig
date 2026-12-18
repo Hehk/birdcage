@@ -45,9 +45,10 @@ export fn bc_sessions_list() Result {
     return request(.{ .v = version, .tool = "sessions_list" });
 }
 
-export fn bc_sessions_read(id: abi.RocStr, offset: u32, count: u32) Result {
+export fn bc_sessions_read(id: abi.RocStr, cursor: abi.RocStr) Result {
     defer id.decref(&host);
-    return request(.{ .v = version, .tool = "sessions_read", .session_id = id.asSlice(), .offset = offset, .count = count });
+    defer cursor.decref(&host);
+    return request(.{ .v = version, .tool = "sessions_read", .session_id = id.asSlice(), .cursor = cursor.asSlice() });
 }
 
 export fn bc_sessions_search(query: abi.RocStr) Result {
