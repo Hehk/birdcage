@@ -4,39 +4,70 @@ import Queries
 import SessionEvent
 
 SessionProjection := [].{
-	apply! = |db, event_id, stamp, { session, fact }| match fact {
-		SessionCreated({ kind, title }) => {
+	apply! : _, I64, Str, SessionEvent.Event => _
+	apply! = |db, event_id, stamp, event| match event {
+		SessionCreated({ session_id, kind, title }) => {
 			name = match kind {
 				Router => "router"
 				Worker => "worker"
 			}
-			Database.execute!(db, Queries.create_session({ id: session, kind: name, title, stamp }))
+			Database.execute!(db, Queries.create_session({ id: session_id, kind: name, title, stamp }))
 		}
-		InitialMetadata({ title, summary }) => Database.one!(db, Queries.save_initial_metadata({ id: session, title, summary, stamp })).map_ok(|_| {})
-		SessionRenamed(title) => Database.one!(db, Queries.rename_session({ id: session, title, stamp })).map_ok(|_| {})
-		SessionDeleted => Database.one!(db, Queries.delete_session({ id: session, stamp })).map_ok(|_| {})
-		_ => {
-			Database.execute!(db, Queries.index_event({ event_id, session }))?
-			Database.execute!(db, Queries.record_activity({ event_id, session }))?
-			match fact {
-				UserReceived(content) => receive!(db, session, event_id, "user", content, None)
-				ReportReceived(report) => receive!(db, session, event_id, "worker", SessionEvent.report_text(report), None)
-				InstructionReceived({ content, source }) => {
-					_ = Database.one!(db, Queries.require_live_worker({ id: session }))?
-					receive!(db, session, event_id, "user", content, Some(source))
-				}
-				DirectSubmitted({ content, .. }) => Database.execute!(db, Queries.insert_message({ event_id, session, kind: "user", content, role: None, phase: None, turn: None, source: None }))
-				TurnStarted(input_id) => {
-					work = Database.one!(db, Queries.session_work({ session: session }))?
-					if work.pending_input_id != Some(input_id) or work.open_turn_id != None {
-						return Err(InputUnavailable)
-					}
-					Database.execute!(db, Queries.start_turn({ turn: event_id, session, input_id }))?
-					Database.execute!(db, Queries.set_open_turn({ session, turn_id: Some(event_id) }))
-				}
-				TurnAdvanced(change) => advance!(db, session, event_id, change)
-				_ => Err(UnexpectedRow)
+		InitialMetadata({ session_id, title, summary }) => Database.one!(db, Queries.save_initial_metadata({ id: session_id, title, summary, stamp })).map_ok(|_| {})
+		SessionRenamed({ session_id, title }) => Database.one!(db, Queries.rename_session({ id: session_id, title, stamp })).map_ok(|_| {})
+		SessionDeleted({ session_id }) => Database.one!(db, Queries.delete_session({ id: session_id, stamp })).map_ok(|_| {})
+		UserReceived({ session_id, content }) => receive!(db, session_id, event_id, "user", content, None)
+		ReportReceived(report) => receive!(db, report.session_id, event_id, "worker", SessionEvent.report_text(report), None)
+		InstructionReceived({ session_id, content, source }) => {
+			_ = Database.one!(db, Queries.require_live_worker({ id: session_id }))?
+			receive!(db, session_id, event_id, "user", content, Some(source))
+		}
+		DirectSubmitted({ session_id, content, .. }) => {
+			index_activity!(db, session_id, event_id)?
+			Database.execute!(db, Queries.insert_message({ event_id, session: session_id, kind: "user", content, role: None, phase: None, turn: None, source: None }))
+		}
+		TurnStarted({ session_id, input_id }) => {
+			index_activity!(db, session_id, event_id)?
+			work = Database.one!(db, Queries.session_work({ session: session_id }))?
+			if work.pending_input_id != Some(input_id) or work.open_turn_id != None {
+				return Err(InputUnavailable)
 			}
+			Database.execute!(db, Queries.start_turn({ turn: event_id, session: session_id, input_id }))?
+			Database.execute!(db, Queries.set_open_turn({ session: session_id, turn_id: Some(event_id) }))
+		}
+		AssistantMessage(payload) => {
+			_ = advance!(db, event_id, payload)?
+			turn_message!(db, event_id, payload.session_id, payload.turn_id, "assistant", Conversation.phase_name(payload.phase), payload.content)
+		}
+		ReasoningReceived(payload) => {
+			_ = advance!(db, event_id, payload)?
+			Database.execute!(db, Queries.insert_reasoning({ event_id, session: payload.session_id, turn: payload.turn_id, content: payload.content }))
+		}
+		ToolCalled(payload) => {
+			_ = advance!(db, event_id, payload)?
+			{ session_id, turn_id, call_id, tool, .. } = payload
+			Repl({ source }) = tool
+			if call_id.trim().is_empty() {
+				return Err(DecodeFailed("tool call ID"))
+			}
+			Database.execute!(db, Queries.insert_call({ event_id, session: session_id, turn: turn_id, call_id, source }))
+		}
+		ToolReturned(payload) => {
+			_ = advance!(db, event_id, payload)?
+			{ call_event_id, output, turn_id, .. } = payload
+			match SessionProjection.next_call!(db, turn_id)? {
+				Some(call) if call.event_id == call_event_id => Database.execute!(db, Queries.insert_result({ event_id, call_event_id, output }))
+				_ => Err(CallNotFound(call_event_id))
+			}
+		}
+		TurnSucceeded(payload) => {
+			check_input!(db, event_id, payload)?
+			finish!(db, payload.session_id, payload.turn_id, event_id, "succeeded")
+		}
+		TurnFailed(payload) => {
+			check_input!(db, event_id, payload)?
+			turn_message!(db, event_id, payload.session_id, payload.turn_id, "turn_failed", None, payload.detail)?
+			finish!(db, payload.session_id, payload.turn_id, event_id, "failed")
 		}
 	}
 
@@ -101,36 +132,30 @@ SessionProjection := [].{
 	)
 }
 
-advance! = |db, session, event_id, { turn, parent, step }| {
-	{ input_id } = match Database.optional!(db, Queries.advance_turn({ event_id, session, turn, parent }))? {
-		Some(row) => row
-		None => return Err(TurnNotFound(turn))
+index_activity! = |db, session, event_id| {
+	Database.execute!(db, Queries.index_event({ event_id, session }))?
+	Database.execute!(db, Queries.record_activity({ event_id, session }))
+}
+
+advance! = |db, event_id, { session_id, turn_id, parent_id, .. }| {
+	index_activity!(db, session_id, event_id)?
+	match Database.optional!(db, Queries.advance_turn({ event_id, session: session_id, turn: turn_id, parent: parent_id }))? {
+		Some({ input_id }) => Ok(input_id)
+		None => Err(TurnNotFound(turn_id))
 	}
-	match step {
-		Assistant(content, phase) => turn_message!(db, event_id, session, turn, "assistant", Conversation.phase_name(phase), content)
-		Reasoning(content) => Database.execute!(db, Queries.insert_reasoning({ event_id, session, turn, content }))
-		ToolCalled({ call_id, tool: Repl({ source }) }) => {
-			if call_id.trim().is_empty() {
-				return Err(DecodeFailed("tool call ID"))
-			}
-			Database.execute!(db, Queries.insert_call({ event_id, session, turn, call_id, source }))
-		}
-		ToolReturned({ call_event_id, output }) => {
-			match SessionProjection.next_call!(db, turn)? {
-				Some(call) if call.event_id == call_event_id => Database.execute!(db, Queries.insert_result({ event_id, call_event_id, output }))
-				_ => Err(CallNotFound(call_event_id))
-			}
-		}
-		Succeeded(input) if input == input_id => finish!(db, session, turn, event_id, "succeeded")
-		Failed({ input, detail }) if input == input_id => {
-			turn_message!(db, event_id, session, turn, "turn_failed", None, detail)?
-			finish!(db, session, turn, event_id, "failed")
-		}
-		Succeeded(_) | Failed(_) => Err(InputUnavailable)
+}
+
+check_input! = |db, event_id, payload| {
+	actual = advance!(db, event_id, payload)?
+	if actual == payload.input_id {
+		Ok({})
+	} else {
+		Err(InputUnavailable)
 	}
 }
 
 receive! = |db, session, event_id, role, content, source| {
+	index_activity!(db, session, event_id)?
 	work = Database.one!(db, Queries.session_work({ session: session }))?
 	Database.execute!(db, Queries.insert_message({ event_id, session, kind: "message_received", role: Some(role), phase: None, content, turn: None, source }))?
 	if work.pending_input_id == None {

@@ -1,10 +1,10 @@
 -- name: append_event :one
-INSERT INTO events (data, created_at)
-VALUES (sqlc.arg(data), strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+INSERT INTO events (version, data, created_at)
+VALUES (sqlc.arg(version), sqlc.arg(data), strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 RETURNING event_id, created_at;
 
 -- name: replay_page :many
-SELECT event_id, created_at, data FROM events
+SELECT event_id, created_at, version, data FROM events
 WHERE event_id > sqlc.arg(after_id) ORDER BY event_id LIMIT 256;
 
 -- name: index_event :exec

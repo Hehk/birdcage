@@ -9,13 +9,13 @@ server=build/birdcage-server
 
 "$server" migrate up
 sqlite3 -bail "$db" <<'SQL'
-INSERT INTO events VALUES
-(1, 't1', '{"version":1,"session":"router","fact":{"SessionCreated":{"kind":"Router","title":{"Some":"Router"}}}}'),
-(3, 't2', '{"version":1,"session":"router","fact":{"UserReceived":"start"}}'),
-(4, 't3', '{"version":1,"session":"router","fact":{"TurnStarted":3}}'),
-(5, 't4', '{"version":1,"session":"router","fact":{"TurnAdvanced":{"turn":4,"parent":3,"step":{"Assistant":["done","FinalAnswer"]}}}}'),
-(6, 't5', '{"version":1,"session":"router","fact":{"TurnAdvanced":{"turn":4,"parent":5,"step":{"Succeeded":3}}}}'),
-(8, 't6', '{"version":1,"session":"router","fact":{"UserReceived":"next"}}');
+INSERT INTO events (event_id, created_at, version, data) VALUES
+(1, 't1', 1, '{"kind":"SessionCreated","payload":{"session_id":"router","kind":"Router","title":{"Some":"Router"}}}'),
+(3, 't2', 1, '{"kind":"UserReceived","payload":{"session_id":"router","content":"start"}}'),
+(4, 't3', 1, '{"kind":"TurnStarted","payload":{"session_id":"router","input_id":3}}'),
+(5, 't4', 1, '{"kind":"AssistantMessage","payload":{"session_id":"router","turn_id":4,"parent_id":3,"content":"done","phase":"FinalAnswer"}}'),
+(6, 't5', 1, '{"kind":"TurnSucceeded","payload":{"session_id":"router","turn_id":4,"parent_id":5,"input_id":3}}'),
+(8, 't6', 1, '{"kind":"UserReceived","payload":{"session_id":"router","content":"next"}}');
 SQL
 
 "$server" rebuild
@@ -23,7 +23,8 @@ SQL
 # Cross a replay page while the same receipt is still pending.
 sqlite3 -bail "$db" <<'SQL'
 WITH RECURSIVE ids(n) AS (VALUES(9) UNION ALL SELECT n+1 FROM ids WHERE n < 260)
-INSERT INTO events SELECT n, 'later', '{"version":1,"session":"router","fact":{"UserReceived":"correction"}}' FROM ids;
+INSERT INTO events (event_id, created_at, version, data)
+SELECT n, 'later', 1, '{"kind":"UserReceived","payload":{"session_id":"router","content":"correction"}}' FROM ids;
 SQL
 "$server" rebuild
 [[ $(sqlite3 "$db" 'SELECT pending_input_id, open_turn_id FROM sessions') == '8|' ]]
@@ -33,9 +34,9 @@ SQL
 
 # A bad event after a valid one must roll back the entire rebuild, including the clear.
 sqlite3 -bail "$db" <<'SQL'
-INSERT INTO events VALUES
-(261, 't7', '{"version":1,"session":"router","fact":{"TurnStarted":8}}'),
-(262, 't8', '{"version":2,"session":"router","fact":"future"}');
+INSERT INTO events (event_id, created_at, version, data) VALUES
+(261, 't7', 1, '{"kind":"TurnStarted","payload":{"session_id":"router","input_id":8}}'),
+(262, 't8', 2, '{"kind":"FutureEvent","payload":{}}');
 SQL
 sqlite3 "$db" .dump >"$state/before"
 if "$server" rebuild 2>"$state/error"; then exit 1; fi

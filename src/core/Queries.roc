@@ -5,10 +5,10 @@ Queries := [].{
 	Command : { sql : Str, params : List(Cell) }
 	Query(mode, row) : { mode : mode, sql : Str, params : List(Cell), parse : List(Cell) -> Try(row, [DecodeFailed(Str)]) }
 
-	session_events : { session : Str, after_id : I64, page_size : I64 } -> Query([Many], { event_id : I64, created_at : Str, data : Str, call_id : Option(Str) })
+	session_events : { session : Str, after_id : I64, page_size : I64 } -> Query([Many], { event_id : I64, created_at : Str, version : I64, data : Str, call_id : Option(Str) })
 	session_events = |args| {
 		sql =
-			\\SELECT e.event_id, e.created_at, e.data, c.call_id
+			\\SELECT e.event_id, e.created_at, e.version, e.data, c.call_id
 			\\FROM session_event_index AS i JOIN events AS e ON e.event_id = i.event_id
 			\\LEFT JOIN tool_results AS r ON r.event_id = i.event_id
 			\\LEFT JOIN tool_calls AS c ON c.event_id = r.call_event_id
@@ -19,11 +19,12 @@ Queries := [].{
 			params: [Text(args.session), Integer(args.after_id), Integer(args.page_size)],
 			mode: Many,
 			parse: |row| match row {
-				[Integer(v0), Text(v1), Text(v2), v3] => Ok({
+				[Integer(v0), Text(v1), Integer(v2), Text(v3), v4] => Ok({
 					event_id: v0,
 					created_at: v1,
-					data: v2,
-					call_id: match v3 {
+					version: v2,
+					data: v3,
+					call_id: match v4 {
 						Null => None
 						Text(x) => Some(x)
 						_ => return Err(DecodeFailed("session_events.call_id"))
@@ -34,15 +35,15 @@ Queries := [].{
 		}
 	}
 
-	append_event : { data : Str } -> Query([One], { event_id : I64, created_at : Str })
+	append_event : { version : I64, data : Str } -> Query([One], { event_id : I64, created_at : Str })
 	append_event = |args| {
 		sql =
-			\\INSERT INTO events (data, created_at)
-			\\VALUES (?1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+			\\INSERT INTO events (version, data, created_at)
+			\\VALUES (?1, ?2, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 			\\RETURNING event_id, created_at
 		{
 			sql,
-			params: [Text(args.data)],
+			params: [Integer(args.version), Text(args.data)],
 			mode: One,
 			parse: |row| match row {
 				[Integer(v0), Text(v1)] => Ok({ event_id: v0, created_at: v1 })
@@ -51,17 +52,17 @@ Queries := [].{
 		}
 	}
 
-	replay_page : { after_id : I64 } -> Query([Many], { event_id : I64, created_at : Str, data : Str })
+	replay_page : { after_id : I64 } -> Query([Many], { event_id : I64, created_at : Str, version : I64, data : Str })
 	replay_page = |args| {
 		sql =
-			\\SELECT event_id, created_at, data FROM events
+			\\SELECT event_id, created_at, version, data FROM events
 			\\WHERE event_id > ?1 ORDER BY event_id LIMIT 256
 		{
 			sql,
 			params: [Integer(args.after_id)],
 			mode: Many,
 			parse: |row| match row {
-				[Integer(v0), Text(v1), Text(v2)] => Ok({ event_id: v0, created_at: v1, data: v2 })
+				[Integer(v0), Text(v1), Integer(v2), Text(v3)] => Ok({ event_id: v0, created_at: v1, version: v2, data: v3 })
 				_ => Err(DecodeFailed("replay_page"))
 			},
 		}

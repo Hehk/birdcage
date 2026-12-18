@@ -57,8 +57,8 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 			while $more {
 				page = Database.many!(db, Queries.replay_page({ after_id: $after_id }))?
 				$more = !page.is_empty()
-				for { event_id, created_at, data } in page {
-					SessionProjection.apply!(db, event_id, created_at, decode_event(event_id, data)?)?
+				for { event_id, created_at, version, data } in page {
+					SessionProjection.apply!(db, event_id, created_at, decode_event(event_id, version, data)?)?
 					$after_id = event_id
 				}
 			}
@@ -74,7 +74,7 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 		db,
 		|| {
 			if Database.optional!(db, Queries.session_info({ id: router_session_id }))? == None {
-				_ = append!(db, router_session_id, SessionCreated({ kind: Router, title: Some("Router") }))?
+				_ = append!(db, SessionCreated({ session_id: router_session_id, kind: Router, title: Some("Router") }))?
 			}
 			Ok({})
 		},
@@ -83,26 +83,26 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 	Incoming : { id : I64, message : Conversation.Message }
 
 	append_user_message! : Storage, Str => Try(I64, Error)
-	append_user_message! = |Storage.{ db, .. }, message| transaction!(db, || append!(db, router_session_id, UserReceived(message)))
+	append_user_message! = |Storage.{ db, .. }, content| transaction!(db, || append!(db, UserReceived({ session_id: router_session_id, content })))
 
 	append_session_message! : Storage, Str, Str => Try(I64, Error)
 	append_session_message! = |Storage.{ db, .. }, session, message| transaction!(
 		db,
 		|| {
-			source = append!(db, router_session_id, DirectSubmitted({ to: session, content: message }))?
+			source = append!(db, DirectSubmitted({ session_id: router_session_id, to: session, content: message }))?
 			insert_input!(db, session, message, source)
 		},
 	)
 
 	queue_summary! : Storage, Str, Str => Try(Incoming, Error)
-	queue_summary! = |Storage.{ db, .. }, session_id, summary| transaction!(
+	queue_summary! = |Storage.{ db, .. }, worker_id, summary| transaction!(
 		db,
 		|| {
 			if summary.trim().is_empty() {
 				return Err(EmptyInstruction)
 			}
-			report = { session_id, summary }
-			id = append!(db, router_session_id, ReportReceived(report))?
+			report = { session_id: router_session_id, worker_id, summary }
+			id = append!(db, ReportReceived(report))?
 			Ok({ id, message: { role: Worker, content: SessionEvent.report_text(report) } })
 		},
 	)
@@ -116,7 +116,7 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 			if Database.optional!(db, Queries.session_info({ id: session }))? != None {
 				return Err(NotFound)
 			}
-			_ = append!(db, session, SessionCreated({ kind: Worker, title: None }))?
+			_ = append!(db, SessionCreated({ session_id: session, kind: Worker, title: None }))?
 			insert_input!(db, session, text, router_source!(db, turn)?)
 		},
 	)
@@ -138,46 +138,47 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 			opening = SessionProjection.opening!(db, input)?
 			id = match work.open_turn_id {
 				Some(turn) => turn
-				None => append!(db, session, TurnStarted(input))?
+				None => append!(db, TurnStarted({ session_id: session, input_id: input }))?
 			}
 			Ok({ id, opening, events: SessionProjection.history!(db, session, input)? })
 		},
 	)
 
 	accept_block! : Storage, Str, I64, Conversation.Block => Try(List(I64), Error)
-	accept_block! = |Storage.{ db, .. }, session, turn, items| transaction!(
+	accept_block! = |Storage.{ db, .. }, session_id, turn_id, items| transaction!(
 		db,
 		|| {
-			state = turn_state!(db, session, turn)?
+			state = turn_state!(db, session_id, turn_id)?
 			terminal = Conversation.ends_turn(items)
 			if state.end_id != None {
 				return if terminal {
 					Ok([])
 				} else {
-					Err(TurnNotFound(turn))
+					Err(TurnNotFound(turn_id))
 				}
 			}
-			if SessionProjection.next_call!(db, turn)? != None or Conversation.block(Ok(items)).is_err() {
+			if SessionProjection.next_call!(db, turn_id)? != None or Conversation.block(Ok(items)).is_err() {
 				return Err(UnexpectedRow)
 			}
-			var $parent = state.tail_id
+			var $parent_id = state.tail_id
 			var $queue = []
 			for item in items {
-				step = match item {
-					Assistant(text, phase) => Assistant(text, phase)
-					Reasoning(text) => Reasoning(text)
-					ToolCall(call) => ToolCalled(call)
+				parent_id = $parent_id
+				event = match item {
+					Assistant(content, phase) => AssistantMessage({ session_id, turn_id, parent_id, content, phase })
+					Reasoning(content) => ReasoningReceived({ session_id, turn_id, parent_id, content })
+					ToolCall({ call_id, tool }) => ToolCalled({ session_id, turn_id, parent_id, call_id, tool })
 				}
-				$parent = advance!(db, session, turn, $parent, step)?
+				$parent_id = append!(db, event)?
 				match item {
 					ToolCall(_) => {
-						$queue = $queue.append($parent)
+						$queue = $queue.append($parent_id)
 					}
 					_ => {}
 				}
 			}
 			if terminal {
-				_ = advance!(db, session, turn, $parent, Succeeded(state.input_id))?
+				_ = append!(db, TurnSucceeded({ session_id, turn_id, parent_id: $parent_id, input_id: state.input_id }))?
 			}
 			Ok($queue)
 		},
@@ -194,7 +195,7 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 			if SessionProjection.next_call!(db, turn)? != Some(pending) {
 				return Err(CallNotFound(pending.event_id))
 			}
-			advance!(db, session, turn, state.tail_id, ToolReturned({ call_event_id: pending.event_id, output })).map_ok(|_| {})
+			append!(db, ToolReturned({ session_id: session, turn_id: turn, parent_id: state.tail_id, call_event_id: pending.event_id, output })).map_ok(|_| {})
 		},
 	)
 
@@ -226,7 +227,7 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 						info.summary
 					}
 					if next_title != info.auto_title or next_summary != info.summary {
-						_ = append!(db, session, InitialMetadata({ title: next_title, summary: next_summary }))?
+						_ = append!(db, InitialMetadata({ session_id: session, title: next_title, summary: next_summary }))?
 					}
 					Ok({})
 				}
@@ -243,7 +244,7 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 			if state.end_id != None {
 				Ok({})
 			} else {
-				advance!(db, session, turn, state.tail_id, Failed({ input: state.input_id, detail })).map_ok(|_| {})
+				append!(db, TurnFailed({ session_id: session, turn_id: turn, parent_id: state.tail_id, input_id: state.input_id, detail })).map_ok(|_| {})
 			}
 		},
 	)
@@ -275,7 +276,7 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 			if info.title == title {
 				return Ok(info)
 			}
-			_ = append!(db, id, SessionRenamed(title))?
+			_ = append!(db, SessionRenamed({ session_id: id, title }))?
 			Database.one!(db, Queries.session_info({ id: id }))
 		},
 	)
@@ -289,7 +290,7 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 				return Err(NotFound)
 			}
 			if info.deleted_at == None {
-				_ = append!(db, id, SessionDeleted)?
+				_ = append!(db, SessionDeleted({ session_id: id }))?
 			}
 			Ok({})
 		},
@@ -298,9 +299,9 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 	session_events! : Storage, Str, I64, I64 => Try(List(AuditEvent), Error)
 	session_events! = |Storage.{ db, .. }, session, after_id, page_size| {
 		var $events = []
-		for { event_id, created_at, data, call_id } in Database.many!(db, Queries.session_events({ session, after_id, page_size }))? {
-			{ fact, .. } = decode_event(event_id, data)?
-			$events = $events.append(audit(event_id, created_at, fact, call_id)?)
+		for { event_id, created_at, version, data, call_id } in Database.many!(db, Queries.session_events({ session, after_id, page_size }))? {
+			event = decode_event(event_id, version, data)?
+			$events = $events.append(audit(event_id, created_at, event, call_id)?)
 		}
 		Ok($events)
 	}
@@ -332,22 +333,19 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 	}
 }
 
-append! : Sqlite.Connection, Str, SessionEvent.Fact => Try(I64, Storage.Error)
-append! = |db, session, fact| {
-	record = { session, fact }
-	{ event_id, created_at } = Database.one!(db, Queries.append_event({ data: SessionEvent.encode(record) }))?
-	SessionProjection.apply!(db, event_id, created_at, record)?
+append! : Sqlite.Connection, SessionEvent.Event => Try(I64, Storage.Error)
+append! = |db, event| {
+	{ event_id, created_at } = Database.one!(db, Queries.append_event({ version: SessionEvent.version, data: SessionEvent.encode(event) }))?
+	SessionProjection.apply!(db, event_id, created_at, event)?
 	Ok(event_id)
 }
-
-advance! = |db, session, turn, parent, step| append!(db, session, TurnAdvanced({ turn, parent, step }))
 
 insert_input! = |db, session, content, source| {
 	if content.trim().is_empty() {
 		return Err(EmptyInstruction)
 	}
 	_ = Database.one!(db, Queries.require_live_worker({ id: session }))?
-	append!(db, session, InstructionReceived({ source, content }))
+	append!(db, InstructionReceived({ session_id: session, source, content }))
 }
 
 router_source! = |db, turn| Database.one!(db, Queries.router_source({ turn: turn })).map_ok(|row| row.input_id)
@@ -357,39 +355,37 @@ turn_state! = |db, session, turn| match Database.optional!(db, Queries.turn_stat
 	None => Err(TurnNotFound(turn))
 }
 
-decode_event : I64, Str -> Try(SessionEvent.Record, [DecodeFailed(Str), UnknownEvent(Str)])
-decode_event = |id, data| SessionEvent.decode(data).map_err(
+decode_event : I64, I64, Str -> Try(SessionEvent.Event, [DecodeFailed(Str), UnknownEvent(Str)])
+decode_event = |id, stored_version, data| SessionEvent.decode(stored_version, data).map_err(
 	|error| match error {
 		Malformed => DecodeFailed("event ${id.to_str()} payload")
 		UnsupportedVersion(version) => UnknownEvent("event ${id.to_str()} version ${version.to_str()}")
 	},
 )
 
-audit : I64, Str, SessionEvent.Fact, Storage.Option(Str) -> Try(Storage.AuditEvent, Storage.Error)
-audit = |id, created_at, fact, call_id| {
+expect decode_event(262, 2, "not JSON") == Err(UnknownEvent("event 262 version 2"))
+
+audit : I64, Str, SessionEvent.Event, Storage.Option(Str) -> Try(Storage.AuditEvent, Storage.Error)
+audit = |id, created_at, event, call_id| {
 	base : Storage.AuditEvent
 	base = { id, created_at, kind: "", message_role: None, phase: None, content: None, parent_id: None, turn_id: None, source_event_id: None, tool_call_event_id: None, tool: None, call_id: None, arguments: None }
 	receive = |role, content, source| { ..base, kind: "message_received", message_role: Some(role), content: Some(content), source_event_id: source }
-	match fact {
-		UserReceived(content) => Ok(receive("user", content, None))
+	linked = |kind, turn_id, parent_id| { ..base, kind, turn_id: Some(turn_id), parent_id: Some(parent_id) }
+	match event {
+		UserReceived({ content, .. }) => Ok(receive("user", content, None))
 		ReportReceived(report) => Ok(receive("worker", SessionEvent.report_text(report), None))
-		InstructionReceived({ source, content }) => Ok(receive("user", content, Some(source)))
+		InstructionReceived({ source, content, .. }) => Ok(receive("user", content, Some(source)))
 		DirectSubmitted({ content, .. }) => Ok({ ..base, kind: "user", content: Some(content) })
-		TurnStarted(input) => Ok({ ..base, kind: "turn_started", source_event_id: Some(input) })
-		TurnAdvanced({ turn, parent, step }) => {
-			event = { ..base, parent_id: Some(parent), turn_id: Some(turn) }
-			match step {
-				Assistant(content, phase) => Ok({ ..event, kind: "assistant", content: Some(content), phase: Conversation.phase_name(phase) })
-				Reasoning(content) => Ok({ ..event, kind: "reasoning", content: Some(content) })
-				ToolCalled(call) => Ok({ ..event, kind: "tool_call", tool: Some(ToolCodec.name(call.tool)), call_id: Some(call.call_id), arguments: Some(ToolCodec.arguments(call.tool)) })
-				ToolReturned({ call_event_id, output }) => match call_id {
-					None => Err(CallNotFound(call_event_id))
-					Some(_) => Ok({ ..event, kind: "tool_result", tool: Some("repl"), call_id, content: Some(output), tool_call_event_id: Some(call_event_id) })
-				}
-				Succeeded(input) => Ok({ ..event, kind: "turn_succeeded", source_event_id: Some(input) })
-				Failed({ input, detail }) => Ok({ ..event, kind: "turn_failed", source_event_id: Some(input), content: Some(detail) })
-			}
+		TurnStarted({ input_id, .. }) => Ok({ ..base, kind: "turn_started", source_event_id: Some(input_id) })
+		AssistantMessage({ turn_id, parent_id, content, phase, .. }) => Ok({ ..linked("assistant", turn_id, parent_id), content: Some(content), phase: Conversation.phase_name(phase) })
+		ReasoningReceived({ turn_id, parent_id, content, .. }) => Ok({ ..linked("reasoning", turn_id, parent_id), content: Some(content) })
+		ToolCalled({ turn_id, parent_id, call_id: id_of_call, tool, .. }) => Ok({ ..linked("tool_call", turn_id, parent_id), tool: Some(ToolCodec.name(tool)), call_id: Some(id_of_call), arguments: Some(ToolCodec.arguments(tool)) })
+		ToolReturned({ turn_id, parent_id, call_event_id, output, .. }) => match call_id {
+			None => Err(CallNotFound(call_event_id))
+			Some(_) => Ok({ ..linked("tool_result", turn_id, parent_id), tool: Some("repl"), call_id, content: Some(output), tool_call_event_id: Some(call_event_id) })
 		}
+		TurnSucceeded({ turn_id, parent_id, input_id, .. }) => Ok({ ..linked("turn_succeeded", turn_id, parent_id), source_event_id: Some(input_id) })
+		TurnFailed({ turn_id, parent_id, input_id, detail, .. }) => Ok({ ..linked("turn_failed", turn_id, parent_id), source_event_id: Some(input_id), content: Some(detail) })
 		_ => Err(UnknownEvent("metadata in session audit"))
 	}
 }

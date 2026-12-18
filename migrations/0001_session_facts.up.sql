@@ -7,7 +7,8 @@ CREATE TABLE schema_migrations (
 CREATE TABLE events (
     event_id INTEGER PRIMARY KEY CHECK (event_id > 0),
     created_at TEXT NOT NULL,
-    data TEXT NOT NULL CHECK (json_valid(data) AND json_type(data, '$.version') IS 'integer')
+    version INTEGER NOT NULL CHECK (version > 0),
+    data TEXT NOT NULL CHECK (json_valid(data))
 ) STRICT;
 
 CREATE TRIGGER immutable_event_update BEFORE UPDATE ON events
