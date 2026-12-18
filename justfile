@@ -24,6 +24,14 @@ migration +args: setup
 test: build
     @.tools/roc/roc scripts/test.roc
 
+# Check restart and replay. Use published for committed writes, 102 for three crashes after 1/0/2 messages, x to block SQLite during POST.
+[positional-arguments]
+durability scenario="all": build
+    @bash tests/durability/setup.sh
+    @.tools/roc/roc build --opt=dev --target=x64glibc --output=build/libdurability.a tests/durability/main.roc
+    @zig build durability --prefix build --cache-dir build/zig-cache
+    @build/bin/durability "$1"
+
 fmt: setup
     @.tools/roc/roc scripts/fmt.roc
 
