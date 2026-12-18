@@ -1,8 +1,11 @@
 import AgentSession
 import Conversation
-import Storage
 
 App := [].{
+	router_session_id : Str
+	router_session_id = "router"
+	Incoming : { id : I64, message : Conversation.Message }
+
 	State : { sessions : Dict(Str, AgentSession.State) }
 	Submission : [Route(Str), Direct({ to : Str, content : Str })]
 	Delivery(mailbox) : { to : Str, content : Str, via : [Chat, Direct, Create(I64, mailbox), To(I64, mailbox), Summary(Str, mailbox)] }
@@ -10,7 +13,7 @@ App := [].{
 	Action(mailbox) : [
 		Submit(Submission),
 		SendRequested(Str, AgentSession.Request, AgentSession.Send, mailbox),
-		DeliveryFinished(Delivery(mailbox), Try(Storage.Incoming, Str)),
+		DeliveryFinished(Delivery(mailbox), Try(Incoming, Str)),
 		Loaded(Str, Opening),
 		SessionAction(Str, AgentSession.Action),
 		Interrupted(Str, Str),
@@ -30,14 +33,14 @@ App := [].{
 
 	update : State, Action(mailbox) -> (State, List(Effect(mailbox)))
 	update = |state, action| match action {
-		Submit(Route(content)) => (state, [Deliver({ to: Storage.router_session_id, content, via: Chat })])
+		Submit(Route(content)) => (state, [Deliver({ to: router_session_id, content, via: Chat })])
 		Submit(Direct({ to, content })) => (state, [Deliver({ to, content, via: Direct })])
 		SendRequested(id, request, send, mailbox) => match state.sessions.get(id) {
 			Ok(session) if AgentSession.can_send(session, request) => {
 				delivery = match send {
 					To({ to, content }) => { to, content, via: To(request.turn, mailbox) }
 					Create({ to, content }) => { to, content, via: Create(request.turn, mailbox) }
-					Summary(content) => { to: Storage.router_session_id, content, via: Summary(id, mailbox) }
+					Summary(content) => { to: router_session_id, content, via: Summary(id, mailbox) }
 				}
 				(state, [Deliver(delivery)])
 			}

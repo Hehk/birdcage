@@ -103,7 +103,7 @@ load! = |storage, session| {
 	{ id, input_id, messages, first_turn_id, auto_title } = storage.open_turn!(session).map_err(Storage.error_message)?
 	{ opening, events } = conversation_input(input_id, messages)?
 	conversation = Conversation.init([]).apply(events)?
-	if session == Storage.router_session_id {
+	if session == App.router_session_id {
 		return Ok({ id, conversation, follow_up: None })
 	}
 	Session.prepare_workspace!(storage, session).map_err(|error| workspace_error(session, error))?
@@ -201,7 +201,7 @@ turn_changes = |session, turn, write| match write {
 		}
 	}
 	Save(call, output) => [Result(call.event_id, output)]
-	Fail(detail) if session == Storage.router_session_id => [Failed("Routing stopped for turn ${turn.to_str()}: ${detail}")]
+	Fail(detail) if session == App.router_session_id => [Failed("Routing stopped for turn ${turn.to_str()}: ${detail}")]
 	Fail(detail) => [Failed("Session ${session} failed: ${detail}")]
 }
 
@@ -220,7 +220,7 @@ send! = |inbox, id, request, message| ask!(inbox, |reply| Action(SendRequested(i
 
 perform! : AppRuntime.Inbox, Storage, Str, Str, AgentSession.Request, AgentSession.Job => {}
 perform! = |inbox, storage, key, id, request, job| {
-	router = id == Storage.router_session_id
+	router = id == App.router_session_id
 	event = match job {
 		Model(conversation) => {
 			response = if router {
@@ -233,10 +233,11 @@ perform! = |inbox, storage, key, id, request, job| {
 		Tool(call) => {
 			runtime = Repl.{
 				storage,
+				paths: Session.paths(storage, id),
 				agent: if router {
 					Router
 				} else {
-					Worker(id)
+					Worker
 				},
 				send: |message| send!(inbox, id, request, message),
 			}
@@ -260,24 +261,37 @@ run_tool! = |runtime, { event_id, call }| {
 	}
 }
 
-deliver! : Storage, App.Delivery(mailbox) => Try(Storage.Incoming, Str)
+deliver! : Storage, App.Delivery(mailbox) => Try(App.Incoming, Str)
 deliver! = |storage, { via, to, content }| {
 	match via {
 		Chat => {}
 		_ if content.trim().is_empty() => return Err("Expected a nonempty instruction")
 		_ => {}
 	}
-	id = match via {
-		Chat => storage.append_user_message!(content)
+	recorded = match via {
+		Chat => storage.record!(UserReceived({ session_id: to, content }))
 		Direct => {
 			if !Session.is_session_id(to) {
 				return Err("Session not found")
 			}
-			storage.append_session_message!(to, content)
+			storage.record_pair!(
+				DirectSubmitted({ session_id: App.router_session_id, to, content }),
+				|source| InstructionReceived({ session_id: to, source, content }),
+			)
 		}
-		Summary(from, _) => return storage.queue_summary!(from, content).map_err(Storage.error_message)
-		Create(turn, _) => storage.create_worker!(turn, to, content)
-		To(turn, _) => storage.send_input!(turn, to, content)
+		Summary(from, _) => {
+			report = { session_id: to, worker_id: from, summary: content }
+			id = storage.record!(ReportReceived(report)).map_err(Storage.error_message)?
+			return Ok({ id, message: { role: Worker, content: SessionEvent.report_text(report) } })
+		}
+		Create(turn, _) | To(turn, _) => {
+			source = storage.turn_input!(App.router_session_id, turn).map_err(Storage.error_message)?
+			instruction = InstructionReceived({ session_id: to, source, content })
+			match via {
+				Create(_, _) => storage.record_pair!(SessionCreated({ session_id: to, kind: Worker, title: None }), |_| instruction)
+				_ => storage.record!(instruction)
+			}
+		}
 	}
-	Ok({ id: id.map_err(Storage.error_message)?, message: { role: User, content } })
+	Ok({ id: recorded.map_err(Storage.error_message)?, message: { role: User, content } })
 }

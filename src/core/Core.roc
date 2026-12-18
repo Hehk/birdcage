@@ -8,7 +8,7 @@ Core := [].{
 	open_storage! : Str => Try(Storage, Str)
 	open_storage! = |directory| {
 		storage = open_database!(directory, Latest)?
-		match storage.ensure_router!() {
+		match storage.ensure_session!({ session_id: router_session_id, kind: Router, title: Some("Router") }) {
 			Ok({}) => Ok(storage)
 			Err(error) => {
 				_ = storage.close!()
@@ -47,7 +47,7 @@ Core := [].{
 	SessionError : [UnknownSession, ReadOnlySession, SessionStorageFailed(Str), ApplicationStopped]
 
 	router_session_id : Str
-	router_session_id = Storage.router_session_id
+	router_session_id = App.router_session_id
 
 	list_sessions! : Storage, SessionCursor, U64 => Try(List({ session : SessionInfo, activity : I64 }), SessionError)
 	list_sessions! = |storage, after, limit| {

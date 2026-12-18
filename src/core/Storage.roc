@@ -56,59 +56,33 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 		},
 	)
 
-	router_session_id : Str
-	router_session_id = "router"
-
-	ensure_router! : Storage => Try({}, Error)
-	ensure_router! = |Storage.{ db, .. }| transaction!(
+	ensure_session! = |Storage.{ db, .. }, initial| transaction!(
 		db,
 		|| {
-			if Database.optional!(db, Queries.session_info({ id: router_session_id }))? == None {
-				_ = append!(db, SessionCreated({ session_id: router_session_id, kind: Router, title: Some("Router") }))?
+			if Database.optional!(db, Queries.session_info({ id: initial.session_id }))? == None {
+				_ = append!(db, SessionCreated(initial))?
 			}
 			Ok({})
 		},
 	)
 
-	Incoming : { id : I64, message : Conversation.Message }
+	record! : Storage, SessionEvent.Event => Try(I64, Error)
+	record! = |Storage.{ db, .. }, event| transaction!(db, || append!(db, event))
 
-	append_user_message! : Storage, Str => Try(I64, Error)
-	append_user_message! = |Storage.{ db, .. }, content| transaction!(db, || append!(db, UserReceived({ session_id: router_session_id, content })))
-
-	append_session_message! : Storage, Str, Str => Try(I64, Error)
-	append_session_message! = |Storage.{ db, .. }, session, message| transaction!(
+	record_pair! : Storage, SessionEvent.Event, (I64 -> SessionEvent.Event) => Try(I64, Error)
+	record_pair! = |Storage.{ db, .. }, first, second| transaction!(
 		db,
 		|| {
-			source = append!(db, DirectSubmitted({ session_id: router_session_id, to: session, content: message }))?
-			insert_input!(db, session, message, source)
+			id = append!(db, first)?
+			append!(db, second(id))
 		},
 	)
 
-	queue_summary! : Storage, Str, Str => Try(Incoming, Error)
-	queue_summary! = |Storage.{ db, .. }, worker_id, summary| transaction!(
-		db,
-		|| {
-			report = { session_id: router_session_id, worker_id, summary }
-			id = append!(db, ReportReceived(report))?
-			Ok({ id, message: { role: Worker, content: SessionEvent.report_text(report) } })
-		},
-	)
+	turn_input! : Storage, Str, I64 => Try(I64, Error)
+	turn_input! = |Storage.{ db, .. }, session, turn| Database.one!(db, Queries.turn_state({ session, turn })).map_ok(|row| row.input_id)
 
 	pending_sessions! : Storage => Try(List(Str), Error)
 	pending_sessions! = |Storage.{ db, .. }| Database.many!(db, Queries.pending_sessions()).map_ok(|rows| rows.map(|row| row.id))
-
-	create_worker! = |Storage.{ db, .. }, turn, session, text| transaction!(
-		db,
-		|| {
-			if Database.optional!(db, Queries.session_info({ id: session }))? != None {
-				return Err(NotFound)
-			}
-			_ = append!(db, SessionCreated({ session_id: session, kind: Worker, title: None }))?
-			insert_input!(db, session, text, router_source!(db, turn)?)
-		},
-	)
-
-	send_input! = |Storage.{ db, .. }, turn, session, text| transaction!(db, || insert_input!(db, session, text, router_source!(db, turn)?))
 
 	SessionMessage : { id : I64, item : Conversation.Event }
 
@@ -242,6 +216,17 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 
 append! : Sqlite.Connection, SessionEvent.Event => Try(I64, Storage.Error)
 append! = |db, event| {
+	match event {
+		InstructionReceived({ session_id, .. }) => {
+			_ = Database.one!(db, Queries.require_live_worker({ id: session_id }))?
+		}
+		SessionCreated({ session_id, .. }) => {
+			if Database.optional!(db, Queries.session_info({ id: session_id }))? != None {
+				return Err(NotFound)
+			}
+		}
+		_ => {}
+	}
 	{ event_id, created_at } = Database.one!(db, Queries.append_event({ version: SessionEvent.version, data: SessionEvent.encode(event) }))?
 	apply_event!(db, event_id, created_at, event)?
 	Ok(event_id)
@@ -323,13 +308,6 @@ finish! = |db, payload, event_id, outcome, content| {
 	Database.execute!(db, Queries.finish_turn({ turn: payload.turn_id, event_id: Some(event_id), outcome }))?
 	Database.execute!(db, Queries.clear_session_work({ session: payload.session_id }))
 }
-
-insert_input! = |db, session, content, source| {
-	_ = Database.one!(db, Queries.require_live_worker({ id: session }))?
-	append!(db, InstructionReceived({ session_id: session, source, content }))
-}
-
-router_source! = |db, turn| Database.one!(db, Queries.router_source({ turn: turn })).map_ok(|row| row.input_id)
 
 turn_state! = |db, session, turn| match Database.optional!(db, Queries.turn_state({ session, turn }))? {
 	Some(row) => Ok(row)

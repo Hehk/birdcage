@@ -547,21 +547,6 @@ Queries := [].{
 		}
 	}
 
-	router_source : { turn : I64 } -> Query([One], { input_id : I64 })
-	router_source = |args| {
-		sql =
-			\\SELECT input_id FROM turns WHERE session_id = 'router' AND turn_id = ?1
-		{
-			sql,
-			params: [Integer(args.turn)],
-			mode: One,
-			parse: |row| match row {
-				[Integer(v0)] => Ok({ input_id: v0 })
-				_ => Err(DecodeFailed("router_source"))
-			},
-		}
-	}
-
 	advance_turn : { event_id : I64, turn : I64, session : Str, parent : I64 } -> Query([One], { turn_id : I64 })
 	advance_turn = |args| {
 		sql =
