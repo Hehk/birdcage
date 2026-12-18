@@ -16,15 +16,15 @@ SELECT turn_id FROM turns WHERE session_id = sqlc.arg(session) ORDER BY turn_id 
 
 -- name: save_initial_metadata :one
 UPDATE sessions SET auto_title = sqlc.arg(title), summary = sqlc.arg(summary), updated_at = sqlc.arg(stamp)
-WHERE id = sqlc.arg(id) AND kind = 'worker' AND deleted_at IS NULL RETURNING id;
+WHERE id = sqlc.arg(id) RETURNING id;
 
 -- name: rename_session :one
 UPDATE sessions SET title = sqlc.narg(title), updated_at = sqlc.arg(stamp)
-WHERE id = sqlc.arg(id) AND kind = 'worker' AND deleted_at IS NULL RETURNING id;
+WHERE id = sqlc.arg(id) RETURNING id;
 
 -- name: delete_session :one
 UPDATE sessions SET deleted_at = CAST(sqlc.arg(stamp) AS TEXT), updated_at = sqlc.arg(stamp)
-WHERE id = sqlc.arg(id) AND kind = 'worker' AND deleted_at IS NULL RETURNING id;
+WHERE id = sqlc.arg(id) RETURNING id;
 
 -- name: session_work :one
 SELECT pending_input_id, open_turn_id FROM sessions WHERE id = sqlc.arg(session);
@@ -33,7 +33,8 @@ SELECT pending_input_id, open_turn_id FROM sessions WHERE id = sqlc.arg(session)
 SELECT id FROM sessions WHERE pending_input_id IS NOT NULL ORDER BY id;
 
 -- name: remember_input :exec
-UPDATE sessions SET pending_input_id = sqlc.arg(input_id) WHERE id = sqlc.arg(session);
+UPDATE sessions SET pending_input_id = sqlc.arg(input_id)
+WHERE id = sqlc.arg(session) AND pending_input_id IS NULL;
 
 -- name: record_activity :exec
 UPDATE sessions SET activity = sqlc.arg(event_id) WHERE id = sqlc.arg(session);

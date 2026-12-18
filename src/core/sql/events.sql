@@ -7,20 +7,16 @@ RETURNING event_id, created_at;
 SELECT event_id, created_at, version, data FROM events
 WHERE event_id > sqlc.arg(after_id) ORDER BY event_id LIMIT 256;
 
+-- name: history :many
+SELECT e.event_id, e.version, e.data
+FROM session_event_index AS i JOIN events AS e ON e.event_id = i.event_id
+WHERE i.session_id = sqlc.arg(session) ORDER BY i.event_id;
+
 -- name: index_event :exec
 INSERT INTO session_event_index (event_id, session_id) VALUES (sqlc.arg(event_id), sqlc.arg(session));
 
 -- name: clear_work :exec
 UPDATE sessions SET pending_input_id = NULL, open_turn_id = NULL;
-
--- name: clear_results :exec
-DELETE FROM tool_results;
-
--- name: clear_calls :exec
-DELETE FROM tool_calls;
-
--- name: clear_reasoning :exec
-DELETE FROM reasoning_items;
 
 -- name: clear_messages :exec
 DELETE FROM session_messages;

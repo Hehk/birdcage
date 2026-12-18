@@ -5,13 +5,11 @@ Queries := [].{
 	Command : { sql : Str, params : List(Cell) }
 	Query(mode, row) : { mode : mode, sql : Str, params : List(Cell), parse : List(Cell) -> Try(row, [DecodeFailed(Str)]) }
 
-	session_events : { session : Str, after_id : I64, page_size : I64 } -> Query([Many], { event_id : I64, created_at : Str, version : I64, data : Str, call_id : Option(Str) })
+	session_events : { session : Str, after_id : I64, page_size : I64 } -> Query([Many], { event_id : I64, created_at : Str, version : I64, data : Str })
 	session_events = |args| {
 		sql =
-			\\SELECT e.event_id, e.created_at, e.version, e.data, c.call_id
+			\\SELECT e.event_id, e.created_at, e.version, e.data
 			\\FROM session_event_index AS i JOIN events AS e ON e.event_id = i.event_id
-			\\LEFT JOIN tool_results AS r ON r.event_id = i.event_id
-			\\LEFT JOIN tool_calls AS c ON c.event_id = r.call_event_id
 			\\WHERE i.session_id = ?1 AND i.event_id > ?2
 			\\ORDER BY i.event_id LIMIT ?3
 		{
@@ -19,18 +17,25 @@ Queries := [].{
 			params: [Text(args.session), Integer(args.after_id), Integer(args.page_size)],
 			mode: Many,
 			parse: |row| match row {
-				[Integer(v0), Text(v1), Integer(v2), Text(v3), v4] => Ok({
-					event_id: v0,
-					created_at: v1,
-					version: v2,
-					data: v3,
-					call_id: match v4 {
-						Null => None
-						Text(x) => Some(x)
-						_ => return Err(DecodeFailed("session_events.call_id"))
-					},
-				})
+				[Integer(v0), Text(v1), Integer(v2), Text(v3)] => Ok({ event_id: v0, created_at: v1, version: v2, data: v3 })
 				_ => Err(DecodeFailed("session_events"))
+			},
+		}
+	}
+
+	session_event : { session : Str, event_id : I64 } -> Query([One], { version : I64, data : Str })
+	session_event = |args| {
+		sql =
+			\\SELECT e.version, e.data
+			\\FROM session_event_index AS i JOIN events AS e ON e.event_id = i.event_id
+			\\WHERE i.session_id = ?1 AND i.event_id = ?2
+		{
+			sql,
+			params: [Text(args.session), Integer(args.event_id)],
+			mode: One,
+			parse: |row| match row {
+				[Integer(v0), Text(v1)] => Ok({ version: v0, data: v1 })
+				_ => Err(DecodeFailed("session_event"))
 			},
 		}
 	}
@@ -68,6 +73,23 @@ Queries := [].{
 		}
 	}
 
+	history : { session : Str } -> Query([Many], { event_id : I64, version : I64, data : Str })
+	history = |args| {
+		sql =
+			\\SELECT e.event_id, e.version, e.data
+			\\FROM session_event_index AS i JOIN events AS e ON e.event_id = i.event_id
+			\\WHERE i.session_id = ?1 ORDER BY i.event_id
+		{
+			sql,
+			params: [Text(args.session)],
+			mode: Many,
+			parse: |row| match row {
+				[Integer(v0), Integer(v1), Text(v2)] => Ok({ event_id: v0, version: v1, data: v2 })
+				_ => Err(DecodeFailed("history"))
+			},
+		}
+	}
+
 	index_event : { event_id : I64, session : Str } -> Command
 	index_event = |args| {
 		sql =
@@ -79,27 +101,6 @@ Queries := [].{
 	clear_work = || {
 		sql =
 			\\UPDATE sessions SET pending_input_id = NULL, open_turn_id = NULL
-		{ sql, params: [] }
-	}
-
-	clear_results : () -> Command
-	clear_results = || {
-		sql =
-			\\DELETE FROM tool_results
-		{ sql, params: [] }
-	}
-
-	clear_calls : () -> Command
-	clear_calls = || {
-		sql =
-			\\DELETE FROM tool_calls
-		{ sql, params: [] }
-	}
-
-	clear_reasoning : () -> Command
-	clear_reasoning = || {
-		sql =
-			\\DELETE FROM reasoning_items
 		{ sql, params: [] }
 	}
 
@@ -160,59 +161,6 @@ Queries := [].{
 					Some(v) => Integer(v)
 				},
 			],
-		}
-	}
-
-	opening_message : { event_id : I64 } -> Query([One], { event_id : I64, message_role : Option(Str), content : Str })
-	opening_message = |args| {
-		sql =
-			\\SELECT event_id, message_role, content FROM session_messages WHERE event_id = ?1 AND kind = 'message_received'
-		{
-			sql,
-			params: [Integer(args.event_id)],
-			mode: One,
-			parse: |row| match row {
-				[Integer(v0), v1, Text(v2)] => Ok({
-					event_id: v0,
-					message_role: match v1 {
-						Null => None
-						Text(x) => Some(x)
-						_ => return Err(DecodeFailed("opening_message.message_role"))
-					},
-					content: v2,
-				})
-				_ => Err(DecodeFailed("opening_message"))
-			},
-		}
-	}
-
-	conversation_messages : { session : Str, opening : I64 } -> Query([Many], { event_id : I64, kind : Str, message_role : Option(Str), phase : Option(Str), content : Str })
-	conversation_messages = |args| {
-		sql =
-			\\SELECT event_id, kind, message_role, phase, content
-			\\FROM session_messages WHERE session_id = ?1 AND (kind <> 'user' OR event_id < ?2)
-		{
-			sql,
-			params: [Text(args.session), Integer(args.opening)],
-			mode: Many,
-			parse: |row| match row {
-				[Integer(v0), Text(v1), v2, v3, Text(v4)] => Ok({
-					event_id: v0,
-					kind: v1,
-					message_role: match v2 {
-						Null => None
-						Text(x) => Some(x)
-						_ => return Err(DecodeFailed("conversation_messages.message_role"))
-					},
-					phase: match v3 {
-						Null => None
-						Text(x) => Some(x)
-						_ => return Err(DecodeFailed("conversation_messages.phase"))
-					},
-					content: v4,
-				})
-				_ => Err(DecodeFailed("conversation_messages"))
-			},
 		}
 	}
 
@@ -412,7 +360,7 @@ Queries := [].{
 	save_initial_metadata = |args| {
 		sql =
 			\\UPDATE sessions SET auto_title = ?1, summary = ?2, updated_at = ?3
-			\\WHERE id = ?4 AND kind = 'worker' AND deleted_at IS NULL RETURNING id
+			\\WHERE id = ?4 RETURNING id
 		{
 			sql,
 			params: [Text(args.title), Text(args.summary), Text(args.stamp), Text(args.id)],
@@ -428,7 +376,7 @@ Queries := [].{
 	rename_session = |args| {
 		sql =
 			\\UPDATE sessions SET title = ?1, updated_at = ?2
-			\\WHERE id = ?3 AND kind = 'worker' AND deleted_at IS NULL RETURNING id
+			\\WHERE id = ?3 RETURNING id
 		{
 			sql,
 			params: [
@@ -451,7 +399,7 @@ Queries := [].{
 	delete_session = |args| {
 		sql =
 			\\UPDATE sessions SET deleted_at = CAST(?1 AS TEXT), updated_at = ?1
-			\\WHERE id = ?2 AND kind = 'worker' AND deleted_at IS NULL RETURNING id
+			\\WHERE id = ?2 RETURNING id
 		{
 			sql,
 			params: [Text(args.stamp), Text(args.id)],
@@ -507,7 +455,8 @@ Queries := [].{
 	remember_input : { input_id : Option(I64), session : Str } -> Command
 	remember_input = |args| {
 		sql =
-			\\UPDATE sessions SET pending_input_id = ?1 WHERE id = ?2
+			\\UPDATE sessions SET pending_input_id = ?1
+			\\WHERE id = ?2 AND pending_input_id IS NULL
 		{
 			sql,
 			params: [
@@ -635,18 +584,18 @@ Queries := [].{
 		}
 	}
 
-	advance_turn : { event_id : I64, turn : I64, session : Str, parent : I64 } -> Query([One], { input_id : I64 })
+	advance_turn : { event_id : I64, turn : I64, session : Str, parent : I64 } -> Query([One], { turn_id : I64 })
 	advance_turn = |args| {
 		sql =
 			\\UPDATE turns SET tail_id = ?1
 			\\WHERE turn_id = ?2 AND session_id = ?3 AND tail_id = ?4 AND end_id IS NULL
-			\\RETURNING input_id
+			\\RETURNING turn_id
 		{
 			sql,
 			params: [Integer(args.event_id), Integer(args.turn), Text(args.session), Integer(args.parent)],
 			mode: One,
 			parse: |row| match row {
-				[Integer(v0)] => Ok({ input_id: v0 })
+				[Integer(v0)] => Ok({ turn_id: v0 })
 				_ => Err(DecodeFailed("advance_turn"))
 			},
 		}
@@ -666,109 +615,6 @@ Queries := [].{
 				Text(args.outcome),
 				Integer(args.turn),
 			],
-		}
-	}
-
-	successful_turns : { session : Str } -> Query([Many], { event_id : I64 })
-	successful_turns = |args| {
-		sql =
-			\\SELECT CAST(end_id AS INTEGER) AS event_id FROM turns
-			\\WHERE session_id = ?1 AND outcome = 'succeeded'
-		{
-			sql,
-			params: [Text(args.session)],
-			mode: Many,
-			parse: |row| match row {
-				[Integer(v0)] => Ok({ event_id: v0 })
-				_ => Err(DecodeFailed("successful_turns"))
-			},
-		}
-	}
-
-	insert_reasoning : { event_id : I64, session : Str, turn : I64, content : Str } -> Command
-	insert_reasoning = |args| {
-		sql =
-			\\INSERT INTO reasoning_items (event_id, session_id, turn_id, content)
-			\\VALUES (?1, ?2, ?3, ?4)
-		{ sql, params: [Integer(args.event_id), Text(args.session), Integer(args.turn), Text(args.content)] }
-	}
-
-	conversation_reasoning : { session : Str } -> Query([Many], { event_id : I64, content : Str })
-	conversation_reasoning = |args| {
-		sql =
-			\\SELECT event_id, content FROM reasoning_items WHERE session_id = ?1
-		{
-			sql,
-			params: [Text(args.session)],
-			mode: Many,
-			parse: |row| match row {
-				[Integer(v0), Text(v1)] => Ok({ event_id: v0, content: v1 })
-				_ => Err(DecodeFailed("conversation_reasoning"))
-			},
-		}
-	}
-
-	insert_call : { event_id : I64, session : Str, turn : I64, call_id : Str, source : Str } -> Command
-	insert_call = |args| {
-		sql =
-			\\INSERT INTO tool_calls (event_id, session_id, turn_id, call_id, source)
-			\\VALUES (?1, ?2, ?3, ?4, ?5)
-		{ sql, params: [Integer(args.event_id), Text(args.session), Integer(args.turn), Text(args.call_id), Text(args.source)] }
-	}
-
-	insert_result : { event_id : I64, call_event_id : I64, output : Str } -> Command
-	insert_result = |args| {
-		sql =
-			\\INSERT INTO tool_results (event_id, call_event_id, output)
-			\\VALUES (?1, ?2, ?3)
-		{ sql, params: [Integer(args.event_id), Integer(args.call_event_id), Text(args.output)] }
-	}
-
-	next_call : { turn : I64 } -> Query([One], { event_id : I64, call_id : Str, source : Str })
-	next_call = |args| {
-		sql =
-			\\SELECT c.event_id, c.call_id, c.source FROM tool_calls AS c
-			\\WHERE c.turn_id = ?1 AND NOT EXISTS (SELECT 1 FROM tool_results AS r WHERE r.call_event_id = c.event_id)
-			\\ORDER BY c.event_id LIMIT 1
-		{
-			sql,
-			params: [Integer(args.turn)],
-			mode: One,
-			parse: |row| match row {
-				[Integer(v0), Text(v1), Text(v2)] => Ok({ event_id: v0, call_id: v1, source: v2 })
-				_ => Err(DecodeFailed("next_call"))
-			},
-		}
-	}
-
-	conversation_calls : { session : Str } -> Query([Many], { event_id : I64, call_id : Str, source : Str })
-	conversation_calls = |args| {
-		sql =
-			\\SELECT event_id, call_id, source FROM tool_calls WHERE session_id = ?1
-		{
-			sql,
-			params: [Text(args.session)],
-			mode: Many,
-			parse: |row| match row {
-				[Integer(v0), Text(v1), Text(v2)] => Ok({ event_id: v0, call_id: v1, source: v2 })
-				_ => Err(DecodeFailed("conversation_calls"))
-			},
-		}
-	}
-
-	conversation_results : { session : Str } -> Query([Many], { event_id : I64, call_event_id : I64, output : Str })
-	conversation_results = |args| {
-		sql =
-			\\SELECT r.event_id, r.call_event_id, r.output FROM tool_calls AS c JOIN tool_results AS r ON r.call_event_id = c.event_id
-			\\WHERE c.session_id = ?1
-		{
-			sql,
-			params: [Text(args.session)],
-			mode: Many,
-			parse: |row| match row {
-				[Integer(v0), Integer(v1), Text(v2)] => Ok({ event_id: v0, call_event_id: v1, output: v2 })
-				_ => Err(DecodeFailed("conversation_results"))
-			},
 		}
 	}
 }

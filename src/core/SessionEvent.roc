@@ -20,6 +20,18 @@ SessionEvent := [].{
 		TurnFailed({ session_id : Str, turn_id : I64, parent_id : I64, input_id : I64, detail : Str }),
 	]
 
+	Change : [Reply(Conversation.Reply), Result(I64, Str), Succeeded, Failed(Str)]
+
+	turn_event : Str, I64, I64, I64, Change -> Event
+	turn_event = |session_id, turn_id, input_id, parent_id, change| match change {
+		Reply(Assistant(content, phase)) => AssistantMessage({ session_id, turn_id, parent_id, content, phase })
+		Reply(Reasoning(content)) => ReasoningReceived({ session_id, turn_id, parent_id, content })
+		Reply(ToolCall({ call_id, tool })) => ToolCalled({ session_id, turn_id, parent_id, call_id, tool })
+		Result(call_event_id, output) => ToolReturned({ session_id, turn_id, parent_id, call_event_id, output })
+		Succeeded => TurnSucceeded({ session_id, turn_id, parent_id, input_id })
+		Failed(detail) => TurnFailed({ session_id, turn_id, parent_id, input_id, detail })
+	}
+
 	version : I64
 	version = 1
 

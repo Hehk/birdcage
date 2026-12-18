@@ -13,11 +13,10 @@ WorkerAgent := [].{
 
 	load! : Storage, Str => Try(App.Opening, Str)
 	load! = |storage, session| {
-		{ id, opening, events } = storage.load_turn!(session).map_err(Storage.error_message)?
+		{ id, opening, conversation } = AgentIO.load!(storage, session)?
 		Session.prepare_workspace!(storage, session).map_err(|error| workspace_error(session, error))?
-		conversation = Conversation.init([]).apply(events)?
 		follow_up = if storage.needs_initial_metadata!(session, id) == Ok(True) {
-			InitialMetadata(opening.message.content)
+			InitialMetadata(opening)
 		} else {
 			None
 		}

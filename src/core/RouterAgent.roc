@@ -10,8 +10,7 @@ RouterAgent := [].{
 
 	load! : Storage => Try(App.Opening, Str)
 	load! = |storage| {
-		{ id, events, .. } = storage.load_turn!(Storage.router_session_id).map_err(Storage.error_message)?
-		conversation = Conversation.init([]).apply(events)?
+		{ id, conversation, .. } = AgentIO.load!(storage, Storage.router_session_id)?
 		Ok({ id, conversation, follow_up: None })
 	}
 }

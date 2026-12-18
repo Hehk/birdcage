@@ -141,6 +141,11 @@ perform! = |inbox, storage, key, id, request, job| {
 
 deliver! : Storage, App.Delivery(mailbox) => Try(Storage.Incoming, Str)
 deliver! = |storage, { via, to, content }| {
+	match via {
+		Chat => {}
+		_ if content.trim().is_empty() => return Err("Expected a nonempty instruction")
+		_ => {}
+	}
 	id = match via {
 		Chat => storage.append_user_message!(content)
 		Direct => {
