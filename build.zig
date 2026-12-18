@@ -40,6 +40,24 @@ pub fn build(b: *std.Build) void {
     const install = b.addInstallFileWithDir(server, .prefix, name);
     b.getInstallStep().dependOn(&install.step);
     addWasmTests(b, wasm_api, wasm_lib);
+
+    const durability = b.step("durability", "Build the crash recovery runner and HTTP client");
+    const client = linkWithHost(b, pkg_config, wasm_lib, host, b.path("build/libdurability.a"), "durability-client");
+    durability.dependOn(&b.addInstallFileWithDir(client, .prefix, "durability-client").step);
+    const hegel = b.addTranslateC(.{ .root_source_file = b.path(".tools/hegel/hegel.h"), .target = b.graph.host, .optimize = .Debug, .link_libc = true });
+    const runner = b.addExecutable(.{
+        .name = "durability",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/durability/runner.zig"),
+            .target = b.graph.host,
+            .link_libc = true,
+            .imports = &.{.{ .name = "hegel", .module = hegel.createModule() }},
+        }),
+    });
+    runner.root_module.addLibraryPath(b.path(".tools/hegel"));
+    runner.root_module.addRPath(b.path(".tools/hegel"));
+    runner.root_module.linkSystemLibrary("hegel", .{});
+    durability.dependOn(&b.addInstallArtifact(runner, .{}).step);
 }
 
 fn linkWithHost(b: *std.Build, pkg_config: []const u8, wasm_lib: []const u8, host: *std.Build.Step.Compile, app: std.Build.LazyPath, name: []const u8) std.Build.LazyPath {
