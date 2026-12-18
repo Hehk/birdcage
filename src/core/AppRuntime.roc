@@ -4,18 +4,24 @@ import pf.Stderr
 import AgentIO
 import AgentSession
 import App
+import Conversation
 import Repl
 import RouterAgent
 import Session
+import SessionEvent
 import Storage
 import WorkerAgent
 
 AppRuntime := [].{
 	Receipt : Try(Str, Str)
-	Inbox : Mailbox(App.Action(Mailbox(Receipt)))
+	DeleteResult : Try({}, Storage.Error)
+	Inbox : Mailbox([Action(App.Action(Mailbox(Receipt))), Delete(Str, Mailbox(DeleteResult))])
 
 	submit! : Inbox, App.Submission => Try({}, [Closed])
-	submit! = |inbox, submission| inbox.send!(Submit(submission))
+	submit! = |inbox, submission| inbox.send!(Action(Submit(submission)))
+
+	delete_session! : Inbox, Str => Try(DeleteResult, [Closed])
+	delete_session! = |inbox, id| ask!(inbox, |reply| Delete(id, reply))
 
 	# One owner orders deliveries and commits. No model or tool runs on this fiber.
 	run! : Inbox, Storage, Str, List(Str) => {}
@@ -23,12 +29,20 @@ AppRuntime := [].{
 		(initial, loads) = App.init(pending)
 		var $state = drain!(inbox, storage, key, initial, loads)
 		while True {
-			action = match inbox.receive!() {
-				Ok(value) => value
+			match inbox.receive!() {
+				Ok(Action(action)) => {
+					(next, effects) = App.update($state, action)
+					$state = drain!(inbox, storage, key, next, effects)
+				}
+				Ok(Delete(id, reply)) => {
+					result = storage.delete_session!(id)
+					if result.is_ok() {
+						$state = App.remove($state, id)
+					}
+					_ = reply.send!(result)
+				}
 				Err(Closed) => return {}
 			}
-			(next, effects) = App.update($state, action)
-			$state = drain!(inbox, storage, key, next, effects)
 		}
 	}
 }
@@ -49,22 +63,13 @@ drain! = |inbox, storage, key, initial, effects| {
 				_ = mailbox.send!(value)
 				None
 			}
-			Load(id) => {
-				opening = if id == Storage.router_session_id {
-					RouterAgent.load!(storage)
-				} else {
-					WorkerAgent.load!(storage, id)
-				}
-				match opening {
-					Ok(value) => Some(Loaded(id, value))
-					Err(detail) => Some(Interrupted(id, detail))
-				}
+			Load(id) => match load!(storage, id) {
+				Ok(opening) => Some(Loaded(id, opening))
+				Err(detail) => Some(Interrupted(id, detail))
 			}
-			Commit(id, turn, write) => {
-				match AgentIO.commit!(storage, id, turn, write) {
-					Ok(ack) => Some(SessionAction(id, Committed(ack)))
-					Err(error) => Some(Interrupted(id, Storage.error_message(error)))
-				}
+			Commit(id, turn, write) => match commit!(storage, id, turn, write) {
+				Ok(ack) => Some(SessionAction(id, Committed(ack)))
+				Err(error) => Some(Interrupted(id, Storage.error_message(error)))
 			}
 			Launch(id, request, job) => match Task.run!(|| perform!(inbox, storage, key, id, request, job)) {
 				Ok({}) => None
@@ -72,7 +77,7 @@ drain! = |inbox, storage, key, initial, effects| {
 			}
 			GenerateMetadata(id, opening) => {
 				if $state.sessions.contains(id) {
-					_ = Task.run!(|| WorkerAgent.generate_metadata!(storage, key, id, opening))
+					_ = Task.run!(|| generate_metadata!(storage, key, id, opening))
 				}
 				None
 			}
@@ -93,24 +98,129 @@ drain! = |inbox, storage, key, initial, effects| {
 	$state
 }
 
-send! : AppRuntime.Inbox, Str, AgentSession.Request, AgentSession.Send => AppRuntime.Receipt
-send! = |inbox, id, request, message| {
-	reply : Mailbox(AppRuntime.Receipt)
+load! : Storage, Str => Try(App.Opening, Str)
+load! = |storage, session| {
+	{ id, input_id, messages, first_turn_id, auto_title } = storage.open_turn!(session).map_err(Storage.error_message)?
+	{ opening, events } = conversation_input(input_id, messages)?
+	conversation = Conversation.init([]).apply(events)?
+	if session == App.router_session_id {
+		return Ok({ id, conversation, follow_up: None })
+	}
+	Session.prepare_workspace!(storage, session).map_err(|error| workspace_error(session, error))?
+	follow_up = if first_turn_id == id and auto_title.is_empty() {
+		InitialMetadata(opening)
+	} else {
+		None
+	}
+	Ok({ id, conversation, follow_up })
+}
+
+conversation_input : I64, List(Storage.SessionMessage) -> Try({ opening : Str, events : List(Conversation.Event) }, Str)
+conversation_input = |input_id, messages| {
+	var $opening = None
+	var $events = []
+	for { id, item } in messages {
+		match item {
+			# Direct deliveries are context for the router's next turn, not its current one.
+			Message({ role: Direct, .. }) if id >= input_id => {}
+			Message(message) if id == input_id => {
+				$opening = Some(message.content)
+				$events = $events.append(item)
+			}
+			_ => {
+				$events = $events.append(item)
+			}
+		}
+	}
+	match $opening {
+		Some(opening) => Ok({ opening, events: $events })
+		None => Err("Missing opening message")
+	}
+}
+
+workspace_error = |id, error| match error {
+	InvalidSessionId => "Invalid session ID"
+	CreateWorkspaceFailed(io) => "Could not create workspace for session ${id}: ${Str.inspect(io)}"
+}
+
+generate_metadata! : Storage, Str, Str, Str => {}
+generate_metadata! = |storage, key, session, opening| {
+	match WorkerAgent.request_metadata!(key, opening) {
+		Ok(metadata) => {
+			_ = storage.save_initial_metadata!(session, |info| merge_initial_metadata(metadata, info))
+			{}
+		}
+		Err(_) => {}
+	}
+}
+
+merge_initial_metadata : WorkerAgent.Metadata, Storage.SessionInfo -> Storage.Option(WorkerAgent.Metadata)
+merge_initial_metadata = |metadata, info| {
+	if info.kind != "worker" {
+		return None
+	}
+	title = if info.auto_title == "" {
+		metadata.title
+	} else {
+		info.auto_title
+	}
+	summary = if info.summary == "" {
+		metadata.summary
+	} else {
+		info.summary
+	}
+	Some({ title, summary })
+}
+
+commit! : Storage, Str, I64, AgentSession.Write => Try(AgentSession.Ack, Storage.Error)
+commit! = |storage, session, turn, write| {
+	changes = turn_changes(session, turn, write)
+	result = storage.append_events!(session, turn, changes)?
+	match (result, write) {
+		(Appended(events), Accept(_)) => Ok(BlockAccepted(events.keep_if(is_tool_call).map(|row| row.id)))
+		(Appended(_), Save(_, _)) => Ok(ResultSaved)
+		(_, Fail(_)) => Ok(FailureSaved)
+		(AlreadyClosed, Accept(items)) if Conversation.ends_turn(items) => Ok(BlockAccepted([]))
+		(AlreadyClosed, _) => Err(TurnNotFound(turn))
+	}
+}
+
+is_tool_call = |row| match row.event {
+	ToolCalled(_) => True
+	_ => False
+}
+
+turn_changes : Str, I64, AgentSession.Write -> List(SessionEvent.Change)
+turn_changes = |session, turn, write| match write {
+	Accept(items) => {
+		replies = items.map(|item| Reply(item))
+		if Conversation.ends_turn(items) {
+			replies.append(Succeeded)
+		} else {
+			replies
+		}
+	}
+	Save(call, output) => [Result(call.event_id, output)]
+	Fail(detail) if session == App.router_session_id => [Failed("Routing stopped for turn ${turn.to_str()}: ${detail}")]
+	Fail(detail) => [Failed("Session ${session} failed: ${detail}")]
+}
+
+ask! = |inbox, build| {
 	reply = Mailbox.new!()
-	result = match inbox.send!(SendRequested(id, request, message, reply)) {
+	result = match inbox.send!(build(reply)) {
 		Ok({}) => reply.receive!()
 		Err(Closed) => Err(Closed)
 	}
 	reply.close!()
-	match result {
-		Ok(receipt) => receipt
-		Err(Closed) => Err("Application stopped")
-	}
+	result
 }
+
+send! : AppRuntime.Inbox, Str, AgentSession.Request, AgentSession.Send => AppRuntime.Receipt
+send! = |inbox, id, request, message| ask!(inbox, |reply| Action(SendRequested(id, request, message, reply))) ?? Err("Application stopped")
 
 perform! : AppRuntime.Inbox, Storage, Str, Str, AgentSession.Request, AgentSession.Job => {}
 perform! = |inbox, storage, key, id, request, job| {
-	router = id == Storage.router_session_id
+	router = id == App.router_session_id
 	event = match job {
 		Model(conversation) => {
 			response = if router {
@@ -123,35 +233,65 @@ perform! = |inbox, storage, key, id, request, job| {
 		Tool(call) => {
 			runtime = Repl.{
 				storage,
+				paths: Session.paths(storage, id),
 				agent: if router {
 					Router
 				} else {
-					Worker(id)
+					Worker
 				},
 				send: |message| send!(inbox, id, request, message),
 			}
-			ToolCompleted(request, AgentIO.run_tool!(runtime, call))
+			ToolCompleted(request, run_tool!(runtime, call))
 		}
 	}
-	match inbox.send!(SessionAction(id, event)) {
+	match inbox.send!(Action(SessionAction(id, event))) {
 		Ok({}) => {}
 		Err(Closed) => Stderr.line!("Session ${id}: application stopped before job completion")
 	}
 }
 
-deliver! : Storage, App.Delivery(mailbox) => Try(Storage.Incoming, Str)
+run_tool! : Repl, Conversation.PendingCall => Try(Str, Str)
+run_tool! = |runtime, { event_id, call }| {
+	result = match call.tool {
+		Repl({ source }) => runtime.run!(event_id, source)?
+	}
+	match result {
+		Ok(text) => Ok(text)
+		Err(detail) => Ok("Error: ${detail}")
+	}
+}
+
+deliver! : Storage, App.Delivery(mailbox) => Try(App.Incoming, Str)
 deliver! = |storage, { via, to, content }| {
-	id = match via {
-		Chat => storage.append_user_message!(content)
+	match via {
+		Chat => {}
+		_ if content.trim().is_empty() => return Err("Expected a nonempty instruction")
+		_ => {}
+	}
+	recorded = match via {
+		Chat => storage.record!(UserReceived({ session_id: to, content }))
 		Direct => {
 			if !Session.is_session_id(to) {
 				return Err("Session not found")
 			}
-			storage.append_session_message!(to, content)
+			storage.record_pair!(
+				DirectSubmitted({ session_id: App.router_session_id, to, content }),
+				|source| InstructionReceived({ session_id: to, source, content }),
+			)
 		}
-		Summary(from, _) => return storage.queue_summary!(from, content).map_err(Storage.error_message)
-		Create(turn, _) => storage.create_worker!(turn, to, content)
-		To(turn, _) => storage.send_input!(turn, to, content)
+		Summary(from, _) => {
+			report = { session_id: to, worker_id: from, summary: content }
+			id = storage.record!(ReportReceived(report)).map_err(Storage.error_message)?
+			return Ok({ id, message: { role: Worker, content: SessionEvent.report_text(report) } })
+		}
+		Create(turn, _) | To(turn, _) => {
+			source = storage.turn_input!(App.router_session_id, turn).map_err(Storage.error_message)?
+			instruction = InstructionReceived({ session_id: to, source, content })
+			match via {
+				Create(_, _) => storage.record_pair!(SessionCreated({ session_id: to, kind: Worker, title: None }), |_| instruction)
+				_ => storage.record!(instruction)
+			}
+		}
 	}
-	Ok({ id: id.map_err(Storage.error_message)?, message: { role: User, content } })
+	Ok({ id: recorded.map_err(Storage.error_message)?, message: { role: User, content } })
 }

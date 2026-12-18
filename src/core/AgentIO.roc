@@ -1,7 +1,3 @@
-import AgentSession
-import Conversation
-import Storage
-import Repl
 import OpenAI
 
 AgentIO := [].{
@@ -18,35 +14,6 @@ AgentIO := [].{
 			tools: [repl_tool(tools)],
 		},
 	).map_err(OpenAI.error_message)
-
-	commit! : Storage, Str, I64, AgentSession.Write => Try(AgentSession.Ack, Storage.Error)
-	commit! = |storage, session, turn, write| match write {
-		Accept(items) => Ok(BlockAccepted(storage.accept_block!(session, turn, items)?))
-		Save(call, output) => {
-			storage.finish_call!(session, turn, call, output)?
-			Ok(ResultSaved)
-		}
-		Fail(detail) => {
-			message = if session == Storage.router_session_id {
-				"Routing stopped for turn ${turn.to_str()}: ${detail}"
-			} else {
-				"Session ${session} failed: ${detail}"
-			}
-			storage.fail_turn!(session, turn, message)?
-			Ok(FailureSaved)
-		}
-	}
-
-	run_tool! : Repl, Conversation.PendingCall => Try(Str, Str)
-	run_tool! = |runtime, { event_id, call }| {
-		result = match call.tool {
-			Repl({ source }) => runtime.run!(event_id, source)?
-		}
-		match result {
-			Ok(text) => Ok(text)
-			Err(detail) => Ok("Error: ${detail}")
-		}
-	}
 }
 
 ReplTool : { type : Str, name : Str, strict : Bool, description : Str, parameters : { type : Str, properties : { source : { type : Str } }, required : List(Str), additionalProperties : Bool } }

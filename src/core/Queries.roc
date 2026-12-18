@@ -5,209 +5,143 @@ Queries := [].{
 	Command : { sql : Str, params : List(Cell) }
 	Query(mode, row) : { mode : mode, sql : Str, params : List(Cell), parse : List(Cell) -> Try(row, [DecodeFailed(Str)]) }
 
-	session_events : { session : Str, after_id : I64, page_size : I64 } -> Query([Many], { id : I64, kind : Str, message_role : Option(Str), phase : Option(Str), content : Option(Str), parent_id : Option(I64), turn_id : Option(I64), source_event_id : Option(I64), tool_call_event_id : Option(I64), tool : Option(Str), call_id : Option(Str), arguments : Option(Str), created_at : Str })
-	session_events = |args| {
+	append_event : { version : I64, data : Str } -> Query([One], { event_id : I64, created_at : Str })
+	append_event = |args| {
 		sql =
-			\\SELECT e.event_id AS id, e.kind, e.message_role, e.phase, e.content,
-			\\       e.parent_id, e.turn_id, e.source_event_id,
-			\\       e.tool_call_event_id, e.tool, e.call_id, e.arguments, e.created_at
-			\\FROM session_activity e
-			\\WHERE e.session_id = ?1 AND e.event_id > ?2
-			\\ORDER BY e.event_id LIMIT ?3
+			\\INSERT INTO events (version, data, created_at)
+			\\VALUES (?1, ?2, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+			\\RETURNING event_id, created_at
 		{
 			sql,
-			params: [Text(args.session), Integer(args.after_id), Integer(args.page_size)],
+			params: [Integer(args.version), Text(args.data)],
+			mode: One,
+			parse: |row| match row {
+				[Integer(v0), Text(v1)] => Ok({ event_id: v0, created_at: v1 })
+				_ => Err(DecodeFailed("append_event"))
+			},
+		}
+	}
+
+	replay_page : { after_id : I64 } -> Query([Many], { event_id : I64, created_at : Str, version : I64, data : Str })
+	replay_page = |args| {
+		sql =
+			\\SELECT event_id, created_at, version, data FROM events
+			\\WHERE event_id > ?1 ORDER BY event_id LIMIT 256
+		{
+			sql,
+			params: [Integer(args.after_id)],
 			mode: Many,
 			parse: |row| match row {
-				[Integer(v0), Text(v1), v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, Text(v12)] => Ok({
-					id: v0,
-					kind: v1,
-					message_role: match v2 {
-						Null => None
-						Text(x) => Some(x)
-						_ => return Err(DecodeFailed("session_events.message_role"))
-					},
-					phase: match v3 {
-						Null => None
-						Text(x) => Some(x)
-						_ => return Err(DecodeFailed("session_events.phase"))
-					},
-					content: match v4 {
-						Null => None
-						Text(x) => Some(x)
-						_ => return Err(DecodeFailed("session_events.content"))
-					},
-					parent_id: match v5 {
-						Null => None
-						Integer(x) => Some(x)
-						_ => return Err(DecodeFailed("session_events.parent_id"))
-					},
-					turn_id: match v6 {
-						Null => None
-						Integer(x) => Some(x)
-						_ => return Err(DecodeFailed("session_events.turn_id"))
-					},
-					source_event_id: match v7 {
-						Null => None
-						Integer(x) => Some(x)
-						_ => return Err(DecodeFailed("session_events.source_event_id"))
-					},
-					tool_call_event_id: match v8 {
-						Null => None
-						Integer(x) => Some(x)
-						_ => return Err(DecodeFailed("session_events.tool_call_event_id"))
-					},
-					tool: match v9 {
-						Null => None
-						Text(x) => Some(x)
-						_ => return Err(DecodeFailed("session_events.tool"))
-					},
-					call_id: match v10 {
-						Null => None
-						Text(x) => Some(x)
-						_ => return Err(DecodeFailed("session_events.call_id"))
-					},
-					arguments: match v11 {
-						Null => None
-						Text(x) => Some(x)
-						_ => return Err(DecodeFailed("session_events.arguments"))
-					},
-					created_at: v12,
-				})
-				_ => Err(DecodeFailed("session_events"))
+				[Integer(v0), Text(v1), Integer(v2), Text(v3)] => Ok({ event_id: v0, created_at: v1, version: v2, data: v3 })
+				_ => Err(DecodeFailed("replay_page"))
 			},
 		}
 	}
 
-	record_direct_message : { content : Option(Str) } -> Query([One], { event_id : I64 })
-	record_direct_message = |args| {
+	clear_work : () -> Command
+	clear_work = || {
 		sql =
-			\\INSERT INTO session_events (session_id, kind, content, created_at)
-			\\VALUES ('router', 'user', ?1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-			\\RETURNING event_id
+			\\UPDATE sessions SET pending_input_id = NULL, open_turn_id = NULL
+		{ sql, params: [] }
+	}
+
+	clear_messages : () -> Command
+	clear_messages = || {
+		sql =
+			\\DELETE FROM session_messages
+		{ sql, params: [] }
+	}
+
+	clear_turns : () -> Command
+	clear_turns = || {
+		sql =
+			\\DELETE FROM turns
+		{ sql, params: [] }
+	}
+
+	clear_sessions : () -> Command
+	clear_sessions = || {
+		sql =
+			\\DELETE FROM sessions
+		{ sql, params: [] }
+	}
+
+	insert_message : { event_id : I64, session : Str, kind : Str, role : Option(Str), phase : Option(Str), content : Str, turn : Option(I64), source : Option(I64), call_id : Option(Str), call_event_id : Option(I64) } -> Command
+	insert_message = |args| {
+		sql =
+			\\INSERT INTO session_messages (event_id, session_id, kind, message_role, phase, content, turn_id, source_event_id, call_id, call_event_id)
+			\\VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
 		{
 			sql,
 			params: [
-				match args.content {
-					None => Null
-					Some(v) => Text(v)
-				},
-			],
-			mode: One,
-			parse: |row| match row {
-				[Integer(v0)] => Ok({ event_id: v0 })
-				_ => Err(DecodeFailed("record_direct_message"))
-			},
-		}
-	}
-
-	router_source : { turn : I64 } -> Query([One], { input_id : I64 })
-	router_source = |args| {
-		sql =
-			\\SELECT CAST(input_id AS INTEGER) AS input_id FROM turns WHERE session_id = 'router' AND turn_id = ?1
-		{
-			sql,
-			params: [Integer(args.turn)],
-			mode: One,
-			parse: |row| match row {
-				[Integer(v0)] => Ok({ input_id: v0 })
-				_ => Err(DecodeFailed("router_source"))
-			},
-		}
-	}
-
-	insert_input : { session : Str, role : Option(Str), content : Option(Str), source : Option(I64) } -> Query([One], { event_id : I64 })
-	insert_input = |args| {
-		sql =
-			\\INSERT INTO session_events (session_id, kind, message_role, content, source_event_id, created_at)
-			\\VALUES (?1, 'message_received', ?2, ?3, ?4, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-			\\RETURNING event_id
-		{
-			sql,
-			params: [
+				Integer(args.event_id),
 				Text(args.session),
+				Text(args.kind),
 				match args.role {
 					None => Null
 					Some(v) => Text(v)
 				},
-				match args.content {
+				match args.phase {
 					None => Null
 					Some(v) => Text(v)
+				},
+				Text(args.content),
+				match args.turn {
+					None => Null
+					Some(v) => Integer(v)
 				},
 				match args.source {
 					None => Null
 					Some(v) => Integer(v)
 				},
+				match args.call_id {
+					None => Null
+					Some(v) => Text(v)
+				},
+				match args.call_event_id {
+					None => Null
+					Some(v) => Integer(v)
+				},
 			],
-			mode: One,
-			parse: |row| match row {
-				[Integer(v0)] => Ok({ event_id: v0 })
-				_ => Err(DecodeFailed("insert_input"))
-			},
 		}
 	}
 
-	pending_sessions : () -> Query([Many], { session_id : Str })
-	pending_sessions = || {
+	history : { session : Str } -> Query([Many], { event_id : I64, kind : Str, message_role : Option(Str), phase : Option(Str), content : Str, call_id : Option(Str), call_event_id : Option(I64) })
+	history = |args| {
 		sql =
-			\\SELECT session_id FROM pending_turns ORDER BY session_id
+			\\SELECT event_id, kind, message_role, phase, content, call_id, call_event_id
+			\\FROM session_messages WHERE session_id = ?1 ORDER BY event_id
 		{
 			sql,
-			params: [],
+			params: [Text(args.session)],
 			mode: Many,
 			parse: |row| match row {
-				[Text(v0)] => Ok({ session_id: v0 })
-				_ => Err(DecodeFailed("pending_sessions"))
-			},
-		}
-	}
-
-	pending_turn : { session : Str } -> Query([One], { input_id : I64, message_role : Option(Str), content : Option(Str), turn_id : Option(I64) })
-	pending_turn = |args| {
-		sql =
-			\\SELECT input_id, message_role, content, turn_id FROM pending_turns WHERE session_id = ?1
-		{
-			sql,
-			params: [Text(args.session)],
-			mode: One,
-			parse: |row| match row {
-				[Integer(v0), v1, v2, v3] => Ok({
-					input_id: v0,
-					message_role: match v1 {
+				[Integer(v0), Text(v1), v2, v3, Text(v4), v5, v6] => Ok({
+					event_id: v0,
+					kind: v1,
+					message_role: match v2 {
 						Null => None
 						Text(x) => Some(x)
-						_ => return Err(DecodeFailed("pending_turn.message_role"))
+						_ => return Err(DecodeFailed("history.message_role"))
 					},
-					content: match v2 {
+					phase: match v3 {
 						Null => None
 						Text(x) => Some(x)
-						_ => return Err(DecodeFailed("pending_turn.content"))
+						_ => return Err(DecodeFailed("history.phase"))
 					},
-					turn_id: match v3 {
+					content: v4,
+					call_id: match v5 {
+						Null => None
+						Text(x) => Some(x)
+						_ => return Err(DecodeFailed("history.call_id"))
+					},
+					call_event_id: match v6 {
 						Null => None
 						Integer(x) => Some(x)
-						_ => return Err(DecodeFailed("pending_turn.turn_id"))
+						_ => return Err(DecodeFailed("history.call_event_id"))
 					},
 				})
-				_ => Err(DecodeFailed("pending_turn"))
-			},
-		}
-	}
-
-	start_turn : { session : Str } -> Query([One], { event_id : I64 })
-	start_turn = |args| {
-		sql =
-			\\INSERT INTO session_events (session_id, kind, source_event_id, created_at)
-			\\SELECT p.session_id, 'turn_started', p.input_id, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-			\\FROM pending_turns p WHERE p.session_id = ?1 AND p.turn_id IS NULL
-			\\RETURNING event_id
-		{
-			sql,
-			params: [Text(args.session)],
-			mode: One,
-			parse: |row| match row {
-				[Integer(v0)] => Ok({ event_id: v0 })
-				_ => Err(DecodeFailed("start_turn"))
+				_ => Err(DecodeFailed("history"))
 			},
 		}
 	}
@@ -215,10 +149,8 @@ Queries := [].{
 	read_dialogue : { session : Str, from_id : I64, page_size : I64 } -> Query([Many], { event_id : I64, turn_id : Option(I64), kind : Str, phase : Option(Str), content : Str })
 	read_dialogue = |args| {
 		sql =
-			\\SELECT event_id, turn_id, kind, phase, coalesce(content, '') AS content
-			\\FROM session_events
-			\\WHERE session_id = ?1 AND event_id >= ?2
-			\\  AND kind IN ('message_received', 'assistant', 'turn_failed')
+			\\SELECT event_id, turn_id, kind, phase, content
+			\\FROM public_session_messages WHERE session_id = ?1 AND event_id >= ?2 AND kind <> 'user'
 			\\ORDER BY event_id LIMIT ?3
 		{
 			sql,
@@ -249,44 +181,37 @@ Queries := [].{
 	routing_candidates = |args| {
 		sql =
 			\\WITH candidates AS (
-			\\    SELECT s.id, coalesce(s.title, s.auto_title) AS title, s.summary,
-			\\           (SELECT turn_id FROM pending_turns WHERE session_id = s.id) AS active_turn,
-			\\           (SELECT max(event_id) FROM session_activity WHERE session_id = s.id) AS activity
+			\\    SELECT s.id, coalesce(s.title, s.auto_title) AS title, s.summary, s.open_turn_id, s.activity
 			\\    FROM sessions AS s
 			\\    WHERE s.kind = 'worker' AND s.deleted_at IS NULL AND (
 			\\        s.id = ?1 OR ?1 = ''
 			\\        OR instr(lower(coalesce(s.title, s.auto_title)), lower(?1))
 			\\        OR instr(lower(s.summary), lower(?1))
 			\\        OR EXISTS (
-			\\            SELECT 1 FROM session_events AS e
-			\\            WHERE e.session_id = s.id AND e.kind IN ('message_received', 'assistant', 'turn_failed')
-			\\              AND instr(lower(e.content), lower(?1))
+			\\            SELECT 1 FROM public_session_messages AS m
+			\\            WHERE m.session_id = s.id AND instr(lower(m.content), lower(?1))
 			\\        )
 			\\    )
-			\\    ORDER BY active_turn IS NOT NULL DESC, activity DESC, s.id LIMIT 20
+			\\    ORDER BY s.open_turn_id IS NOT NULL DESC, s.activity DESC, s.id LIMIT 20
 			\\), excerpts AS (
-			\\    SELECT event_id, substr(content, 1, 320) AS content FROM session_events
+			\\    SELECT event_id, substr(content, 1, 320) AS content FROM public_session_messages
 			\\)
 			\\SELECT c.id, substr(c.title, 1, 120) AS title, substr(c.summary, 1, 320) AS summary,
 			\\       first.content AS opening, outcome.content AS latest_outcome, active.content AS active_instruction
 			\\FROM candidates AS c
 			\\LEFT JOIN excerpts AS first ON first.event_id = (
-			\\    SELECT min(event_id) FROM session_events WHERE session_id = c.id AND kind = 'message_received'
+			\\    SELECT min(event_id) FROM public_session_messages WHERE session_id = c.id AND kind = 'message_received'
 			\\)
 			\\LEFT JOIN excerpts AS outcome ON outcome.event_id = coalesce(
-			\\    (SELECT CASE f.kind WHEN 'turn_failed' THEN f.event_id ELSE (
-			\\        SELECT max(a.event_id) FROM session_events AS a
-			\\        WHERE a.turn_id = f.turn_id AND a.session_id = c.id AND a.kind = 'assistant'
-			\\    ) END FROM session_events AS f
-			\\    WHERE f.session_id = c.id AND f.kind IN ('turn_succeeded', 'turn_failed')
-			\\    ORDER BY f.event_id DESC LIMIT 1),
-			\\    (SELECT max(event_id) FROM session_events WHERE session_id = c.id AND kind = 'assistant')
+			\\    (SELECT (SELECT max(m.event_id) FROM public_session_messages AS m WHERE m.turn_id = t.turn_id)
+			\\     FROM turns AS t WHERE t.session_id = c.id AND t.end_id IS NOT NULL ORDER BY t.turn_id DESC LIMIT 1),
+			\\    (SELECT max(event_id) FROM public_session_messages WHERE session_id = c.id AND kind = 'assistant')
 			\\)
 			\\LEFT JOIN excerpts AS active ON active.event_id = (
-			\\    SELECT max(event_id) FROM session_events
-			\\    WHERE c.active_turn IS NOT NULL AND session_id = c.id AND kind = 'message_received'
+			\\    SELECT max(event_id) FROM public_session_messages
+			\\    WHERE c.open_turn_id IS NOT NULL AND session_id = c.id AND kind = 'message_received'
 			\\)
-			\\ORDER BY c.active_turn IS NOT NULL DESC, c.activity DESC, c.id
+			\\ORDER BY c.open_turn_id IS NOT NULL DESC, c.activity DESC, c.id
 		{
 			sql,
 			params: [Text(args.term)],
@@ -317,25 +242,22 @@ Queries := [].{
 		}
 	}
 
-	create_session : { id : Str } -> Query([One], { event_id : I64 })
+	create_session : { id : Str, kind : Str, title : Option(Str), stamp : Str } -> Command
 	create_session = |args| {
 		sql =
-			\\INSERT INTO session_events (session_id, kind, content, created_at)
-			\\SELECT ?1, 'session_state',
-			\\       json_object('kind', CASE ?1 WHEN 'router' THEN 'router' ELSE 'worker' END,
-			\\                   'title', CASE ?1 WHEN 'router' THEN 'Router' END,
-			\\                   'auto_title', '', 'summary', '', 'created_at', stamp, 'updated_at', stamp, 'deleted_at', NULL), stamp
-			\\FROM (SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now') AS stamp)
-			\\WHERE NOT EXISTS (SELECT 1 FROM sessions WHERE id = ?1)
-			\\RETURNING event_id
+			\\INSERT INTO sessions (id, kind, title, created_at, updated_at)
+			\\VALUES (?1, ?2, ?3, ?4, ?4)
 		{
 			sql,
-			params: [Text(args.id)],
-			mode: One,
-			parse: |row| match row {
-				[Integer(v0)] => Ok({ event_id: v0 })
-				_ => Err(DecodeFailed("create_session"))
-			},
+			params: [
+				Text(args.id),
+				Text(args.kind),
+				match args.title {
+					None => Null
+					Some(v) => Text(v)
+				},
+				Text(args.stamp),
+			],
 		}
 	}
 
@@ -401,47 +323,27 @@ Queries := [].{
 		}
 	}
 
-	needs_initial_metadata : { session : Str, turn : I64 } -> Query([One], { id : Str })
-	needs_initial_metadata = |args| {
+	save_initial_metadata : { title : Str, summary : Str, stamp : Str, id : Str } -> Query([One], { id : Str })
+	save_initial_metadata = |args| {
 		sql =
-			\\SELECT id FROM sessions
-			\\WHERE id = ?1 AND kind = 'worker' AND auto_title = '' AND (
-			\\    SELECT min(event_id) FROM session_events
-			\\    WHERE session_id = ?1 AND kind = 'turn_started'
-			\\) = CAST(?2 AS INTEGER)
+			\\UPDATE sessions SET auto_title = ?1, summary = ?2, updated_at = ?3
+			\\WHERE id = ?4 RETURNING id
 		{
 			sql,
-			params: [Text(args.session), Integer(args.turn)],
+			params: [Text(args.title), Text(args.summary), Text(args.stamp), Text(args.id)],
 			mode: One,
 			parse: |row| match row {
 				[Text(v0)] => Ok({ id: v0 })
-				_ => Err(DecodeFailed("needs_initial_metadata"))
+				_ => Err(DecodeFailed("save_initial_metadata"))
 			},
 		}
 	}
 
-	save_initial_metadata : { title : Str, summary : Str, session : Str } -> Command
-	save_initial_metadata = |args| {
-		sql =
-			\\INSERT INTO session_events (session_id, kind, content, created_at)
-			\\SELECT id, 'session_state', json_set(payload,
-			\\       '\$.auto_title', CASE WHEN auto_title = '' THEN CAST(?1 AS TEXT) ELSE auto_title END,
-			\\       '\$.summary', CASE WHEN summary = '' THEN CAST(?2 AS TEXT) ELSE summary END,
-			\\       '\$.updated_at', strftime('%Y-%m-%dT%H:%M:%fZ', 'now')), strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-			\\FROM session_snapshots
-			\\WHERE id = ?3 AND kind = 'worker' AND deleted_at IS NULL
-			\\  AND ((auto_title = '' AND ?1 != '') OR (summary = '' AND ?2 != ''))
-		{ sql, params: [Text(args.title), Text(args.summary), Text(args.session)] }
-	}
-
-	rename_session : { title : Option(Str), id : Str } -> Command
+	rename_session : { title : Option(Str), stamp : Str, id : Str } -> Query([One], { id : Str })
 	rename_session = |args| {
 		sql =
-			\\INSERT INTO session_events (session_id, kind, content, created_at)
-			\\SELECT id, 'session_state', json_set(payload, '\$.title', CAST(?1 AS TEXT),
-			\\       '\$.updated_at', strftime('%Y-%m-%dT%H:%M:%fZ', 'now')), strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-			\\FROM session_snapshots
-			\\WHERE id = ?2 AND kind = 'worker' AND deleted_at IS NULL AND title IS NOT ?1
+			\\UPDATE sessions SET title = ?1, updated_at = ?2
+			\\WHERE id = ?3 RETURNING id
 		{
 			sql,
 			params: [
@@ -449,37 +351,141 @@ Queries := [].{
 					None => Null
 					Some(v) => Text(v)
 				},
+				Text(args.stamp),
 				Text(args.id),
+			],
+			mode: One,
+			parse: |row| match row {
+				[Text(v0)] => Ok({ id: v0 })
+				_ => Err(DecodeFailed("rename_session"))
+			},
+		}
+	}
+
+	delete_session : { stamp : Str, id : Str } -> Query([One], { id : Str })
+	delete_session = |args| {
+		sql =
+			\\UPDATE sessions SET deleted_at = CAST(?1 AS TEXT), updated_at = ?1
+			\\WHERE id = ?2 RETURNING id
+		{
+			sql,
+			params: [Text(args.stamp), Text(args.id)],
+			mode: One,
+			parse: |row| match row {
+				[Text(v0)] => Ok({ id: v0 })
+				_ => Err(DecodeFailed("delete_session"))
+			},
+		}
+	}
+
+	session_work : { session : Str } -> Query([One], { pending_input_id : Option(I64), open_turn_id : Option(I64), auto_title : Str, first_turn_id : Option(I64) })
+	session_work = |args| {
+		sql =
+			\\SELECT s.pending_input_id, s.open_turn_id, s.auto_title, first.turn_id AS first_turn_id
+			\\FROM sessions AS s
+			\\LEFT JOIN turns AS first ON first.turn_id = (
+			\\    SELECT min(turn_id) FROM turns WHERE session_id = s.id
+			\\)
+			\\WHERE s.id = ?1 AND s.deleted_at IS NULL
+		{
+			sql,
+			params: [Text(args.session)],
+			mode: One,
+			parse: |row| match row {
+				[v0, v1, Text(v2), v3] => Ok({
+					pending_input_id: match v0 {
+						Null => None
+						Integer(x) => Some(x)
+						_ => return Err(DecodeFailed("session_work.pending_input_id"))
+					},
+					open_turn_id: match v1 {
+						Null => None
+						Integer(x) => Some(x)
+						_ => return Err(DecodeFailed("session_work.open_turn_id"))
+					},
+					auto_title: v2,
+					first_turn_id: match v3 {
+						Null => None
+						Integer(x) => Some(x)
+						_ => return Err(DecodeFailed("session_work.first_turn_id"))
+					},
+				})
+				_ => Err(DecodeFailed("session_work"))
+			},
+		}
+	}
+
+	pending_sessions : () -> Query([Many], { id : Str })
+	pending_sessions = || {
+		sql =
+			\\SELECT id FROM sessions WHERE deleted_at IS NULL AND pending_input_id IS NOT NULL ORDER BY id
+		{
+			sql,
+			params: [],
+			mode: Many,
+			parse: |row| match row {
+				[Text(v0)] => Ok({ id: v0 })
+				_ => Err(DecodeFailed("pending_sessions"))
+			},
+		}
+	}
+
+	remember_input : { input_id : Option(I64), session : Str } -> Command
+	remember_input = |args| {
+		sql =
+			\\UPDATE sessions SET pending_input_id = ?1
+			\\WHERE id = ?2 AND pending_input_id IS NULL
+		{
+			sql,
+			params: [
+				match args.input_id {
+					None => Null
+					Some(v) => Integer(v)
+				},
+				Text(args.session),
 			],
 		}
 	}
 
-	delete_session : { id : Str } -> Command
-	delete_session = |args| {
+	record_activity : { event_id : I64, session : Str } -> Command
+	record_activity = |args| {
 		sql =
-			\\INSERT INTO session_events (session_id, kind, content, created_at)
-			\\SELECT id, 'session_state', json_set(payload,
-			\\       '\$.deleted_at', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
-			\\       '\$.updated_at', strftime('%Y-%m-%dT%H:%M:%fZ', 'now')), strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-			\\FROM session_snapshots
-			\\WHERE id = ?1 AND kind = 'worker' AND deleted_at IS NULL
-		{ sql, params: [Text(args.id)] }
+			\\UPDATE sessions SET activity = ?1 WHERE id = ?2
+		{ sql, params: [Integer(args.event_id), Text(args.session)] }
+	}
+
+	set_open_turn : { turn_id : Option(I64), session : Str } -> Command
+	set_open_turn = |args| {
+		sql =
+			\\UPDATE sessions SET open_turn_id = ?1 WHERE id = ?2
+		{
+			sql,
+			params: [
+				match args.turn_id {
+					None => Null
+					Some(v) => Integer(v)
+				},
+				Text(args.session),
+			],
+		}
+	}
+
+	clear_session_work : { session : Str } -> Command
+	clear_session_work = |args| {
+		sql =
+			\\UPDATE sessions SET pending_input_id = NULL, open_turn_id = NULL WHERE id = ?1
+		{ sql, params: [Text(args.session)] }
 	}
 
 	list_sessions : { cursor_id : Str, activity : I64, page_size : I64 } -> Query([Many], { id : Str, kind : Str, title : Option(Str), auto_title : Str, summary : Str, created_at : Str, updated_at : Str, deleted_at : Option(Str), activity : I64 })
 	list_sessions = |args| {
 		sql =
-			\\WITH active AS (
-			\\    SELECT id, kind, title, auto_title, summary, created_at, updated_at, deleted_at, CAST(coalesce((
-			\\        SELECT max(event_id) FROM session_activity WHERE session_id = sessions.id
-			\\    ), 0) AS INTEGER) AS activity
-			\\    FROM sessions WHERE deleted_at IS NULL
-			\\)
-			\\SELECT id, kind, title, auto_title, summary, created_at, updated_at, deleted_at, activity FROM active
-			\\WHERE CAST(?1 AS TEXT) = '' OR (kind = 'worker' AND (
-			\\    ?1 = 'router' OR activity < CAST(?2 AS INTEGER)
+			\\SELECT id, kind, title, auto_title, summary, created_at, updated_at, deleted_at, activity
+			\\FROM sessions
+			\\WHERE deleted_at IS NULL AND (CAST(?1 AS TEXT) = '' OR (kind = 'worker' AND (
+			\\    ?1 = 'router' OR activity < ?2
 			\\    OR (activity = ?2 AND id > ?1)
-			\\))
+			\\)))
 			\\ORDER BY kind = 'router' DESC, activity DESC, id LIMIT ?3
 		{
 			sql,
@@ -510,243 +516,68 @@ Queries := [].{
 		}
 	}
 
-	conversation_events : { session : Str, opening : I64 } -> Query([Many], { event_id : I64, kind : Str, message_role : Option(Str), phase : Option(Str), content : Option(Str), tool : Option(Str), call_id : Option(Str), arguments : Option(Str), tool_call_event_id : Option(I64) })
-	conversation_events = |args| {
+	start_turn : { turn : I64, session : Str, input_id : I64 } -> Command
+	start_turn = |args| {
 		sql =
-			\\SELECT event_id, kind, message_role, phase, content, tool, call_id, arguments, tool_call_event_id
-			\\FROM session_activity
-			\\WHERE session_id = ?1 AND kind != 'turn_started'
-			\\  -- Direct submissions are chat history, not new instructions to a running router.
-			\\  AND (kind != 'user' OR event_id < ?2)
-			\\ORDER BY event_id
+			\\INSERT INTO turns (turn_id, session_id, input_id, tail_id)
+			\\VALUES (?1, ?2, ?3, ?3)
+		{ sql, params: [Integer(args.turn), Text(args.session), Integer(args.input_id)] }
+	}
+
+	turn_state : { turn : I64, session : Str } -> Query([One], { input_id : I64, tail_id : I64, end_id : Option(I64) })
+	turn_state = |args| {
+		sql =
+			\\SELECT input_id, tail_id, end_id FROM turns WHERE turn_id = ?1 AND session_id = ?2
 		{
 			sql,
-			params: [Text(args.session), Integer(args.opening)],
-			mode: Many,
+			params: [Integer(args.turn), Text(args.session)],
+			mode: One,
 			parse: |row| match row {
-				[Integer(v0), Text(v1), v2, v3, v4, v5, v6, v7, v8] => Ok({
-					event_id: v0,
-					kind: v1,
-					message_role: match v2 {
-						Null => None
-						Text(x) => Some(x)
-						_ => return Err(DecodeFailed("conversation_events.message_role"))
-					},
-					phase: match v3 {
-						Null => None
-						Text(x) => Some(x)
-						_ => return Err(DecodeFailed("conversation_events.phase"))
-					},
-					content: match v4 {
-						Null => None
-						Text(x) => Some(x)
-						_ => return Err(DecodeFailed("conversation_events.content"))
-					},
-					tool: match v5 {
-						Null => None
-						Text(x) => Some(x)
-						_ => return Err(DecodeFailed("conversation_events.tool"))
-					},
-					call_id: match v6 {
-						Null => None
-						Text(x) => Some(x)
-						_ => return Err(DecodeFailed("conversation_events.call_id"))
-					},
-					arguments: match v7 {
-						Null => None
-						Text(x) => Some(x)
-						_ => return Err(DecodeFailed("conversation_events.arguments"))
-					},
-					tool_call_event_id: match v8 {
+				[Integer(v0), Integer(v1), v2] => Ok({
+					input_id: v0,
+					tail_id: v1,
+					end_id: match v2 {
 						Null => None
 						Integer(x) => Some(x)
-						_ => return Err(DecodeFailed("conversation_events.tool_call_event_id"))
+						_ => return Err(DecodeFailed("turn_state.end_id"))
 					},
 				})
-				_ => Err(DecodeFailed("conversation_events"))
+				_ => Err(DecodeFailed("turn_state"))
 			},
 		}
 	}
 
-	turn_tail : { turn : I64 } -> Query([One], { event_id : I64 })
-	turn_tail = |args| {
+	advance_turn : { event_id : I64, turn : I64, session : Str, parent : I64 } -> Query([One], { turn_id : I64 })
+	advance_turn = |args| {
 		sql =
-			\\SELECT CAST(coalesce((SELECT max(event_id) FROM session_events WHERE turn_id = t.turn_id), t.input_id) AS INTEGER) AS event_id
-			\\FROM turns t WHERE t.turn_id = ?1 AND t.end_id IS NULL
+			\\UPDATE turns SET tail_id = ?1
+			\\WHERE turn_id = ?2 AND session_id = ?3 AND tail_id = ?4 AND end_id IS NULL
+			\\RETURNING turn_id
 		{
 			sql,
-			params: [Integer(args.turn)],
+			params: [Integer(args.event_id), Integer(args.turn), Text(args.session), Integer(args.parent)],
 			mode: One,
 			parse: |row| match row {
-				[Integer(v0)] => Ok({ event_id: v0 })
-				_ => Err(DecodeFailed("turn_tail"))
+				[Integer(v0)] => Ok({ turn_id: v0 })
+				_ => Err(DecodeFailed("advance_turn"))
 			},
 		}
 	}
 
-	append_text : { session : Str, kind : Str, content : Option(Str), phase : Option(Str), turn : Option(I64), parent : Option(I64) } -> Command
-	append_text = |args| {
-		sql =
-			\\INSERT INTO session_events (session_id, kind, content, phase, turn_id, parent_id, created_at)
-			\\VALUES (?1, ?2, ?3, ?4, ?5, ?6,
-			\\        strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-		{
-			sql,
-			params: [
-				Text(args.session),
-				Text(args.kind),
-				match args.content {
-					None => Null
-					Some(v) => Text(v)
-				},
-				match args.phase {
-					None => Null
-					Some(v) => Text(v)
-				},
-				match args.turn {
-					None => Null
-					Some(v) => Integer(v)
-				},
-				match args.parent {
-					None => Null
-					Some(v) => Integer(v)
-				},
-			],
-		}
-	}
-
-	insert_call : { session : Str, tool : Option(Str), call_id : Option(Str), arguments : Option(Str), turn : Option(I64), parent : Option(I64) } -> Query([One], { event_id : I64 })
-	insert_call = |args| {
-		sql =
-			\\INSERT INTO session_events (session_id, kind, tool, call_id, arguments, turn_id, parent_id, created_at)
-			\\VALUES (?1, 'tool_call', ?2, ?3, ?4,
-			\\        ?5, ?6, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-			\\RETURNING event_id
-		{
-			sql,
-			params: [
-				Text(args.session),
-				match args.tool {
-					None => Null
-					Some(v) => Text(v)
-				},
-				match args.call_id {
-					None => Null
-					Some(v) => Text(v)
-				},
-				match args.arguments {
-					None => Null
-					Some(v) => Text(v)
-				},
-				match args.turn {
-					None => Null
-					Some(v) => Integer(v)
-				},
-				match args.parent {
-					None => Null
-					Some(v) => Integer(v)
-				},
-			],
-			mode: One,
-			parse: |row| match row {
-				[Integer(v0)] => Ok({ event_id: v0 })
-				_ => Err(DecodeFailed("insert_call"))
-			},
-		}
-	}
-
-	finish_call : { output : Option(Str), parent : Option(I64), event : I64, session : Str, turn : Option(I64), tool : Option(Str), call_id : Option(Str) } -> Query([One], { event_id : I64 })
-	finish_call = |args| {
-		sql =
-			\\INSERT INTO session_events (session_id, kind, tool, call_id, content, turn_id, parent_id, tool_call_event_id, created_at)
-			\\SELECT e.session_id, 'tool_result', e.tool, e.call_id, ?1, e.turn_id, ?2, e.event_id,
-			\\       strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-			\\FROM session_events AS e
-			\\WHERE e.event_id = ?3 AND e.session_id = ?4 AND e.turn_id = ?5
-			\\  AND e.kind = 'tool_call' AND e.tool = ?6 AND e.call_id = ?7
-			\\RETURNING event_id
-		{
-			sql,
-			params: [
-				match args.output {
-					None => Null
-					Some(v) => Text(v)
-				},
-				match args.parent {
-					None => Null
-					Some(v) => Integer(v)
-				},
-				Integer(args.event),
-				Text(args.session),
-				match args.turn {
-					None => Null
-					Some(v) => Integer(v)
-				},
-				match args.tool {
-					None => Null
-					Some(v) => Text(v)
-				},
-				match args.call_id {
-					None => Null
-					Some(v) => Text(v)
-				},
-			],
-			mode: One,
-			parse: |row| match row {
-				[Integer(v0)] => Ok({ event_id: v0 })
-				_ => Err(DecodeFailed("finish_call"))
-			},
-		}
-	}
-
-	finished_turn : { turn : Option(I64) } -> Query([One], { event_id : I64 })
-	finished_turn = |args| {
-		sql =
-			\\SELECT event_id FROM session_events WHERE turn_id = ?1 AND kind IN ('turn_succeeded', 'turn_failed')
-		{
-			sql,
-			params: [
-				match args.turn {
-					None => Null
-					Some(v) => Integer(v)
-				},
-			],
-			mode: One,
-			parse: |row| match row {
-				[Integer(v0)] => Ok({ event_id: v0 })
-				_ => Err(DecodeFailed("finished_turn"))
-			},
-		}
-	}
-
-	finish_turn : { kind : Str, content : Option(Str), parent : Option(I64), turn : I64, session : Str } -> Query([One], { event_id : I64 })
+	finish_turn : { event_id : Option(I64), outcome : Str, turn : I64 } -> Command
 	finish_turn = |args| {
 		sql =
-			\\INSERT INTO session_events (session_id, kind, turn_id, content, parent_id, source_event_id, created_at)
-			\\SELECT o.session_id, ?1, o.turn_id, ?2, ?3, o.input_id,
-			\\       strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-			\\FROM turns o WHERE o.turn_id = ?4 AND o.session_id = ?5 AND o.end_id IS NULL
-			\\RETURNING event_id
+			\\UPDATE turns SET end_id = ?1, outcome = CAST(?2 AS TEXT) WHERE turn_id = ?3
 		{
 			sql,
 			params: [
-				Text(args.kind),
-				match args.content {
-					None => Null
-					Some(v) => Text(v)
-				},
-				match args.parent {
+				match args.event_id {
 					None => Null
 					Some(v) => Integer(v)
 				},
+				Text(args.outcome),
 				Integer(args.turn),
-				Text(args.session),
 			],
-			mode: One,
-			parse: |row| match row {
-				[Integer(v0)] => Ok({ event_id: v0 })
-				_ => Err(DecodeFailed("finish_turn"))
-			},
 		}
 	}
 }

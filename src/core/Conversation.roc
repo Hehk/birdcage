@@ -63,7 +63,7 @@ Conversation := {
 		for reply in replies {
 			match reply {
 				ToolCall(call) => {
-					if $ids.any(|id| id == call.call_id) {
+					if call.call_id.trim().is_empty() or $ids.any(|id| id == call.call_id) {
 						return Err("Invalid tool call")
 					}
 					$ids = $ids.append(call.call_id)

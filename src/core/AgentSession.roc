@@ -131,8 +131,12 @@ expect {
 expect {
 	call = ToolCall({ call_id: "a", tool: Repl({ source: "1" }) })
 	(ready, _) = AgentSession.init(8, Conversation.init([]))
-	(_, command) = AgentSession.update(ready, ModelReplied(ready.request, Ok([call, call])))
-	command == Commit(Fail("Invalid tool call"))
+	blank = ToolCall({ call_id: " ", tool: Repl({ source: "1" }) })
+	invalid = |items| {
+		(_, command) = AgentSession.update(ready, ModelReplied(ready.request, Ok(items)))
+		command == Commit(Fail("Invalid tool call"))
+	}
+	invalid([call, call]) and invalid([blank])
 }
 
 expect {

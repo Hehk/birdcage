@@ -50,9 +50,8 @@ respond! = |storage, inbox, token, request| {
 			_ => method_not_allowed
 		}
 		["sessions", id] if !id.is_empty() => match request.method {
-			Get => Sessions.detail!(storage, request, id)
 			Patch => Sessions.rename!(storage, request, id)
-			Delete => Sessions.delete!(storage, id)
+			Delete => Sessions.delete!(inbox, id)
 			_ => method_not_allowed
 		}
 		["message"] => match request.method {
@@ -75,31 +74,21 @@ message_response! = |inbox, request| {
 }
 
 main! : List(Str) => I32
-main! = |args| match args {
-	[] => exit_status!(serve!())
-	["migrate", "up"] => migrate!(Latest)
+main! = |args| exit_status!(run!(args))
+
+run! : List(Str) => Try({}, Str)
+run! = |args| match args {
+	[] => serve!()
+	["rebuild"] => Core.rebuild!(Config.directory!()?)
+	["migrate", "up"] => Core.migrate!(Config.directory!()?, Latest)
 	["migrate", "down", "--to", version] => {
 		target = match U64.from_str(version) {
 			Ok(n) => n
-			Err(_) => {
-				Stderr.line!("Expected a numeric migration version")
-				return 1
-			}
+			Err(_) => return Err("Expected a numeric migration version")
 		}
-		migrate!(DownTo(target))
+		Core.migrate!(Config.directory!()?, DownTo(target))
 	}
-	_ => {
-		Stderr.line!("Usage: birdcage-server [migrate up | migrate down --to N]")
-		1
-	}
-}
-
-migrate! = |target| {
-	result = match Config.directory!() {
-		Ok(directory) => Core.migrate!(directory, target)
-		Err(detail) => Err(detail)
-	}
-	exit_status!(result)
+	_ => Err("Usage: birdcage-server [rebuild | migrate up | migrate down --to N]")
 }
 
 exit_status! : Try({}, Str) => I32

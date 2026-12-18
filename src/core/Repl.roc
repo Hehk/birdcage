@@ -14,7 +14,7 @@ import Session
 import Storage
 import Uuid
 
-Repl := { agent : [Worker(Str), Router], storage : Storage, send : (AgentSession.Send => Try(Str, Str)) }.{
+Repl := { agent : [Worker, Router], paths : Session.Paths, storage : Storage, send : (AgentSession.Send => Try(Str, Str)) }.{
 	Outcome : Try(Str, Str)
 	RunError : [CompilationFailure(Str), RunFailure(Str)]
 	Agent : [Router, Worker]
@@ -39,8 +39,8 @@ Repl := { agent : [Worker(Str), Router], storage : Storage, send : (AgentSession
 
 	dispatch! : Repl, ToolRequest.Request => Try(Str, Str)
 	dispatch! = |runtime, request| {
-		Repl.{ storage, agent, send: send! } = runtime
-		workspace = session_paths(runtime).workspace
+		Repl.{ storage, agent, paths, send: send! } = runtime
+		workspace = paths.workspace
 		match request {
 			Read({ path }) => File.read_beneath!(workspace, path, 16384).map_err(read_error)
 			Write({ path, content }) => {
@@ -76,19 +76,19 @@ Repl := { agent : [Worker(Str), Router], storage : Storage, send : (AgentSession
 					rows = storage.read_dialogue!(id, start.id, dialogue_page_size.to_i64() + 1).map_err(Storage.error_message)?
 					dialogue_page(rows, start)
 				}
-				Worker(_) => Err("Only the router can read worker dialogue")
+				Worker => Err("Only the router can read worker dialogue")
 			}
 			SendSummary(summary) => match agent {
-				Worker(_) => send!(Summary(summary))
+				Worker => send!(Summary(summary))
 				Router => Err("Only workers can send summaries")
 			}
 			CreateSession(text) => match agent {
 				Router => send!(Create({ to: Uuid.v4!().map_err(|RandomFailure(detail)| detail)?, content: text }))
-				Worker(_) => Err("Missing router source message")
+				Worker => Err("Missing router source message")
 			}
 			SendToSession(id, text) => match agent {
 				Router => send!(To({ to: id, content: text }))
-				Worker(_) => Err("Missing router source message")
+				Worker => Err("Missing router source message")
 			}
 		}
 	}
@@ -100,23 +100,15 @@ Repl := { agent : [Worker(Str), Router], storage : Storage, send : (AgentSession
 			Err(detail) => return Ok(Err(detail))
 			Ok(_) => {}
 		}
-		Repl.{ agent, .. } = runtime
+		Repl.{ agent, paths, .. } = runtime
 		hash = Hash.sha256!(source.to_utf8())
-		directory = "${session_paths(runtime).repl}/${event_id.to_str()}-${hash}"
+		directory = "${paths.repl}/${event_id.to_str()}-${hash}"
 		File.create_dir_all_synced!(directory).map_err(|e| "Create REPL directory: ${Str.inspect(e)}")?
 		journal = "${directory}/repl.jsonl"
 		artifact = "${directory}/repl.wasm"
 		bundle = match File.read_synced_bytes!(artifact, bundle_limit) {
 			Ok(saved) => saved
-			Err(NotFound) => match pin!(
-				match agent {
-					Router => Router
-					Worker(_) => Worker
-				},
-				artifact,
-				journal,
-				source,
-			) {
+			Err(NotFound) => match pin!(agent, artifact, journal, source) {
 				Ok(bytes) => bytes
 				Err(CompilationFailure(detail)) => return Ok(Err(detail))
 				Err(RunFailure(detail)) => return Err(detail)
@@ -148,12 +140,6 @@ Repl := { agent : [Worker(Str), Router], storage : Storage, send : (AgentSession
 			}
 		}
 	}
-}
-
-session_paths : Repl -> Session.Paths
-session_paths = |Repl.{ agent, storage, .. }| match agent {
-	Router => Session.paths(storage, Storage.router_session_id)
-	Worker(id) => Session.paths(storage, id)
 }
 
 # Pinned programs can branch on the original tool error strings.
