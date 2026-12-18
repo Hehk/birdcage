@@ -1,7 +1,7 @@
 -- name: session_events :many
-SELECT e.event_id AS id, e.kind, e.message_role, e.phase, e.content,
-       e.parent_id, e.turn_id, e.source_event_id,
-       e.tool_call_event_id, e.tool, e.call_id, e.arguments, e.created_at
-FROM session_activity e
-WHERE e.session_id = sqlc.arg(session) AND e.event_id > sqlc.arg(after_id)
-ORDER BY e.event_id LIMIT sqlc.arg(page_size);
+SELECT e.event_id, e.created_at, e.data, c.call_id
+FROM session_event_index AS i JOIN events AS e ON e.event_id = i.event_id
+LEFT JOIN tool_results AS r ON r.event_id = i.event_id
+LEFT JOIN tool_calls AS c ON c.event_id = r.call_event_id
+WHERE i.session_id = sqlc.arg(session) AND i.event_id > sqlc.arg(after_id)
+ORDER BY i.event_id LIMIT sqlc.arg(page_size);

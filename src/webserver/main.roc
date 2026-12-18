@@ -77,7 +77,8 @@ message_response! = |inbox, request| {
 main! : List(Str) => I32
 main! = |args| match args {
 	[] => exit_status!(serve!())
-	["migrate", "up"] => migrate!(Latest)
+	["rebuild"] => maintain!(Core.rebuild!)
+	["migrate", "up"] => maintain!(|directory| Core.migrate!(directory, Latest))
 	["migrate", "down", "--to", version] => {
 		target = match U64.from_str(version) {
 			Ok(n) => n
@@ -86,20 +87,17 @@ main! = |args| match args {
 				return 1
 			}
 		}
-		migrate!(DownTo(target))
+		maintain!(|directory| Core.migrate!(directory, DownTo(target)))
 	}
 	_ => {
-		Stderr.line!("Usage: birdcage-server [migrate up | migrate down --to N]")
+		Stderr.line!("Usage: birdcage-server [rebuild | migrate up | migrate down --to N]")
 		1
 	}
 }
 
-migrate! = |target| {
-	result = match Config.directory!() {
-		Ok(directory) => Core.migrate!(directory, target)
-		Err(detail) => Err(detail)
-	}
-	exit_status!(result)
+maintain! = |operation!| match Config.directory!() {
+	Ok(directory) => exit_status!(operation!(directory))
+	Err(detail) => exit_status!(Err(detail))
 }
 
 exit_status! : Try({}, Str) => I32

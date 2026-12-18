@@ -32,6 +32,15 @@ Core := [].{
 		storage.close!().map_err(Storage.error_message)
 	}
 
+	rebuild! : Str => Try({}, Str)
+	rebuild! = |directory| {
+		storage = open_database!(directory, Latest)?
+		result = storage.rebuild!()
+		closed = storage.close!()
+		result.map_err(Storage.error_message)?
+		closed.map_err(Storage.error_message)
+	}
+
 	Option(a) : Storage.Option(a)
 	SessionInfo : Storage.SessionInfo
 	SessionCursor : Storage.SessionCursor
