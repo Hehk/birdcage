@@ -177,6 +177,77 @@ Queries := [].{
 		}
 	}
 
+	repl_pin : { call_event_id : I64 } -> Query([One], { bundle : Option(List(U8)) })
+	repl_pin = |args| {
+		sql =
+			\\SELECT bundle FROM repl_pins WHERE call_event_id = ?1
+		{
+			sql,
+			params: [Integer(args.call_event_id)],
+			mode: One,
+			parse: |row| match row {
+				[v0] => Ok({
+					bundle: match v0 {
+						Null => None
+						Blob(x) => Some(x)
+						_ => return Err(DecodeFailed("repl_pin.bundle"))
+					},
+				})
+				_ => Err(DecodeFailed("repl_pin"))
+			},
+		}
+	}
+
+	save_repl_pin : { call_event_id : I64, bundle : Option(List(U8)) } -> Query([One], { call_event_id : I64 })
+	save_repl_pin = |args| {
+		sql =
+			\\INSERT INTO repl_pins (call_event_id, bundle) VALUES (?1, ?2)
+			\\ON CONFLICT (call_event_id) DO UPDATE SET bundle = excluded.bundle WHERE repl_pins.bundle IS NULL
+			\\RETURNING call_event_id
+		{
+			sql,
+			params: [
+				Integer(args.call_event_id),
+				match args.bundle {
+					None => Null
+					Some(v) => Blob(v)
+				},
+			],
+			mode: One,
+			parse: |row| match row {
+				[Integer(v0)] => Ok({ call_event_id: v0 })
+				_ => Err(DecodeFailed("save_repl_pin"))
+			},
+		}
+	}
+
+	repl_replies : { call_event_id : I64 } -> Query([Many], { step : I64, ok : I64, text : Str })
+	repl_replies = |args| {
+		sql =
+			\\SELECT step, ok, text FROM repl_replies WHERE call_event_id = ?1 ORDER BY step
+		{
+			sql,
+			params: [Integer(args.call_event_id)],
+			mode: Many,
+			parse: |row| match row {
+				[Integer(v0), Integer(v1), Text(v2)] => Ok({ step: v0, ok: v1, text: v2 })
+				_ => Err(DecodeFailed("repl_replies"))
+			},
+		}
+	}
+
+	append_repl_reply : { call_event_id : I64, step : I64, ok : I64, text : Str, line_bytes : I64 } -> Command
+	append_repl_reply = |args| {
+		sql =
+			\\INSERT INTO repl_replies (call_event_id, step, ok, text, journal_bytes)
+			\\VALUES (?1, ?2, ?3, ?4,
+			\\    CAST(?5 AS INTEGER) + CASE WHEN ?2 = 0 THEN 0 ELSE (
+			\\        SELECT journal_bytes FROM repl_replies
+			\\        WHERE call_event_id = ?1 AND step = ?2 - 1
+			\\    ) END)
+		{ sql, params: [Integer(args.call_event_id), Integer(args.step), Integer(args.ok), Text(args.text), Integer(args.line_bytes)] }
+	}
+
 	routing_candidates : { term : Str } -> Query([Many], { id : Str, title : Str, summary : Str, opening : Option(Str), latest_outcome : Option(Str), active_instruction : Option(Str) })
 	routing_candidates = |args| {
 		sql =

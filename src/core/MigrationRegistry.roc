@@ -2,10 +2,13 @@
 import Migrations
 import "../../migrations/0001_session_messages.up.sql" as m1_up : Str
 import "../../migrations/0001_session_messages.down.sql" as m1_down : Str
+import "../../migrations/0002_repl_recovery.up.sql" as m2_up : Str
+import "../../migrations/0002_repl_recovery.down.sql" as m2_down : Str
 
 MigrationRegistry := [].{
 	entries : List(Migrations.Entry)
 	entries = [
 		{ number: 1, name: "session_messages", up: Sql(m1_up), down: Irreversible(m1_down.trim().drop_prefix("-- irreversible:").trim()) },
+		{ number: 2, name: "repl_recovery", up: Sql(m2_up), down: Irreversible(m2_down.trim().drop_prefix("-- irreversible:").trim()) },
 	]
 }
