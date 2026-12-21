@@ -382,7 +382,7 @@ initialize! = |db, target| {
 	applied = Migrations.applied!(db)?
 	changes = Migrations.plan(MigrationRegistry.entries, applied, target).map_err(|why| MigrationFailed(why))?
 	Sqlite.enable_wal!(db).map_err(Database.connection_error)?
-	# On this shared connection, WAL commits must survive power loss before Wasm resumes.
+	# We want REPL progress and message history to be durable.
 	exec!(db, "PRAGMA synchronous = FULL")?
 	# SQLite REPLACE bypasses delete triggers unless recursive triggers are enabled.
 	exec!(db, "PRAGMA recursive_triggers = ON")?
