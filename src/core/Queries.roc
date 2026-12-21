@@ -5,6 +5,81 @@ Queries := [].{
 	Command : { sql : Str, params : List(Cell) }
 	Query(mode, row) : { mode : mode, sql : Str, params : List(Cell), parse : List(Cell) -> Try(row, [DecodeFailed(Str)]) }
 
+	context_checkpoint : { session : Str } -> Query([One], { through_id : I64, summary : Str })
+	context_checkpoint = |args| {
+		sql =
+			\\SELECT through_id, summary FROM context_checkpoints WHERE session_id = ?1
+		{
+			sql,
+			params: [Text(args.session)],
+			mode: One,
+			parse: |row| match row {
+				[Integer(v0), Text(v1)] => Ok({ through_id: v0, summary: v1 })
+				_ => Err(DecodeFailed("context_checkpoint"))
+			},
+		}
+	}
+
+	save_context_checkpoint : { session : Str, through_id : I64, summary : Str } -> Command
+	save_context_checkpoint = |args| {
+		sql =
+			\\INSERT INTO context_checkpoints (session_id, through_id, summary)
+			\\VALUES (?1, ?2, ?3)
+			\\ON CONFLICT (session_id) DO UPDATE SET through_id = excluded.through_id, summary = excluded.summary
+		{ sql, params: [Text(args.session), Integer(args.through_id), Text(args.summary)] }
+	}
+
+	clear_context_checkpoints : () -> Command
+	clear_context_checkpoints = || {
+		sql =
+			\\DELETE FROM context_checkpoints
+		{ sql, params: [] }
+	}
+
+	second_latest_turn_end : { session : Str } -> Query([One], { end_id : Option(I64) })
+	second_latest_turn_end = |args| {
+		sql =
+			\\SELECT end_id FROM turns
+			\\WHERE session_id = ?1 AND end_id IS NOT NULL
+			\\ORDER BY end_id DESC LIMIT 1 OFFSET 1
+		{
+			sql,
+			params: [Text(args.session)],
+			mode: One,
+			parse: |row| match row {
+				[v0] => Ok({
+					end_id: match v0 {
+						Null => None
+						Integer(x) => Some(x)
+						_ => return Err(DecodeFailed("second_latest_turn_end.end_id"))
+					},
+				})
+				_ => Err(DecodeFailed("second_latest_turn_end"))
+			},
+		}
+	}
+
+	require_turn_end : { session : Str, through_id : Option(I64) } -> Query([One], { turn_id : I64 })
+	require_turn_end = |args| {
+		sql =
+			\\SELECT turn_id FROM turns WHERE session_id = ?1 AND end_id = ?2
+		{
+			sql,
+			params: [
+				Text(args.session),
+				match args.through_id {
+					None => Null
+					Some(v) => Integer(v)
+				},
+			],
+			mode: One,
+			parse: |row| match row {
+				[Integer(v0)] => Ok({ turn_id: v0 })
+				_ => Err(DecodeFailed("require_turn_end"))
+			},
+		}
+	}
+
 	append_event : { version : I64, data : Str } -> Query([One], { event_id : I64, created_at : Str })
 	append_event = |args| {
 		sql =
@@ -106,14 +181,24 @@ Queries := [].{
 		}
 	}
 
-	history : { session : Str } -> Query([Many], { event_id : I64, kind : Str, message_role : Option(Str), phase : Option(Str), content : Str, call_id : Option(Str), call_event_id : Option(I64) })
+	history : { session : Str, after_id : I64, through_id : Option(I64) } -> Query([Many], { event_id : I64, kind : Str, message_role : Option(Str), phase : Option(Str), content : Str, call_id : Option(Str), call_event_id : Option(I64) })
 	history = |args| {
 		sql =
 			\\SELECT event_id, kind, message_role, phase, content, call_id, call_event_id
-			\\FROM session_messages WHERE session_id = ?1 ORDER BY event_id
+			\\FROM session_messages
+			\\WHERE session_id = ?1 AND event_id > ?2
+			\\  AND event_id <= coalesce(CAST(?3 AS INTEGER), 9223372036854775807)
+			\\ORDER BY event_id
 		{
 			sql,
-			params: [Text(args.session)],
+			params: [
+				Text(args.session),
+				Integer(args.after_id),
+				match args.through_id {
+					None => Null
+					Some(v) => Integer(v)
+				},
+			],
 			mode: Many,
 			parse: |row| match row {
 				[Integer(v0), Text(v1), v2, v3, Text(v4), v5, v6] => Ok({
@@ -289,6 +374,21 @@ Queries := [].{
 					},
 				})
 				_ => Err(DecodeFailed("session_info"))
+			},
+		}
+	}
+
+	require_live_session : { id : Str } -> Query([One], { id : Str })
+	require_live_session = |args| {
+		sql =
+			\\SELECT id FROM sessions WHERE id = ?1 AND deleted_at IS NULL
+		{
+			sql,
+			params: [Text(args.id)],
+			mode: One,
+			parse: |row| match row {
+				[Text(v0)] => Ok({ id: v0 })
+				_ => Err(DecodeFailed("require_live_session"))
 			},
 		}
 	}

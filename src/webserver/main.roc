@@ -79,6 +79,7 @@ main! = |args| exit_status!(run!(args))
 run! : List(Str) => Try({}, Str)
 run! = |args| match args {
 	[] => serve!()
+	["compact", session] => Core.compact!(Config.directory!()?, session, Config.openai_key!()?)
 	["rebuild"] => Core.rebuild!(Config.directory!()?)
 	["migrate", "up"] => Core.migrate!(Config.directory!()?, Latest)
 	["migrate", "down", "--to", version] => {
@@ -88,7 +89,7 @@ run! = |args| match args {
 		}
 		Core.migrate!(Config.directory!()?, DownTo(target))
 	}
-	_ => Err("Usage: birdcage-server [rebuild | migrate up | migrate down --to N]")
+	_ => Err("Usage: birdcage-server [compact SESSION | rebuild | migrate up | migrate down --to N]")
 }
 
 exit_status! : Try({}, Str) => I32

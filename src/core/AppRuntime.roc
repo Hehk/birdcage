@@ -5,6 +5,7 @@ import AgentIO
 import AgentSession
 import App
 import Conversation
+import Compaction
 import Repl
 import RouterAgent
 import Session
@@ -100,9 +101,9 @@ drain! = |inbox, storage, key, initial, effects| {
 
 load! : Storage, Str => Try(App.Opening, Str)
 load! = |storage, session| {
-	{ id, input_id, messages, first_turn_id, auto_title } = storage.open_turn!(session).map_err(Storage.error_message)?
+	{ id, input_id, messages, first_turn_id, auto_title, summary } = storage.open_turn!(session).map_err(Storage.error_message)?
 	{ opening, events } = conversation_input(input_id, messages)?
-	conversation = Conversation.init([]).apply(events)?
+	conversation = Compaction.restore(summary, events)?
 	if session == App.router_session_id {
 		return Ok({ id, conversation, follow_up: None })
 	}

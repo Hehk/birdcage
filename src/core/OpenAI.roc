@@ -103,6 +103,9 @@ OpenAI := [].{
 		reasoning ?: { effort : Str },
 	}
 
+	transcript : List(Conversation.Item) -> Try(Str, Error)
+	transcript = |items| Ok(Json.to_str(input_items(items)?))
+
 	request! : Str, RequestOptions(text, tools) => Try(Conversation.Block, Error) where [text.Json.Encodable([]), tools.Json.Encodable([])]
 	request! = |openai_api_key, options| {
 		input = input_items(options.input)?

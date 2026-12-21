@@ -10,7 +10,7 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 	sessions_directory : Storage -> Str
 	sessions_directory = |Storage.{ directory, .. }| directory
 
-	Error : [DatabaseFailed(Sqlite.Failure), InvalidConnection, InvalidStatement, NotFound, InputUnavailable, UnexpectedRow, DecodeFailed(Str), UnknownEvent(Str), TurnNotFound(I64), MigrationFailed(Str)]
+	Error : [DatabaseFailed(Sqlite.Failure), InvalidConnection, InvalidStatement, NotFound, InputUnavailable, UnexpectedRow, DecodeFailed(Str), UnknownEvent(Str), TurnNotFound(I64), MigrationFailed(Str), CompactionUnavailable, BlankCompactionSummary, InvalidCompactionBoundary(I64)]
 	Option(a) : Queries.Option(a)
 	SessionInfo : { id : Str, kind : Str, title : Option(Str), auto_title : Str, created_at : Str, updated_at : Str, deleted_at : Option(Str), summary : Str }
 	SessionCursor : { activity : I64, id : Str }
@@ -35,6 +35,7 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 		db,
 		|| {
 			for command in [
+				Queries.clear_context_checkpoints(),
 				Queries.clear_work(),
 				Queries.clear_messages(),
 				Queries.clear_turns(),
@@ -86,7 +87,7 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 
 	SessionMessage : { id : I64, item : Conversation.Event }
 
-	open_turn! : Storage, Str => Try({ id : I64, input_id : I64, messages : List(SessionMessage), first_turn_id : I64, auto_title : Str }, Error)
+	open_turn! : Storage, Str => Try({ id : I64, input_id : I64, messages : List(SessionMessage), first_turn_id : I64, auto_title : Str, summary : Option(Str) }, Error)
 	open_turn! = |Storage.{ db, .. }, session| transaction!(
 		db,
 		|| {
@@ -99,15 +100,28 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 				Some(turn) => turn
 				None => append!(db, TurnStarted({ session_id: session, input_id }))?
 			}
-			var $messages = []
-			for row in Database.many!(db, Queries.history({ session: session }))? {
-				$messages = $messages.append({ id: row.event_id, item: conversation_item(row)? })
-			}
+			{ after_id, summary } = checkpoint!(db, session)?
+			messages = history!(db, session, after_id, None)?
 			first_turn_id = match work.first_turn_id {
 				Some(first) => first
 				None => id
 			}
-			Ok({ id, input_id, messages: $messages, first_turn_id, auto_title: work.auto_title })
+			Ok({ id, input_id, messages, first_turn_id, auto_title: work.auto_title, summary })
+		},
+	)
+
+	compaction_input! : Storage, Str => Try({ through_id : I64, summary : Option(Str), messages : List(SessionMessage) }, Error)
+	compaction_input! = |Storage.{ db, .. }, session| transaction!(
+		db,
+		|| {
+			_ = Database.one!(db, Queries.require_live_session({ id: session }))?
+			{ after_id, summary } = checkpoint!(db, session)?
+			through_id = match Database.optional!(db, Queries.second_latest_turn_end({ session: session }))? {
+				Some({ end_id: Some(id) }) if id > after_id => id
+				_ => return Err(CompactionUnavailable)
+			}
+			messages = history!(db, session, after_id, Some(through_id))?
+			Ok({ through_id, summary, messages })
 		},
 	)
 
@@ -203,6 +217,9 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 	error_message = |error| match error {
 		NotFound => "Session not found"
 		InputUnavailable => "No pending input"
+		CompactionUnavailable => "No closed turns eligible for context compaction"
+		BlankCompactionSummary => "Context compaction summary must not be blank"
+		InvalidCompactionBoundary(id) => "Context compaction boundary ${id.to_str()} must advance to a closed turn outcome in this session"
 		UnexpectedRow => "Unexpected SQLite row"
 		DecodeFailed(name) => "Unexpected SQLite row for ${name}"
 		UnknownEvent(kind) => "Unexpected session event: ${kind}"
@@ -269,6 +286,30 @@ apply_event! = |db, event_id, stamp, event| match event {
 	}
 	TurnSucceeded(p) => finish!(db, p, event_id, "succeeded", "")
 	TurnFailed(p) => finish!(db, p, event_id, "failed", p.detail)
+	ContextCompacted({ session_id, through_id, summary }) => {
+		_ = Database.one!(db, Queries.require_live_session({ id: session_id }))?
+		if summary.trim().is_empty() {
+			return Err(BlankCompactionSummary)
+		}
+		{ after_id, .. } = checkpoint!(db, session_id)?
+		if through_id <= after_id or Database.optional!(db, Queries.require_turn_end({ session: session_id, through_id: Some(through_id) }))? == None {
+			return Err(InvalidCompactionBoundary(through_id))
+		}
+		Database.execute!(db, Queries.save_context_checkpoint({ session: session_id, through_id, summary }))
+	}
+}
+
+checkpoint! = |db, session| match Database.optional!(db, Queries.context_checkpoint({ session: session }))? {
+	Some({ through_id, summary }) => Ok({ after_id: through_id, summary: Some(summary) })
+	None => Ok({ after_id: 0.I64, summary: None })
+}
+
+history! = |db, session, after_id, through_id| {
+	var $messages = []
+	for row in Database.many!(db, Queries.history({ session, after_id, through_id }))? {
+		$messages = $messages.append({ id: row.event_id, item: conversation_item(row)? })
+	}
+	Ok($messages)
 }
 
 message_row = |event_id, session, kind, content| {
