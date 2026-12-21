@@ -77,24 +77,20 @@ export fn roc_sqlite_open(path: h.Str) Id {
     defer path.decref(&h.host);
     const s = h.cstr(path.asSlice()) catch return status(Id, c.SQLITE_MISUSE);
     defer h.A.free(s);
-    const temporary = s.len == 0 or std.mem.eql(u8, s, ":memory:");
-    if (!temporary) {
-        // Closing a separate descriptor could drop an active SQLite connection's POSIX locks.
-        if (connections.count() != 0) return failure(Id, c.SQLITE_BUSY, "a SQLite connection is already open");
-        if (std.mem.startsWith(u8, s, "file:")) return failure(Id, c.SQLITE_MISUSE, "SQLite URI filenames are not supported");
-        if (privateFile(s, true)) |err| return err;
-        for ([_][]const u8{ "-wal", "-shm", "-journal" }) |suffix| {
-            const sidecar = std.fmt.allocPrintSentinel(h.A, "{s}{s}", .{ s, suffix }, 0) catch
-                return status(Id, c.SQLITE_NOMEM);
-            defer h.A.free(sidecar);
-            if (privateFile(sidecar, false)) |err| return err;
-        }
+    if (s.len == 0 or std.mem.eql(u8, s, ":memory:") or std.mem.startsWith(u8, s, "file:"))
+        return failure(Id, c.SQLITE_MISUSE, "expected a SQLite database file path");
+
+    // Closing a separate descriptor could drop an active SQLite connection's POSIX locks.
+    if (connections.count() != 0) return failure(Id, c.SQLITE_BUSY, "a SQLite connection is already open");
+    if (privateFile(s, true)) |err| return err;
+    for ([_][]const u8{ "-wal", "-shm", "-journal" }) |suffix| {
+        const sidecar = std.fmt.allocPrintSentinel(h.A, "{s}{s}", .{ s, suffix }, 0) catch
+            return status(Id, c.SQLITE_NOMEM);
+        defer h.A.free(sidecar);
+        if (privateFile(sidecar, false)) |err| return err;
     }
     var db: ?*c.sqlite3 = null;
-    const rc = if (temporary)
-        c.sqlite3_open(s.ptr, &db)
-    else
-        c.sqlite3_open_v2(s.ptr, &db, c.SQLITE_OPEN_READWRITE | c.SQLITE_OPEN_NOFOLLOW, null);
+    const rc = c.sqlite3_open_v2(s.ptr, &db, c.SQLITE_OPEN_READWRITE | c.SQLITE_OPEN_NOFOLLOW, null);
     if (rc != c.SQLITE_OK) {
         defer _ = c.sqlite3_close(db);
         return status(Id, rc);
