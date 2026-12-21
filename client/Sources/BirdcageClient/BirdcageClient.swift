@@ -1,162 +1,139 @@
 import CBirdcage
 import Foundation
-#if canImport(FoundationNetworking)
-import FoundationNetworking
-#endif
 
-public struct Session: Encodable, Equatable, Sendable {
-    public let id: String
-    public let kind: String
-    public let title: String
-}
+public struct BirdcageClient: Sendable {
+    /// Correlates effects and results within a single client. Don't share results between clients.
+    public typealias RequestID = UInt64
 
-public struct Message: Encodable, Equatable, Sendable {
-    public let eventID: Int64
-    public let kind: String
-    public let content: String
-}
+    public enum Action: Sendable {
+        case sync
+        case send(String, sessionID: String? = nil)
+        case httpResult(id: RequestID, HTTPResult)
+        case applyResult(id: RequestID, success: Bool)
+    }
 
-public enum BirdcageError: LocalizedError, Equatable {
-    case invalidServerURL, missingToken, invalidResponse, invalidPage, bridgeFailure
-    case serverMismatch, syncInProgress, staleCursor
-    case httpStatus(Int), database(String)
+    public enum HTTPResult: Sendable {
+        case response(status: Int, body: Data = Data())
+        /// No HTTP response was received.
+        case failure
+    }
 
-    public var errorDescription: String? {
-        switch self {
-        case .invalidServerURL: "Expected an HTTP(S) Birdcage server URL without credentials, query, or fragment"
-        case .missingToken: "Set BIRDCAGE_API_TOKEN to a valid bearer token"
-        case .invalidResponse: "Expected an HTTP response from Birdcage"
-        case .invalidPage: "Invalid Birdcage event page"
-        case .bridgeFailure: "Birdcage could not build the request"
-        case .serverMismatch: "This cache belongs to a different Birdcage server"
-        case .syncInProgress: "A sync is already in progress"
-        case .staleCursor: "Another sync advanced the cache cursor"
-        case .httpStatus(let status): "Birdcage returned HTTP \(status)"
-        case .database(let detail): "Birdcage cache: \(detail)"
+    public enum Effect: Equatable, Sendable {
+        case get(id: RequestID, path: String)
+        /// POST a JSON body. Do not retry automatically.
+        case post(id: RequestID, path: String, body: Data)
+        /// Apply the changes and save the proposed cursor together before reporting success.
+        case apply(id: RequestID, page: Page)
+        case synced(cursor: Int64)
+        case sent
+        case failed(Failure)
+    }
+
+    public enum Failure: Error, Equatable, Sendable {
+        case busy, bridgeFailure, invalidPage, transportFailure, applyFailure
+        case httpStatus(Int)
+    }
+
+    public struct Page: Decodable, Equatable, Sendable {
+        public let cursor: Int64
+        public let hasMore: Bool
+        public let changes: [Change]
+
+        private enum CodingKeys: String, CodingKey {
+            case cursor, changes
+            case hasMore = "has_more"
         }
     }
-}
 
-public actor BirdcageClient {
-    private let server: URL
-    private let token: String?
-    private let configuration: URLSessionConfiguration
-    private let cache: Cache
-    private var syncing = false
+    public struct Change: Decodable, Equatable, Sendable {
+        public enum Kind: String, Decodable, Sendable {
+            case router, worker, title, rename, delete, user, assistant, instruction
+        }
 
-    public init(serverURL: URL, databaseURL: URL, apiToken: String? = nil) throws {
-        try self.init(serverURL: serverURL, databaseURL: databaseURL, apiToken: apiToken, configuration: .ephemeral)
+        public let kind: Kind
+        public let eventID: Int64
+        public let sessionID: String
+        public let value: String
+
+        private enum CodingKeys: String, CodingKey {
+            case kind, value
+            case eventID = "event_id"
+            case sessionID = "session_id"
+        }
     }
 
-    init(serverURL: URL, databaseURL: URL, apiToken: String?, configuration: URLSessionConfiguration) throws {
-        guard var parts = URLComponents(url: serverURL, resolvingAgainstBaseURL: true),
-              let scheme = parts.scheme?.lowercased(), scheme == "http" || scheme == "https",
-              let host = parts.host, !host.isEmpty, parts.user == nil, parts.password == nil,
-              parts.query == nil, parts.fragment == nil else { throw BirdcageError.invalidServerURL }
-        parts.scheme = scheme
-        parts.host = host.lowercased()
-        if (scheme == "http" && parts.port == 80) || (scheme == "https" && parts.port == 443) { parts.port = nil }
-        if !parts.percentEncodedPath.hasSuffix("/") { parts.percentEncodedPath += "/" }
-        guard let server = parts.url else { throw BirdcageError.invalidServerURL }
-        self.server = server
-        self.token = apiToken
-        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
-        configuration.urlCache = nil
-        configuration.urlCredentialStorage = nil
-        self.configuration = configuration
-        cache = try Cache(url: databaseURL, server: server.absoluteString)
+    private enum Phase: Equatable {
+        case idle, fetching, sending
+        case applying(cursor: Int64, hasMore: Bool)
     }
 
-    @discardableResult
-    public func sync() async throws -> Int64 {
-        guard !syncing else { throw BirdcageError.syncInProgress }
-        syncing = true
-        defer { syncing = false }
-        let http = URLSession(configuration: configuration, delegate: NoRedirects(), delegateQueue: nil)
-        defer { http.finishTasksAndInvalidate() }
-        var cursor = try cache.cursor()
-        while true {
-            let path = String(decoding: owned(bc_events_path(cursor)), as: UTF8.self)
-            guard path.hasPrefix("/") else { throw BirdcageError.bridgeFailure }
-            let raw = try await request(http, path: String(path.dropFirst()))
-            let decoded = raw.withUnsafeBytes { owned(bc_page(cursor, borrowed($0))) }
-            guard let page = try? JSONDecoder().decode(Page.self, from: decoded) else {
-                throw BirdcageError.invalidPage
+    /// The last acknowledged cursor, not a pending page's proposed cursor.
+    public private(set) var cursor: Int64
+    private var phase: Phase = .idle
+    private var requestID: RequestID = 0
+
+    public init(cursor: Int64 = 0) {
+        self.cursor = cursor
+    }
+
+    /// Returns nil for a stale or out-of-order result. A busy failure leaves the current operation intact.
+    public mutating func handle(_ action: Action) -> Effect? {
+        switch (action, phase) {
+        case (.sync, .idle):
+            return fetch()
+        case (.send(let text, let sessionID), .idle):
+            let body = withBytes(Data(text.utf8)) { text in
+                withBytes(Data((sessionID ?? "").utf8)) { session in owned(bc_message_body(text, session)) }
             }
-            try Task.checkCancellation()
-            try cache.apply(page, after: cursor)
-            cursor = page.cursor
-            if !page.has_more { return cursor }
+            guard !body.isEmpty else { return .failed(.bridgeFailure) }
+            requestID += 1
+            phase = .sending
+            return .post(id: requestID, path: "/message", body: body)
+        case (.sync, _), (.send, _):
+            return .failed(.busy)
+        case (.httpResult(let id, let result), .fetching), (.httpResult(let id, let result), .sending):
+            guard id == requestID else { return nil }
+            let isSend = phase == .sending
+            phase = .idle
+            guard case .response(let status, let body) = result else { return .failed(.transportFailure) }
+            guard (200..<300).contains(status) else { return .failed(.httpStatus(status)) }
+            if isSend { return .sent }
+
+            let projected = withBytes(body) { owned(bc_page(cursor, $0)) }
+            guard let page = try? JSONDecoder().decode(Page.self, from: projected) else {
+                return .failed(.invalidPage)
+            }
+            guard page.cursor != cursor else { return .synced(cursor: cursor) }
+            phase = .applying(cursor: page.cursor, hasMore: page.hasMore)
+            return .apply(id: id, page: page)
+        case (.applyResult(let id, let success), .applying(let proposed, let hasMore)):
+            guard id == requestID else { return nil }
+            phase = .idle
+            guard success else { return .failed(.applyFailure) }
+            cursor = proposed
+            return hasMore ? fetch() : .synced(cursor: cursor)
+        default:
+            return nil
         }
     }
 
-    public func send(_ message: String, sessionID: String? = nil) async throws {
-        let body = withBytes(message) { text in
-            withBytes(sessionID ?? "") { session in owned(bc_message_body(text, session)) }
-        }
-        guard !body.isEmpty else { throw BirdcageError.bridgeFailure }
-        // Use a fresh connection for this non-idempotent request, and never follow redirects.
-        let http = URLSession(configuration: configuration, delegate: NoRedirects(), delegateQueue: nil)
-        defer { http.finishTasksAndInvalidate() }
-        _ = try await request(http, path: "message", body: body)
-    }
-
-    public func sessions() throws -> [Session] { try cache.sessions() }
-    public func messages(sessionID: String) throws -> [Message] { try cache.messages(sessionID: sessionID) }
-
-    private func request(_ http: URLSession, path: String, body: Data? = nil) async throws -> Data {
-        guard let token, !token.isEmpty, !token.utf8.contains(where: { $0 < 32 || $0 == 127 }) else {
-            throw BirdcageError.missingToken
-        }
-        guard let url = URL(string: path, relativeTo: server) else { throw BirdcageError.bridgeFailure }
-        var request = URLRequest(url: url)
-        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        if let body {
-            request.httpMethod = "POST"
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            request.httpBody = body
-        }
-        let (data, response) = try await http.data(for: request)
-        guard let response = response as? HTTPURLResponse else { throw BirdcageError.invalidResponse }
-        guard (200..<300).contains(response.statusCode) else { throw BirdcageError.httpStatus(response.statusCode) }
-        return data
-    }
-}
-
-private final class NoRedirects: NSObject, URLSessionTaskDelegate {
-    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
-        completionHandler(nil)
+    private mutating func fetch() -> Effect {
+        let path = String(decoding: owned(bc_events_path(cursor)), as: UTF8.self)
+        guard path.hasPrefix("/") else { return .failed(.bridgeFailure) }
+        requestID += 1
+        phase = .fetching
+        return .get(id: requestID, path: path)
     }
 }
 
-private func borrowed(_ bytes: UnsafeRawBufferPointer) -> BCBytes {
-    BCBytes(data: bytes.bindMemory(to: UInt8.self).baseAddress, len: bytes.count)
-}
-
-private func withBytes<T>(_ text: String, _ use: (BCBytes) -> T) -> T {
-    Data(text.utf8).withUnsafeBytes { use(borrowed($0)) }
+private func withBytes<T>(_ data: Data, _ use: (BCBytes) -> T) -> T {
+    data.withUnsafeBytes { bytes in
+        use(BCBytes(data: bytes.bindMemory(to: UInt8.self).baseAddress, len: bytes.count))
+    }
 }
 
 private func owned(_ bytes: BCBytes) -> Data {
     defer { bc_free(bytes) }
     guard bytes.len > 0, let data = bytes.data else { return Data() }
     return Data(bytes: data, count: bytes.len)
-}
-
-struct Page: Decodable {
-    struct Change: Decodable {
-        enum Kind: String, Decodable {
-            case router, worker, title, rename, delete, user, assistant, instruction
-        }
-
-        let kind: Kind
-        let event_id: Int64
-        let session_id: String
-        let value: String
-    }
-
-    let cursor: Int64
-    let has_more: Bool
-    let changes: [Change]
 }

@@ -18,7 +18,7 @@ client-lib: setup
     @zig build-obj -O ReleaseSmall -fPIC -lc --dep abi -Mroot=platform/client/bridge.zig -Mabi=build/client/roc_platform_abi.zig -femit-bin=build/client/bridge.o
     @zig ar rcs build/client/libbirdcage.a build/client/bridge.o
     @# SwiftPM doesn't track changes to archives outside the package. Force a relink.
-    @rm -f build/swift/debug/birdcage-client build/swift/debug/BirdcagePackageTests.xctest
+    @rm -f build/swift/debug/BirdcagePackageTests.xctest
 
 swift_flags := '--package-path client --scratch-path "$PWD/build/swift" -Xlinker "-L$PWD/build/client" -Xlinker -z -Xlinker noexecstack'
 

@@ -49,7 +49,7 @@
           packages = tools ++ [ pkgs.curl ];
         };
         client = pkgs.mkShell {
-          packages = tools ++ (with pkgs; [ curl pkg-config sqlite swift swiftpm swiftPackages.swift-testing ]);
+          packages = tools ++ (with pkgs; [ curl swift swiftpm swiftPackages.swift-testing ]);
         };
         default = pkgs.mkShell {
           WASMTIME_INCLUDE = "${pkgs.wasmtime.dev}/include";
