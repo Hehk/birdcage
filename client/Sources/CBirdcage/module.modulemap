@@ -1,0 +1,5 @@
+module CBirdcage [system] {
+    header "birdcage.h"
+    link "birdcage"
+    export *
+}
