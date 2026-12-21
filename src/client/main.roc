@@ -5,11 +5,15 @@ import events.SessionEvent
 events_path : I64 -> Str
 events_path = |after| "/events?after=${after.to_str()}"
 
-message_body : Str, Str -> Str
-message_body = |message, session_id| if session_id.is_empty() {
-	Json.to_str(Dict.single("message", message))
-} else {
-	Json.to_str({ message, session_id })
+message_body : Str, Str, Str -> Str
+message_body = |message, session_id, id| {
+	client_message_id = id.with_ascii_lowercased()
+	match (session_id.is_empty(), id.is_empty()) {
+		(True, True) => Json.to_str({ message: message })
+		(False, True) => Json.to_str({ message, session_id })
+		(True, False) => Json.to_str({ message, client_message_id })
+		(False, False) => Json.to_str({ message, session_id, client_message_id })
+	}
 }
 
 page : I64, Str -> Str
@@ -18,7 +22,7 @@ page = |after, raw| match project_page(after, raw) {
 	Err(InvalidPage) => ""
 }
 
-Change : { kind : Str, event_id : I64, session_id : Str, value : Str }
+Change : { kind : Str, event_id : I64, session_id : Str, value : Str, client_message_id ?: Str }
 
 Page : { cursor : I64, has_more : Bool, changes : List(Change) }
 
@@ -55,7 +59,7 @@ project_page = |after, raw| {
 
 change : I64, SessionEvent.Event -> [None, Some(Change)]
 change = |event_id, event| {
-	(projected_kind, session, value) = match event {
+	(projected_kind, session, value, id) = match event {
 		SessionCreated({ session_id, kind, title }) => (
 			match kind {
 				Router => "router"
@@ -63,16 +67,22 @@ change = |event_id, event| {
 			},
 			session_id,
 			title_text(title),
+			None,
 		)
-		InitialMetadata({ session_id, title, .. }) => ("title", session_id, title)
-		SessionRenamed({ session_id, title }) => ("rename", session_id, title_text(title))
-		SessionDeleted({ session_id }) => ("delete", session_id, "")
-		UserReceived({ session_id, content }) | DirectSubmitted({ session_id, content, .. }) => ("user", session_id, content)
-		AssistantMessage({ session_id, content, .. }) => ("assistant", session_id, content)
-		InstructionReceived({ session_id, content, .. }) => ("instruction", session_id, content)
+		InitialMetadata({ session_id, title, .. }) => ("title", session_id, title, None)
+		SessionRenamed({ session_id, title }) => ("rename", session_id, title_text(title), None)
+		SessionDeleted({ session_id }) => ("delete", session_id, "", None)
+		UserReceived({ session_id, content, client_message_id }) | DirectSubmitted({ session_id, content, client_message_id, .. }) => ("user", session_id, content, client_message_id)
+		AssistantMessage({ session_id, content, .. }) => ("assistant", session_id, content, None)
+		InstructionReceived({ session_id, content, client_message_id, .. }) => ("instruction", session_id, content, client_message_id)
 		_ => return None
 	}
-	Some({ kind: projected_kind, event_id, session_id: session, value })
+	projected : Change
+	projected = match id {
+		None => { kind: projected_kind, event_id, session_id: session, value }
+		Some(client_message_id) => { kind: projected_kind, event_id, session_id: session, value, client_message_id }
+	}
+	Some(projected)
 }
 
 title_text : SessionEvent.Option(Str) -> Str
@@ -85,12 +95,17 @@ expect events_path(0) == "/events?after=0" and events_path(9223372036854775807) 
 
 expect {
 	text = "hello \"Birdcage\"\n💬"
-	id = "worker\\id"
+	session = "worker\\id"
+	uuid = "01234567-89AB-4CDE-8F01-23456789ABCD"
 	route : Try(Dict(Str, Str), _)
-	route = Json.parse(message_body(text, ""))
+	route = Json.parse(message_body(text, "", ""))
 	direct : Try(Dict(Str, Str), _)
-	direct = Json.parse(message_body(text, id))
-	route == Ok(Dict.single("message", text)) and direct == Ok(Dict.single("message", text).insert("session_id", id))
+	direct = Json.parse(message_body(text, session, ""))
+	identified : Try(Dict(Str, Str), _)
+	identified = Json.parse(message_body(text, session, uuid))
+	routed = Dict.single("message", text)
+	targeted = routed.insert("session_id", session)
+	route == Ok(routed) and direct == Ok(targeted) and identified == Ok(targeted.insert("client_message_id", "01234567-89ab-4cde-8f01-23456789abcd"))
 }
 
 expect {
@@ -116,9 +131,9 @@ expect {
 		(5, InitialMetadata({ session_id: worker, title: "Plan", summary: "Not a message" })),
 		(6, SessionRenamed({ session_id: worker, title: Some("Custom") })),
 		(7, SessionRenamed({ session_id: worker, title: None })),
-		(8, UserReceived({ session_id: router, content: "go" })),
-		(9, DirectSubmitted({ session_id: router, to: worker, content: "continue" })),
-		(10, InstructionReceived({ session_id: worker, source: 9, content: "continue" })),
+		(8, UserReceived({ session_id: router, content: "go", client_message_id: None })),
+		(9, DirectSubmitted({ session_id: router, to: worker, content: "continue", client_message_id: None })),
+		(10, InstructionReceived({ session_id: worker, source: 9, content: "continue", client_message_id: None })),
 		(11, SessionDeleted({ session_id: worker })),
 		(12, ReportReceived({ session_id: router, worker_id: worker, summary: "Not shown" })),
 	]

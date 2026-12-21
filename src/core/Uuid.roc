@@ -1,6 +1,36 @@
 import pf.Random
 
 Uuid := [].{
+	canonical : Str -> Try(Str, [InvalidUuid])
+	canonical = |id| {
+		lower = id.with_ascii_lowercased()
+		if is_canonical(lower) {
+			Ok(lower)
+		} else {
+			Err(InvalidUuid)
+		}
+	}
+
+	is_canonical : Str -> Bool
+	is_canonical = |id| {
+		bytes = id.to_utf8()
+		if bytes.len() != 36 {
+			return False
+		}
+		var $index = 0
+		for byte in bytes {
+			valid = match $index {
+				8 | 13 | 18 | 23 => byte == 45
+				_ => (byte >= 48 and byte <= 57) or (byte >= 97 and byte <= 102)
+			}
+			if !valid {
+				return False
+			}
+			$index = $index + 1
+		}
+		True
+	}
+
 	v4! : () => Try(Str, [RandomFailure(Str)])
 	v4! = || {
 		bytes = Random.bytes!(16)?
@@ -33,6 +63,8 @@ hex_digit = |nibble| if nibble < 10 {
 } else {
 	87 + nibble
 }
+
+expect Uuid.is_canonical("00000000-0000-4000-8000-000000000000") and !Uuid.is_canonical("00000000-0000-4000-8000-00000000000g") and !Uuid.is_canonical("unrelated")
 
 expect format_v4([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) == "00000000-0000-4000-8000-000000000000"
 

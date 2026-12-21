@@ -1,7 +1,7 @@
 platform "BirdcageClient"
 	requires {
 		events_path : I64 -> Str,
-		message_body : Str, Str -> Str,
+		message_body : Str, Str, Str -> Str,
 		page : I64, Str -> Str
 	}
 	exposes []
@@ -21,7 +21,7 @@ platform "BirdcageClient"
 events_path_for_host : I64 -> Str
 events_path_for_host = events_path
 
-message_body_for_host : Str, Str -> Str
+message_body_for_host : Str, Str, Str -> Str
 message_body_for_host = message_body
 
 page_for_host : I64, Str -> Str

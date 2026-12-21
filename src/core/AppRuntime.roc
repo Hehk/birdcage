@@ -15,10 +15,14 @@ import WorkerAgent
 AppRuntime := [].{
 	Receipt : Try(Str, Str)
 	DeleteResult : Try({}, Storage.Error)
-	Inbox : Mailbox([Action(App.Action(Mailbox(Receipt))), Delete(Str, Mailbox(DeleteResult))])
+	SubmitResult : Try({}, [Closed, Conflict, UnknownSession, EmptyInstruction, SubmissionFailed(Str)])
+	Inbox : Mailbox([Action(App.Action(Mailbox(Receipt))), Submit(Storage.Submission, Storage.Option(Mailbox(SubmitResult))), Delete(Str, Mailbox(DeleteResult))])
 
-	submit! : Inbox, App.Submission => Try({}, [Closed])
-	submit! = |inbox, submission| inbox.send!(Action(Submit(submission)))
+	submit! : Inbox, Storage.Submission => SubmitResult
+	submit! = |inbox, submission| match submission.client_message_id {
+		None => inbox.send!(Submit(submission, None)).map_err(|Closed| Closed)
+		Some(_) => ask!(inbox, |reply| Submit(submission, Some(reply))) ?? Err(Closed)
+	}
 
 	delete_session! : Inbox, Str => Try(DeleteResult, [Closed])
 	delete_session! = |inbox, id| ask!(inbox, |reply| Delete(id, reply))
@@ -34,6 +38,17 @@ AppRuntime := [].{
 					(next, effects) = App.update($state, action)
 					$state = drain!(inbox, storage, key, next, effects)
 				}
+				Ok(Submit(submission, reply)) => {
+					result = storage.record_submission!(App.router_session_id, submission)
+					acknowledge!(submission, reply, result)
+					match result {
+						Ok(Recorded(to)) => {
+							(next, effects) = App.receive($state, to, { role: User, content: submission.content })
+							$state = drain!(inbox, storage, key, next, effects)
+						}
+						_ => {}
+					}
+				}
 				Ok(Delete(id, reply)) => {
 					result = storage.delete_session!(id)
 					if result.is_ok() {
@@ -44,6 +59,30 @@ AppRuntime := [].{
 				Err(Closed) => return {}
 			}
 		}
+	}
+}
+
+acknowledge! = |submission, reply, result| match reply {
+	Some(mailbox) => {
+		receipt = match result {
+			Ok(Conflict) => Err(Conflict)
+			Ok(_) => Ok({})
+			Err(NotFound) => Err(UnknownSession)
+			Err(EmptyInstruction) => Err(EmptyInstruction)
+			Err(error) => Err(SubmissionFailed(Storage.error_message(error)))
+		}
+		_ = mailbox.send!(receipt)
+		{}
+	}
+	None => match result {
+		Err(error) => {
+			to = match submission.to {
+				Some(id) => id
+				None => App.router_session_id
+			}
+			Stderr.line!("Session ${to}: ${Storage.error_message(error)}")
+		}
+		Ok(_) => {}
 	}
 }
 
@@ -263,22 +302,7 @@ run_tool! = |runtime, { event_id, call }| {
 
 deliver! : Storage, App.Delivery(mailbox) => Try(App.Incoming, Str)
 deliver! = |storage, { via, to, content }| {
-	match via {
-		Chat => {}
-		_ if content.trim().is_empty() => return Err("Expected a nonempty instruction")
-		_ => {}
-	}
 	recorded = match via {
-		Chat => storage.record!(UserReceived({ session_id: to, content }))
-		Direct => {
-			if !Session.is_session_id(to) {
-				return Err("Session not found")
-			}
-			storage.record_pair!(
-				DirectSubmitted({ session_id: App.router_session_id, to, content }),
-				|source| InstructionReceived({ session_id: to, source, content }),
-			)
-		}
 		Summary(from, _) => {
 			report = { session_id: to, worker_id: from, summary: content }
 			id = storage.record!(ReportReceived(report)).map_err(Storage.error_message)?
@@ -286,7 +310,7 @@ deliver! = |storage, { via, to, content }| {
 		}
 		Create(turn, _) | To(turn, _) => {
 			source = storage.turn_input!(App.router_session_id, turn).map_err(Storage.error_message)?
-			instruction = InstructionReceived({ session_id: to, source, content })
+			instruction = InstructionReceived({ session_id: to, source, content, client_message_id: None })
 			match via {
 				Create(_, _) => storage.record_pair!(SessionCreated({ session_id: to, kind: Worker, title: None }), |_| instruction)
 				_ => storage.record!(instruction)

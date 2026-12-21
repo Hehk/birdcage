@@ -7,11 +7,9 @@ App := [].{
 	Incoming : { id : I64, message : Conversation.Message }
 
 	State : { sessions : Dict(Str, AgentSession.State) }
-	Submission : [Route(Str), Direct({ to : Str, content : Str })]
-	Delivery(mailbox) : { to : Str, content : Str, via : [Chat, Direct, Create(I64, mailbox), To(I64, mailbox), Summary(Str, mailbox)] }
+	Delivery(mailbox) : { to : Str, content : Str, via : [Create(I64, mailbox), To(I64, mailbox), Summary(Str, mailbox)] }
 	Opening : { id : I64, conversation : Conversation, follow_up : [None, InitialMetadata(Str)] }
 	Action(mailbox) : [
-		Submit(Submission),
 		SendRequested(Str, AgentSession.Request, AgentSession.Send, mailbox),
 		DeliveryFinished(Delivery(mailbox), Try(Incoming, Str)),
 		Loaded(Str, Opening),
@@ -33,8 +31,6 @@ App := [].{
 
 	update : State, Action(mailbox) -> (State, List(Effect(mailbox)))
 	update = |state, action| match action {
-		Submit(Route(content)) => (state, [Deliver({ to: router_session_id, content, via: Chat })])
-		Submit(Direct({ to, content })) => (state, [Deliver({ to, content, via: Direct })])
 		SendRequested(id, request, send, mailbox) => match state.sessions.get(id) {
 			Ok(session) if AgentSession.can_send(session, request) => {
 				delivery = match send {
@@ -46,17 +42,12 @@ App := [].{
 			}
 			_ => (state, [Send(mailbox, Err("No pending send"))])
 		}
-		DeliveryFinished({ to, via, .. }, Err(detail)) => match via {
-			Chat | Direct => (state, [Report(to, detail)])
+		DeliveryFinished({ via, .. }, Err(detail)) => match via {
 			Create(_, mailbox) | To(_, mailbox) | Summary(_, mailbox) => (state, [Send(mailbox, Err(detail))])
 		}
 		DeliveryFinished({ to, via, .. }, Ok({ id, message })) => {
-			(next, effects) = match state.sessions.get(to) {
-				Err(_) => (state, [Load(to)])
-				Ok(session) => apply(state, to, AgentSession.update(session, Received(message)))
-			}
+			(next, effects) = receive(state, to, message)
 			match via {
-				Chat | Direct => (next, effects)
 				Create(_, mailbox) | To(_, mailbox) => (next, effects.prepend(Send(mailbox, Ok(to))))
 				Summary(_, mailbox) => (next, effects.prepend(Send(mailbox, Ok(id.to_str()))))
 			}
@@ -73,6 +64,12 @@ App := [].{
 			Ok(session) => apply(state, id, AgentSession.update(session, event))
 		}
 		Interrupted(id, detail) => (remove(state, id), [Report(id, detail)])
+	}
+
+	receive : State, Str, Conversation.Message -> (State, List(Effect(mailbox)))
+	receive = |state, to, message| match state.sessions.get(to) {
+		Err(_) => (state, [Load(to)])
+		Ok(session) => apply(state, to, AgentSession.update(session, Received(message)))
 	}
 
 	remove : State, Str -> State
@@ -173,7 +170,7 @@ expect {
 	conversation = Conversation.init([{ role: User, content: "review" }])
 	(opened, jobs) = App.update(delivered, Loaded("w", { id: 2, conversation, follow_up: InitialMetadata("review") }))
 	(interrupted, reports) = App.update(opened, Interrupted("w", "QueueFull"))
-	(_, retry) = App.update(interrupted, DeliveryFinished({ ..delivery, via: Direct }, Ok({ ..message, id: 3 })))
+	(_, retry) = App.receive(interrupted, "w", message.message)
 	match (opened.sessions.get("w"), jobs) {
 		(Ok(worker), [Launch("w", request, Model(input)), GenerateMetadata("w", "review")]) => {
 			receipt == [Send("router tool", Ok("w")), Load("w")] and request == worker.request and input == conversation and
@@ -193,9 +190,7 @@ expect {
 	(opened, finish) = App.update(running, SessionAction("router", ModelReplied(router.request, Ok([Assistant("done", Unspecified)]))))
 	(closed, next) = App.update(opened, SessionAction("router", Committed(BlockAccepted([]))))
 	(stopped, errors) = App.update(opened, Interrupted("router", "disk full"))
-	chat = { to: "router", content: "again", via: Chat }
-	(_, retry) = App.update(stopped, DeliveryFinished(chat, Ok({ id: 8, message: { role: User, content: "again" } })))
-	(_, rejected) = App.update(stopped, DeliveryFinished(chat, Err("busy")))
+	(_, retry) = App.receive(stopped, "router", { role: User, content: "again" })
 	finish == [Commit("router", 7, Accept([Assistant("done", Unspecified)]))] and closed == initial and next == [] and
-		stopped == initial and errors == [Report("router", "disk full")] and retry == [Load("router")] and rejected == [Report("router", "busy")]
+		stopped == initial and errors == [Report("router", "disk full")] and retry == [Load("router")]
 }

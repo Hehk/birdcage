@@ -38,6 +38,23 @@ Queries := [].{
 		}
 	}
 
+	find_submission : { client_message_id : Str } -> Query([One], { event_id : I64, version : I64, data : Str })
+	find_submission = |args| {
+		sql =
+			\\SELECT event_id, version, data FROM events
+			\\WHERE json_extract(data, '\$.kind') IN ('UserReceived', 'DirectSubmitted')
+			\\  AND json_extract(data, '\$.payload.client_message_id') = ?1
+		{
+			sql,
+			params: [Text(args.client_message_id)],
+			mode: One,
+			parse: |row| match row {
+				[Integer(v0), Integer(v1), Text(v2)] => Ok({ event_id: v0, version: v1, data: v2 })
+				_ => Err(DecodeFailed("find_submission"))
+			},
+		}
+	}
+
 	clear_work : () -> Command
 	clear_work = || {
 		sql =

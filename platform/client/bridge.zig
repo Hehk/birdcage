@@ -29,8 +29,8 @@ export fn bc_events_path(after: i64) Bytes {
     return owned(abi.roc_events_path(after));
 }
 
-export fn bc_message_body(message: Bytes, session: Bytes) Bytes {
-    return owned(abi.roc_message_body(message.str(), session.str()));
+export fn bc_message_body(message: Bytes, session: Bytes, client_message_id: Bytes) Bytes {
+    return owned(abi.roc_message_body(message.str(), session.str(), client_message_id.str()));
 }
 
 export fn bc_page(after: i64, json: Bytes) Bytes {
