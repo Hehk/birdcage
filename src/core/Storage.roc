@@ -54,7 +54,7 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 				page = Database.many!(db, Queries.replay_page({ after_id: $after_id, page_size: 256 }))?
 				$more = !page.is_empty()
 				for { event_id, created_at, version, data } in page {
-					apply_event!(db, event_id, created_at, decode_event(event_id, version, data)?, True)?
+					apply_event!(db, event_id, created_at, decode_event(event_id, version, data)?)?
 					$after_id = event_id
 				}
 			}
@@ -125,7 +125,7 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 		},
 	)
 
-	compaction_input! : Storage, Str, I64 => Try({ through_id : I64, summary : Option(Str), events : List(Conversation.Event) }, Error)
+	compaction_input! : Storage, Str, I64 => Try({ through_id : I64, summary : Option(Str), events : List(Conversation.Event), reasoning_omitted : Bool }, Error)
 	compaction_input! = |Storage.{ db, .. }, session, turn| transaction!(
 		db,
 		|| {
@@ -151,11 +151,16 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 			if events.is_empty() {
 				return Err(CompactionUnavailable)
 			}
-			Ok({ through_id: cut.through_id, summary: checkpoint.summary, events })
+			reasoning_omitted = match input {
+				Some(row) => row.reasoning_omitted == 1
+				# No marker means there is no proof that the input fit with reasoning.
+				None => True
+			}
+			Ok({ through_id: cut.through_id, summary: checkpoint.summary, events, reasoning_omitted })
 		},
 	)
 
-	Batch : [Response(Option(I64), List(SessionEvent.Change)), Step(SessionEvent.Change)]
+	Batch : [Response({ input_tokens : Option(I64), reasoning_omitted : Bool }, List(SessionEvent.Change)), Step(SessionEvent.Change)]
 
 	append_events! : Storage, Str, I64, Batch => Try([Appended(List({ id : I64, event : SessionEvent.Event })), AlreadyClosed], Error)
 	append_events! = |Storage.{ db, .. }, session, turn, batch| transaction!(
@@ -167,10 +172,10 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 			}
 			changes = match batch {
 				Step(change) => [change]
-				Response(input_tokens, replies) => {
+				Response({ input_tokens, reasoning_omitted }, replies) => {
 					# The owner discards replies interrupted by a new receipt. Snapshot before appending any output.
 					last = Database.one!(db, Queries.last_visible_input({ session: session }))?
-					_ = append!(db, ModelInputAccepted({ session_id: session, turn_id: turn, through_id: last.event_id, input_tokens }))?
+					_ = append!(db, ModelInputAccepted({ session_id: session, turn_id: turn, through_id: last.event_id, input_tokens, reasoning_omitted }))?
 					replies
 				}
 			}
@@ -319,12 +324,12 @@ append! = |db, event| {
 		_ => {}
 	}
 	{ event_id, created_at } = Database.one!(db, Queries.append_event({ version: SessionEvent.version, data: SessionEvent.encode(event) }))?
-	apply_event!(db, event_id, created_at, event, False)?
+	apply_event!(db, event_id, created_at, event)?
 	Ok(event_id)
 }
 
-apply_event! : Sqlite.Connection, I64, Str, SessionEvent.Event, Bool => Try({}, Storage.Error)
-apply_event! = |db, event_id, stamp, event, replaying| match event {
+apply_event! : Sqlite.Connection, I64, Str, SessionEvent.Event => Try({}, Storage.Error)
+apply_event! = |db, event_id, stamp, event| match event {
 	SessionCreated({ session_id, kind, title }) => {
 		name = match kind {
 			Router => "router"
@@ -360,13 +365,18 @@ apply_event! = |db, event_id, stamp, event, replaying| match event {
 	}
 	TurnSucceeded(p) => finish!(db, p, event_id, "succeeded", "")
 	TurnFailed(p) => finish!(db, p, event_id, "failed", p.detail)
-	ModelInputAccepted({ session_id, turn_id, through_id, input_tokens }) => {
+	ModelInputAccepted({ session_id, turn_id, through_id, input_tokens, reasoning_omitted }) => {
 		state = turn_state!(db, session_id, turn_id)?
 		last = Database.one!(db, Queries.last_visible_input({ session: session_id }))?
 		if state.end_id != None or last.event_id != through_id or (state.tail_id != state.input_id and !completed_batch!(db, session_id, state.tail_id)?) {
 			return Err(InvalidCompactionBoundary(through_id))
 		}
-		Database.execute!(db, Queries.save_model_input({ session: session_id, turn: turn_id, through_id, input_tokens }))
+		omitted = if reasoning_omitted {
+			1.I64
+		} else {
+			0.I64
+		}
+		Database.execute!(db, Queries.save_model_input({ session: session_id, turn: turn_id, through_id, input_tokens, reasoning_omitted: omitted }))
 	}
 	ContextCompacted({ session_id, through_id, summary }) => {
 		_ = Database.one!(db, Queries.require_live_session({ id: session_id }))?
@@ -374,53 +384,27 @@ apply_event! = |db, event_id, stamp, event, replaying| match event {
 			return Err(BlankCompactionSummary)
 		}
 		checkpoint = checkpoint!(db, session_id)?
-		if through_id <= checkpoint.after_id {
-			return Err(InvalidCompactionBoundary(through_id))
-		}
 		input = Database.optional!(db, Queries.model_input({ session: session_id }))?
-		candidate = match input {
-			# Older checkpoints used the whole accepted input, including the last closed turn’s tools.
-			Some(row) if replaying and row.through_id == through_id => Some(accepted_cut(row))
-			_ => compaction_cut!(db, session_id, checkpoint, input)?
-		}
-		(request_turn, keep_receipts) = match candidate {
-			Some(cut) if cut.through_id == through_id => (Some(cut.turn_id), cut.keep_receipts)
-			_ if replaying and input == None and checkpoint.request_turn == None => {
-				# Older writers could cut at a turn end or completed batch without proof of fit.
-				end = Database.optional!(db, Queries.require_turn_end({ session: session_id, through_id }))?
-				if end == None and !completed_batch!(db, session_id, through_id)? {
-					return Err(InvalidCompactionBoundary(through_id))
-				}
-				(None, 1.I64)
-			}
+		cut = match compaction_cut!(db, session_id, checkpoint, input)? {
+			Some(selected) if selected.through_id == through_id => selected
 			_ => return Err(InvalidCompactionBoundary(through_id))
 		}
-		Database.execute!(db, Queries.save_context_checkpoint({ session: session_id, through_id, summary, request_turn, keep_receipts }))?
+		Database.execute!(db, Queries.save_context_checkpoint({ session: session_id, through_id, summary, turn: cut.turn_id, keep_receipts: cut.keep_receipts }))?
 		Database.execute!(db, Queries.forget_model_input({ session: session_id }))
 	}
 }
 
 completed_batch! = |db, session, id| Ok(Database.optional!(db, Queries.completed_tool_batch({ session, through_id: id }))? != None)
 
-accepted_cut = |{ turn_id, input_id, through_id, end_id, .. }| {
-	turn_id,
-	input_id,
-	through_id,
-	keep_receipts: if end_id == None {
-		1.I64
-	} else {
-		0.I64
-	},
-}
-
-compaction_cut! = |db, session, { after_id, request_turn, .. }, input| {
+compaction_cut! = |db, session, { after_id, .. }, input| {
 	fit_through = match input {
 		Some(row) if row.through_id <= after_id => return Ok(None)
-		Some(row) if row.end_id == None and row.saw_tool_results == 1 => return Ok(Some(accepted_cut(row)))
+		Some(row) if row.end_id == None and row.saw_tool_results == 1 => return Ok(Some({ turn_id: row.turn_id, input_id: row.input_id, through_id: row.through_id, keep_receipts: 1.I64 }))
 		Some(row) => row.through_id
-		# A checkpoint with a request turn has already used the available proof of fit.
-		None if request_turn != None => return Ok(None)
-		None => match Database.optional!(db, Queries.legacy_fit_opening({ session: session }))? {
+		# Before migration 0003, only the opening of a confirmed turn is known to have fit.
+		# Use that bound only on the first checkpoint; later cuts need a new accepted input.
+		None if after_id > 0 => return Ok(None)
+		None => match Database.optional!(db, Queries.confirmed_turn_opening({ session: session }))? {
 			Some(row) => row.input_id
 			None => return Ok(None)
 		}
@@ -435,8 +419,8 @@ compaction_cut! = |db, session, { after_id, request_turn, .. }, input| {
 }
 
 checkpoint! = |db, session| match Database.optional!(db, Queries.context_checkpoint({ session: session }))? {
-	Some({ through_id, summary, turn_id, preserve_from, keep_receipts, request_turn }) => Ok({ after_id: through_id, summary: Some(summary), turn_id, preserve_from, keep_receipts, request_turn })
-	None => Ok({ after_id: 0.I64, summary: None, turn_id: None, preserve_from: None, keep_receipts: 0.I64, request_turn: None })
+	Some({ through_id, summary, turn_id, preserve_from, keep_receipts }) => Ok({ after_id: through_id, summary: Some(summary), turn_id: Some(turn_id), preserve_from: Some(preserve_from), keep_receipts })
+	None => Ok({ after_id: 0.I64, summary: None, turn_id: None, preserve_from: None, keep_receipts: 0.I64 })
 }
 
 history! = |db, session, { after_id, preserve_from, keep_receipts, .. }, through_id| {

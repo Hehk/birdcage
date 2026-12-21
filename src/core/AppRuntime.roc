@@ -185,7 +185,7 @@ commit! = |storage, session, turn, write| match write {
 		restored = restore!(storage, session)?
 		Ok(ContextSaved(restored.conversation))
 	}
-	Accept(items, input_tokens) => {
+	Accept({ replies: items, input_tokens, reasoning_omitted }) => {
 		replies = items.map(|item| Reply(item))
 		finished = Conversation.ends_turn(items)
 		changes = if finished {
@@ -193,7 +193,7 @@ commit! = |storage, session, turn, write| match write {
 		} else {
 			replies
 		}
-		match storage.append_events!(session, turn, Response(input_tokens, changes))? {
+		match storage.append_events!(session, turn, Response({ input_tokens, reasoning_omitted }, changes))? {
 			Appended(events) => Ok(BlockAccepted(events.keep_if(is_tool_call).map(|row| row.id)))
 			AlreadyClosed if finished => Ok(BlockAccepted([]))
 			AlreadyClosed => Err(TurnNotFound(turn))
@@ -287,7 +287,7 @@ compact! = |storage, key, session, turn, format| {
 		Err(error) => return Err(Storage.error_message(error))
 	}
 	prior = Conversation.restore(input.summary, 0, input.events)?
-	summary = Compaction.summarize!(key, format(prior.history))?
+	summary = Compaction.summarize!(key, format(prior.history), input.reasoning_omitted)?
 	Ok(Some({ through_id: input.through_id, summary }))
 }
 

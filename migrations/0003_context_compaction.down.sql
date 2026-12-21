@@ -11,4 +11,3 @@ DROP TABLE model_inputs;
 DROP TABLE context_checkpoints;
 DROP INDEX tool_results_by_call;
 DROP INDEX compaction_receipts;
-DROP INDEX turn_ends;

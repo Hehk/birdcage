@@ -13,6 +13,7 @@ Conversation := {
 	# Reasoning is opaque replay data. Only the model provider interprets it.
 	Reply : [Assistant(Str, Phase), ToolCall(ToolCall), Reasoning(Str)]
 	Block : List(Reply)
+	Completion : { replies : Block, input_tokens : [None, Some(I64)], reasoning_omitted : Bool }
 	Event : [Message(Message), Assistant(Str, Phase), Reasoning(Str), Call(I64, ToolCall), ToolResult({ call_event_id : I64, output : Str }), Finished(Try({}, Str))]
 	Item : [Message(Message), Assistant(Str, Phase), Reasoning(Str), Call(ToolCall), ToolResult({ call_id : Str, output : Str }), Failure(Str)]
 

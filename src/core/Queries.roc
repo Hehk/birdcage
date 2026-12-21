@@ -5,64 +5,31 @@ Queries := [].{
 	Command : { sql : Str, params : List(Cell) }
 	Query(mode, row) : { mode : mode, sql : Str, params : List(Cell), parse : List(Cell) -> Try(row, [DecodeFailed(Str)]) }
 
-	context_checkpoint : { session : Str } -> Query([One], { through_id : I64, summary : Str, turn_id : Option(I64), preserve_from : Option(I64), keep_receipts : I64, request_turn : Option(I64) })
+	context_checkpoint : { session : Str } -> Query([One], { through_id : I64, summary : Str, turn_id : I64, preserve_from : I64, keep_receipts : I64 })
 	context_checkpoint = |args| {
 		sql =
-			\\SELECT c.through_id, c.summary, t.turn_id, t.input_id AS preserve_from, c.keep_receipts, c.request_turn
-			\\FROM context_checkpoints AS c
-			\\LEFT JOIN session_messages AS m ON m.event_id = c.through_id AND m.kind = 'tool_result'
-			\\LEFT JOIN turns AS t ON t.turn_id = coalesce(c.request_turn, m.turn_id)
+			\\SELECT c.through_id, c.summary, c.turn_id, t.input_id AS preserve_from, c.keep_receipts
+			\\FROM context_checkpoints AS c JOIN turns AS t ON t.session_id = c.session_id AND t.turn_id = c.turn_id
 			\\WHERE c.session_id = ?1
 		{
 			sql,
 			params: [Text(args.session)],
 			mode: One,
 			parse: |row| match row {
-				[Integer(v0), Text(v1), v2, v3, Integer(v4), v5] => Ok({
-					through_id: v0,
-					summary: v1,
-					turn_id: match v2 {
-						Null => None
-						Integer(x) => Some(x)
-						_ => return Err(DecodeFailed("context_checkpoint.turn_id"))
-					},
-					preserve_from: match v3 {
-						Null => None
-						Integer(x) => Some(x)
-						_ => return Err(DecodeFailed("context_checkpoint.preserve_from"))
-					},
-					keep_receipts: v4,
-					request_turn: match v5 {
-						Null => None
-						Integer(x) => Some(x)
-						_ => return Err(DecodeFailed("context_checkpoint.request_turn"))
-					},
-				})
+				[Integer(v0), Text(v1), Integer(v2), Integer(v3), Integer(v4)] => Ok({ through_id: v0, summary: v1, turn_id: v2, preserve_from: v3, keep_receipts: v4 })
 				_ => Err(DecodeFailed("context_checkpoint"))
 			},
 		}
 	}
 
-	save_context_checkpoint : { session : Str, through_id : I64, summary : Str, request_turn : Option(I64), keep_receipts : I64 } -> Command
+	save_context_checkpoint : { session : Str, through_id : I64, summary : Str, turn : I64, keep_receipts : I64 } -> Command
 	save_context_checkpoint = |args| {
 		sql =
-			\\INSERT INTO context_checkpoints (session_id, through_id, summary, request_turn, keep_receipts)
+			\\INSERT INTO context_checkpoints (session_id, through_id, summary, turn_id, keep_receipts)
 			\\VALUES (?1, ?2, ?3, ?4, ?5)
 			\\ON CONFLICT (session_id) DO UPDATE SET through_id = excluded.through_id, summary = excluded.summary,
-			\\    request_turn = excluded.request_turn, keep_receipts = excluded.keep_receipts
-		{
-			sql,
-			params: [
-				Text(args.session),
-				Integer(args.through_id),
-				Text(args.summary),
-				match args.request_turn {
-					None => Null
-					Some(v) => Integer(v)
-				},
-				Integer(args.keep_receipts),
-			],
-		}
+			\\    turn_id = excluded.turn_id, keep_receipts = excluded.keep_receipts
+		{ sql, params: [Text(args.session), Integer(args.through_id), Text(args.summary), Integer(args.turn), Integer(args.keep_receipts)] }
 	}
 
 	clear_context_checkpoints : () -> Command
@@ -72,10 +39,10 @@ Queries := [].{
 		{ sql, params: [] }
 	}
 
-	model_input : { session : Str } -> Query([One], { turn_id : I64, input_id : I64, end_id : Option(I64), through_id : I64, input_tokens : Option(I64), saw_tool_results : I64 })
+	model_input : { session : Str } -> Query([One], { turn_id : I64, input_id : I64, end_id : Option(I64), through_id : I64, input_tokens : Option(I64), reasoning_omitted : I64, saw_tool_results : I64 })
 	model_input = |args| {
 		sql =
-			\\SELECT i.turn_id, t.input_id, t.end_id, i.through_id, i.input_tokens,
+			\\SELECT i.turn_id, t.input_id, t.end_id, i.through_id, i.input_tokens, i.reasoning_omitted,
 			\\    CAST(EXISTS (
 			\\        SELECT 1 FROM session_messages AS m
 			\\        WHERE m.turn_id = i.turn_id AND m.kind = 'tool_result' AND m.event_id <= i.through_id
@@ -87,7 +54,7 @@ Queries := [].{
 			params: [Text(args.session)],
 			mode: One,
 			parse: |row| match row {
-				[Integer(v0), Integer(v1), v2, Integer(v3), v4, Integer(v5)] => Ok({
+				[Integer(v0), Integer(v1), v2, Integer(v3), v4, Integer(v5), Integer(v6)] => Ok({
 					turn_id: v0,
 					input_id: v1,
 					end_id: match v2 {
@@ -101,7 +68,8 @@ Queries := [].{
 						Integer(x) => Some(x)
 						_ => return Err(DecodeFailed("model_input.input_tokens"))
 					},
-					saw_tool_results: v5,
+					reasoning_omitted: v5,
+					saw_tool_results: v6,
 				})
 				_ => Err(DecodeFailed("model_input"))
 			},
@@ -125,13 +93,13 @@ Queries := [].{
 		}
 	}
 
-	save_model_input : { session : Str, turn : I64, through_id : I64, input_tokens : Option(I64) } -> Command
+	save_model_input : { session : Str, turn : I64, through_id : I64, input_tokens : Option(I64), reasoning_omitted : I64 } -> Command
 	save_model_input = |args| {
 		sql =
-			\\INSERT INTO model_inputs (session_id, turn_id, through_id, input_tokens)
-			\\VALUES (?1, ?2, ?3, ?4)
+			\\INSERT INTO model_inputs (session_id, turn_id, through_id, input_tokens, reasoning_omitted)
+			\\VALUES (?1, ?2, ?3, ?4, ?5)
 			\\ON CONFLICT (session_id) DO UPDATE SET turn_id = excluded.turn_id,
-			\\    through_id = excluded.through_id, input_tokens = excluded.input_tokens
+			\\    through_id = excluded.through_id, input_tokens = excluded.input_tokens, reasoning_omitted = excluded.reasoning_omitted
 		{
 			sql,
 			params: [
@@ -142,6 +110,7 @@ Queries := [].{
 					None => Null
 					Some(v) => Integer(v)
 				},
+				Integer(args.reasoning_omitted),
 			],
 		}
 	}
@@ -203,8 +172,8 @@ Queries := [].{
 		}
 	}
 
-	legacy_fit_opening : { session : Str } -> Query([One], { input_id : I64 })
-	legacy_fit_opening = |args| {
+	confirmed_turn_opening : { session : Str } -> Query([One], { input_id : I64 })
+	confirmed_turn_opening = |args| {
 		sql =
 			\\SELECT t.input_id FROM turns AS t
 			\\JOIN sessions AS s ON s.id = t.session_id AND s.open_turn_id IS NOT NULL
@@ -219,22 +188,7 @@ Queries := [].{
 			mode: One,
 			parse: |row| match row {
 				[Integer(v0)] => Ok({ input_id: v0 })
-				_ => Err(DecodeFailed("legacy_fit_opening"))
-			},
-		}
-	}
-
-	require_turn_end : { session : Str, through_id : I64 } -> Query([One], { turn_id : I64 })
-	require_turn_end = |args| {
-		sql =
-			\\SELECT turn_id FROM turns WHERE session_id = ?1 AND end_id = CAST(?2 AS INTEGER)
-		{
-			sql,
-			params: [Text(args.session), Integer(args.through_id)],
-			mode: One,
-			parse: |row| match row {
-				[Integer(v0)] => Ok({ turn_id: v0 })
-				_ => Err(DecodeFailed("require_turn_end"))
+				_ => Err(DecodeFailed("confirmed_turn_opening"))
 			},
 		}
 	}

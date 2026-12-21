@@ -109,7 +109,7 @@ expect {
 			message = { id: 12, message: { role: User, content: "only the parser" } }
 			(unchanged, failed) = App.update(sending, DeliveryFinished(delivery, Err("queue full")))
 			(delivered, immediate) = App.update(sending, DeliveryFinished(delivery, Ok(message)))
-			reply = SessionAction("w", ModelReplied(request, Ok({ replies: [ToolCall(call)], input_tokens: None })))
+			reply = SessionAction("w", ModelReplied(request, Ok({ replies: [ToolCall(call)], input_tokens: None, reasoning_omitted: False })))
 			(retrying, retry) = App.update(delivered, reply)
 			(late, duplicate) = App.update(retrying, reply)
 
@@ -190,12 +190,13 @@ expect {
 	router = running.sessions.get("router") ?? {
 		crash "missing router"
 	}
-	(opened, finish) = App.update(running, SessionAction("router", ModelReplied(router.request, Ok({ replies: [Assistant("done", Unspecified)], input_tokens: None }))))
+	completion = { replies: [Assistant("done", Unspecified)], input_tokens: None, reasoning_omitted: True }
+	(opened, finish) = App.update(running, SessionAction("router", ModelReplied(router.request, Ok(completion))))
 	(closed, next) = App.update(opened, SessionAction("router", Committed(BlockAccepted([]))))
 	(stopped, errors) = App.update(opened, Interrupted("router", "disk full"))
 	chat = { to: "router", content: "again", via: Chat }
 	(_, retry) = App.update(stopped, DeliveryFinished(chat, Ok({ id: 8, message: { role: User, content: "again" } })))
 	(_, rejected) = App.update(stopped, DeliveryFinished(chat, Err("busy")))
-	finish == [Commit("router", 7, Accept([Assistant("done", Unspecified)], None))] and closed == initial and next == [] and
+	finish == [Commit("router", 7, Accept(completion))] and closed == initial and next == [] and
 		stopped == initial and errors == [Report("router", "disk full")] and retry == [Load("router")] and rejected == [Report("router", "busy")]
 }

@@ -76,7 +76,6 @@ OpenAI := [].{
 	SummaryPart : { type : Str, text : Str }
 	ReasoningItem : { id : Str, encrypted_content : Str, summary : List(SummaryPart) }
 	Response : { output : List(Output) }
-	Completion : { replies : Conversation.Block, input_tokens : [None, Some(I64)] }
 
 	InputItem : {
 		type : Str,
@@ -104,28 +103,39 @@ OpenAI := [].{
 		reasoning ?: { effort : Str },
 	}
 
-	transcript : List(Conversation.Item) -> Try(Str, Error)
-	transcript = |items| Ok(Json.to_str(input_items(items)?))
+	transcript : List(Conversation.Item), Bool -> Try(Str, Error)
+	transcript = |items, reasoning_omitted| {
+		input = input_items(items)?
+		accepted = if reasoning_omitted {
+			omit_reasoning(input)
+		} else {
+			input
+		}
+		Ok(Json.to_str(accepted))
+	}
 
 	request! : Str, RequestOptions(text, tools) => Try(Conversation.Block, Error) where [text.Json.Encodable([]), tools.Json.Encodable([])]
 	request! = |openai_api_key, options| request_with_usage!(openai_api_key, options).map_ok(|completion| completion.replies)
 
-	request_with_usage! : Str, RequestOptions(text, tools) => Try(Completion, Error) where [text.Json.Encodable([]), tools.Json.Encodable([])]
+	request_with_usage! : Str, RequestOptions(text, tools) => Try(Conversation.Completion, Error) where [text.Json.Encodable([]), tools.Json.Encodable([])]
 	request_with_usage! = |openai_api_key, options| {
 		input = input_items(options.input)?
 		send! = |items| Http.send!(build_request(openai_api_key, options, items)).map_err(|error| TransportError(error))
 		response = send!(input)?
-		final = match retry_input(response.status, response.body, input) {
-			Some(retry) => send!(retry)?
-			None => response
+		match retry_input(response.status, response.body, input) {
+			Some(retry) => {
+				final = send!(retry)?
+				completion = decode_with_usage(final.status, final.body)?
+				Ok({ ..completion, reasoning_omitted: True })
+			}
+			None => decode_with_usage(response.status, response.body)
 		}
-		decode_with_usage(final.status, final.body)
 	}
 
 	decode : U16, List(U8) -> Try(Conversation.Block, Error)
 	decode = |status, body| decode_with_usage(status, body).map_ok(|completion| completion.replies)
 
-	decode_with_usage : U16, List(U8) -> Try(Completion, Error)
+	decode_with_usage : U16, List(U8) -> Try(Conversation.Completion, Error)
 	decode_with_usage = |status, body| {
 		json = Str.from_utf8(body).map_err(|_| InvalidUnicode)?
 		if status < 200 or status >= 300 {
@@ -164,7 +174,7 @@ OpenAI := [].{
 		if $replies.is_empty() {
 			Err(MissingContent)
 		} else {
-			Ok({ replies: $replies, input_tokens: reported_input_tokens(json) })
+			Ok({ replies: $replies, input_tokens: reported_input_tokens(json), reasoning_omitted: False })
 		}
 	}
 	error_message : Error -> Str
@@ -217,6 +227,15 @@ reasoning_notice = { type: "message", role: "developer", content: "Birdcage: His
 is_reasoning : OpenAI.InputItem -> Bool
 is_reasoning = |item| item.type == "reasoning"
 
+omit_reasoning : List(OpenAI.InputItem) -> List(OpenAI.InputItem)
+omit_reasoning = |input| input.map(
+	|item| if is_reasoning(item) {
+		reasoning_notice
+	} else {
+		item
+	},
+)
+
 retry_input : U16, List(U8), List(OpenAI.InputItem) -> [None, Some(List(OpenAI.InputItem))]
 retry_input = |status, body, input| {
 	if status != 400 or !input.any(is_reasoning) {
@@ -227,15 +246,7 @@ retry_input = |status, body, input| {
 		Err(_) => return None
 	}
 	if has_error_code(json, "invalid_encrypted_content") {
-		Some(
-			input.map(
-				|item| if is_reasoning(item) {
-					reasoning_notice
-				} else {
-					item
-				},
-			),
-		)
+		Some(omit_reasoning(input))
 	} else {
 		None
 	}
@@ -343,14 +354,14 @@ expect {
 	response =
 		\\{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"done"}]}],
 		\\"usage":{"input_tokens":123,"input_tokens_details":{"cached_tokens":20},"output_tokens":7,"total_tokens":130}}
-	OpenAI.decode_with_usage(200, response.to_utf8()) == Ok({ replies: [Assistant("done", Unspecified)], input_tokens: Some(123) })
+	OpenAI.decode_with_usage(200, response.to_utf8()) == Ok({ replies: [Assistant("done", Unspecified)], input_tokens: Some(123), reasoning_omitted: False })
 }
 
 expect {
 	prefix =
 		\\{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"done"}]}]
 	["", ",\"usage\":null", ",\"usage\":{}", ",\"usage\":{\"input_tokens\":null}"].all(
-		|usage| OpenAI.decode_with_usage(200, "${prefix}${usage}}".to_utf8()) == Ok({ replies: [Assistant("done", Unspecified)], input_tokens: None }),
+		|usage| OpenAI.decode_with_usage(200, "${prefix}${usage}}".to_utf8()) == Ok({ replies: [Assistant("done", Unspecified)], input_tokens: None, reasoning_omitted: False }),
 	)
 }
 

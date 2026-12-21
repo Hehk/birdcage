@@ -21,15 +21,23 @@ run! = || {
 }
 
 test! = |directory| {
-	db = Storage.open!(directory, Latest).map_err(Storage.error_message)?
-	outcome = cases!(db)
-	db.close!().map_err(Storage.error_message)?
-	outcome
+	with_storage!(directory, Latest, |_| Ok({}))?
+	legacy = with_storage!(directory, DownTo(2), legacy_history!)?
+	with_storage!(
+		directory,
+		Latest,
+		|db| {
+			legacy!(db, legacy)?
+			compaction!(db)
+		},
+	)
 }
 
-cases! = |db| {
-	compaction!(db)?
-	legacy!(db)
+with_storage! = |directory, target, action!| {
+	db = Storage.open!(directory, target).map_err(Storage.error_message)?
+	outcome = action!(db)
+	db.close!().map_err(Storage.error_message)?
+	outcome
 }
 
 check = |yes, detail| if yes {
@@ -50,7 +58,7 @@ append! = |db, session, turn, batch| match db.append_events!(session, turn, batc
 	AlreadyClosed => Err("unexpected closed turn")
 }
 
-answer = |content| Response(None, [Reply(Assistant(content, FinalAnswer)), Succeeded])
+answer = |content| Response({ input_tokens: None, reasoning_omitted: False }, [Reply(Assistant(content, FinalAnswer)), Succeeded])
 
 user = |content| Message({ role: User, content })
 
@@ -64,14 +72,18 @@ compaction! = |db| {
 
 	b = open_turn!(db, session_id, "B")?
 	call = { call_id: "b", tool: Repl({ source: "1" }) }
-	call_id = append!(db, session_id, b.id, Response(None, [Reply(ToolCall(call))]))?
+	call_id = append!(db, session_id, b.id, Response({ input_tokens: Some(100), reasoning_omitted: False }, [Reply(ToolCall(call))]))?
 	result_b = append!(db, session_id, b.id, Step(Result(call_id, "tool output B")))?
-	end_b = append!(db, session_id, b.id, answer("answer B"))?
+	end_b = append!(db, session_id, b.id, Response({ input_tokens: Some(200), reasoning_omitted: True }, [Reply(Assistant("answer B", FinalAnswer)), Succeeded]))?
 	c = open_turn!(db, session_id, "C")?
+	check(c.input_tokens == Some(200), "expected the latest accepted token count")?
 
 	first = db.compaction_input!(session_id, c.id).map_err(Storage.error_message)?
 	check(first.through_id == end_a, "C cut: expected A's end (${end_a.to_str()}), got ${first.through_id.to_str()}")?
 	check(first.summary == None and first.events == [user("A"), Assistant("answer A", FinalAnswer), Finished(Ok({}))], "C candidate must contain only A, without its deferred delivery")?
+	check(first.reasoning_omitted, "C candidate must use the latest accepted reasoning flag")?
+	db.rebuild!().map_err(Storage.error_message)?
+	check(db.compaction_input!(session_id, c.id) == Ok(first), "rebuild changed the accepted fallback input")?
 
 	checkpoint = |through_id| ContextCompacted({ session_id, through_id, summary: "summary A" })
 	check(db.record!(checkpoint(result_b)) == Err(InvalidCompactionBoundary(result_b)), "accepted B's tool result as C's cutoff")?
@@ -89,6 +101,7 @@ compaction! = |db| {
 	]
 	saved = db.open_turn!(session_id).map_err(Storage.error_message)?
 	check(saved.id == c.id and saved.summary == Some("summary A") and saved.messages.map(|row| row.item) == preserved.append(user("C")), "checkpoint must retain the delivery, all of B exactly once, and C's opening")?
+	check(saved.input_tokens == None, "checkpoint must consume the accepted input")?
 	db.rebuild!().map_err(Storage.error_message)?
 	replayed = db.open_turn!(session_id).map_err(Storage.error_message)?
 	check(replayed == saved, "rebuild changed the checkpoint projection")?
@@ -96,19 +109,43 @@ compaction! = |db| {
 	_ = append!(db, session_id, c.id, answer("answer C"))?
 	d = open_turn!(db, session_id, "D")?
 	next = db.compaction_input!(session_id, d.id).map_err(Storage.error_message)?
-	check(next == { through_id: end_b, summary: Some("summary A"), events: preserved }, "D candidate must cut at B's end with the prior summary, delivery, and all of B")
+	check(next == { through_id: end_b, summary: Some("summary A"), events: preserved, reasoning_omitted: False }, "D candidate must cut at B's end with the prior summary, delivery, and all of B")
 }
 
-legacy! = |db| {
+legacy_history! = |db| {
 	session_id = "worker"
 	_ = record!(db, SessionCreated({ session_id, kind: Worker, title: None }))?
-	a = open_turn!(db, session_id, "legacy A")?
-	end_a = append!(db, session_id, a.id, Step(Succeeded))?
-	b = open_turn!(db, session_id, "legacy B")?
-	opening = db.compaction_input!(session_id, b.id).map_err(Storage.error_message)?
-	check(opening.through_id == a.input_id and opening.events == [user("legacy A")], "single legacy turn can only give up its opening")?
-	_ = append!(db, session_id, b.id, Step(Succeeded))?
-	c = open_turn!(db, session_id, "legacy C")?
-	candidate = db.compaction_input!(session_id, c.id).map_err(Storage.error_message)?
-	check(candidate == { through_id: end_a, summary: None, events: [user("legacy A"), Finished(Ok({}))] }, "legacy C candidate must cut at A's end without accepted-input markers")
+	opening_id = record!(db, UserReceived({ session_id, content: "legacy A" }))?
+	a = record!(db, TurnStarted({ session_id, input_id: opening_id }))?
+	_ = append!(db, session_id, a, Step(Reply(Assistant("answer A", FinalAnswer))))?
+	end_id = append!(db, session_id, a, Step(Succeeded))?
+	input_id = record!(db, UserReceived({ session_id, content: "legacy B" }))?
+	_ = record!(db, TurnStarted({ session_id, input_id }))?
+	Ok({ opening_id, end_id })
+}
+
+legacy! : Storage, { opening_id : I64, end_id : I64 } => Try({}, Str)
+legacy! = |db, { opening_id, end_id }| {
+	session_id = "worker"
+	b = db.open_turn!(session_id).map_err(Storage.error_message)?
+	opening = { through_id: opening_id, summary: None, events: [user("legacy A")], reasoning_omitted: True }
+	check(db.compaction_input!(session_id, b.id) == Ok(opening), "upgraded session can only cut at A's confirmed opening and must assume omitted reasoning")?
+	db.rebuild!().map_err(Storage.error_message)?
+	check(db.compaction_input!(session_id, b.id) == Ok(opening), "rebuild changed the pre-0003 input or reasoning fallback")?
+	checkpoint = |through_id| ContextCompacted({ session_id, through_id, summary: "legacy summary" })
+	check(db.record!(checkpoint(end_id)) == Err(InvalidCompactionBoundary(end_id)), "the closing event is not a confirmed legacy input")?
+	_ = record!(db, checkpoint(opening_id))?
+	db.rebuild!().map_err(Storage.error_message)?
+	saved = db.open_turn!(session_id).map_err(Storage.error_message)?
+	check(saved.summary == Some("legacy summary") and saved.messages.map(|row| row.item) == [Assistant("answer A", FinalAnswer), Finished(Ok({})), user("legacy B")], "rebuild must replay the legacy checkpoint and keep A's answer")?
+
+	end_b = append!(db, session_id, b.id, Step(Succeeded))?
+	c = open_turn!(db, session_id, "C")?
+	check(db.compaction_input!(session_id, c.id) == Err(CompactionUnavailable), "legacy fallback must not be reused after a checkpoint")?
+	_ = append!(db, session_id, c.id, answer("answer C"))?
+	d = open_turn!(db, session_id, "D")?
+	candidate = { through_id: end_b, summary: Some("legacy summary"), events: [Assistant("answer A", FinalAnswer), Finished(Ok({})), user("legacy B"), Finished(Ok({}))], reasoning_omitted: False }
+	check(db.compaction_input!(session_id, d.id) == Ok(candidate), "a normal accepted input must replace the reasoning fallback")?
+	db.rebuild!().map_err(Storage.error_message)?
+	check(db.compaction_input!(session_id, d.id) == Ok(candidate), "rebuild must preserve the accepted reasoning flag")
 }

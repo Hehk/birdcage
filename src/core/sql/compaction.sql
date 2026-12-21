@@ -1,21 +1,19 @@
 -- name: context_checkpoint :one
-SELECT c.through_id, c.summary, t.turn_id, t.input_id AS preserve_from, c.keep_receipts, c.request_turn
-FROM context_checkpoints AS c
-LEFT JOIN session_messages AS m ON m.event_id = c.through_id AND m.kind = 'tool_result'
-LEFT JOIN turns AS t ON t.turn_id = coalesce(c.request_turn, m.turn_id)
+SELECT c.through_id, c.summary, c.turn_id, t.input_id AS preserve_from, c.keep_receipts
+FROM context_checkpoints AS c JOIN turns AS t ON t.session_id = c.session_id AND t.turn_id = c.turn_id
 WHERE c.session_id = sqlc.arg(session);
 
 -- name: save_context_checkpoint :exec
-INSERT INTO context_checkpoints (session_id, through_id, summary, request_turn, keep_receipts)
-VALUES (sqlc.arg(session), sqlc.arg(through_id), sqlc.arg(summary), sqlc.narg(request_turn), sqlc.arg(keep_receipts))
+INSERT INTO context_checkpoints (session_id, through_id, summary, turn_id, keep_receipts)
+VALUES (sqlc.arg(session), sqlc.arg(through_id), sqlc.arg(summary), sqlc.arg(turn), sqlc.arg(keep_receipts))
 ON CONFLICT (session_id) DO UPDATE SET through_id = excluded.through_id, summary = excluded.summary,
-    request_turn = excluded.request_turn, keep_receipts = excluded.keep_receipts;
+    turn_id = excluded.turn_id, keep_receipts = excluded.keep_receipts;
 
 -- name: clear_context_checkpoints :exec
 DELETE FROM context_checkpoints;
 
 -- name: model_input :one
-SELECT i.turn_id, t.input_id, t.end_id, i.through_id, i.input_tokens,
+SELECT i.turn_id, t.input_id, t.end_id, i.through_id, i.input_tokens, i.reasoning_omitted,
     CAST(EXISTS (
         SELECT 1 FROM session_messages AS m
         WHERE m.turn_id = i.turn_id AND m.kind = 'tool_result' AND m.event_id <= i.through_id
@@ -29,10 +27,10 @@ WHERE session_id = sqlc.arg(session) AND kind <> 'user'
 ORDER BY event_id DESC LIMIT 1;
 
 -- name: save_model_input :exec
-INSERT INTO model_inputs (session_id, turn_id, through_id, input_tokens)
-VALUES (sqlc.arg(session), sqlc.arg(turn), sqlc.arg(through_id), sqlc.narg(input_tokens))
+INSERT INTO model_inputs (session_id, turn_id, through_id, input_tokens, reasoning_omitted)
+VALUES (sqlc.arg(session), sqlc.arg(turn), sqlc.arg(through_id), sqlc.narg(input_tokens), sqlc.arg(reasoning_omitted))
 ON CONFLICT (session_id) DO UPDATE SET turn_id = excluded.turn_id,
-    through_id = excluded.through_id, input_tokens = excluded.input_tokens;
+    through_id = excluded.through_id, input_tokens = excluded.input_tokens, reasoning_omitted = excluded.reasoning_omitted;
 
 -- name: forget_model_input :exec
 DELETE FROM model_inputs WHERE session_id = sqlc.arg(session);
@@ -59,7 +57,7 @@ WHERE t.session_id = sqlc.arg(session) AND t.end_id IS NOT NULL
   )
 LIMIT 1;
 
--- name: legacy_fit_opening :one
+-- name: confirmed_turn_opening :one
 SELECT t.input_id FROM turns AS t
 JOIN sessions AS s ON s.id = t.session_id AND s.open_turn_id IS NOT NULL
 WHERE t.session_id = sqlc.arg(session) AND (t.outcome = 'succeeded' OR EXISTS (
@@ -67,9 +65,6 @@ WHERE t.session_id = sqlc.arg(session) AND (t.outcome = 'succeeded' OR EXISTS (
     WHERE m.turn_id = t.turn_id AND m.kind IN ('assistant', 'reasoning', 'tool_call')
 ))
 ORDER BY t.turn_id DESC LIMIT 1;
-
--- name: require_turn_end :one
-SELECT turn_id FROM turns WHERE session_id = sqlc.arg(session) AND end_id = CAST(sqlc.arg(through_id) AS INTEGER);
 
 -- name: completed_tool_batch :one
 SELECT boundary.event_id AS through_id

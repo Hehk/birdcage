@@ -18,7 +18,7 @@ SessionEvent := [].{
 		ToolReturned({ session_id : Str, turn_id : I64, parent_id : I64, call_event_id : I64, output : Str }),
 		TurnSucceeded({ session_id : Str, turn_id : I64, parent_id : I64, input_id : I64 }),
 		TurnFailed({ session_id : Str, turn_id : I64, parent_id : I64, input_id : I64, detail : Str }),
-		ModelInputAccepted({ session_id : Str, turn_id : I64, through_id : I64, input_tokens : Option(I64) }),
+		ModelInputAccepted({ session_id : Str, turn_id : I64, through_id : I64, input_tokens : Option(I64), reasoning_omitted : Bool }),
 		ContextCompacted({ session_id : Str, through_id : I64, summary : Str }),
 	]
 
@@ -142,8 +142,8 @@ expect {
 		DirectSubmitted({ session_id: "router", to: session_id, content: "hello" }),
 		InstructionReceived({ session_id, source: 9007199254740992, content: "hello" }),
 		TurnStarted({ session_id, input_id: 9007199254740992 }),
-		ModelInputAccepted({ session_id, turn_id, through_id: parent_id, input_tokens: Some(800000) }),
-		ModelInputAccepted({ session_id, turn_id, through_id: parent_id, input_tokens: None }),
+		ModelInputAccepted({ session_id, turn_id, through_id: parent_id, input_tokens: Some(800000), reasoning_omitted: False }),
+		ModelInputAccepted({ session_id, turn_id, through_id: parent_id, input_tokens: None, reasoning_omitted: True }),
 		AssistantMessage({ session_id, turn_id, parent_id, content: "checking", phase: Commentary }),
 		AssistantMessage({ session_id, turn_id, parent_id, content: "done", phase: FinalAnswer }),
 		AssistantMessage({ session_id, turn_id, parent_id, content: "ok", phase: Unspecified }),

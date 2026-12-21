@@ -3,7 +3,7 @@ import Model
 import OpenAI
 
 AgentIO := [].{
-	Response : Try(OpenAI.Completion, [ContextLengthExceeded(Str), ModelError(Str)])
+	Response : Try(Conversation.Completion, [ContextLengthExceeded(Str), ModelError(Str)])
 
 	request! : Str, Str, List(Conversation.Item) => Response
 	request! = |key, tools, input| OpenAI.request_with_usage!(

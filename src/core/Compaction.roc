@@ -3,9 +3,9 @@ import Model
 import OpenAI
 
 Compaction := [].{
-	summarize! : Str, List(Conversation.Item) => Try(Str, Str)
-	summarize! = |key, items| {
-		{ original_bytes, request } = prepare_summary(items)?
+	summarize! : Str, List(Conversation.Item), Bool => Try(Str, Str)
+	summarize! = |key, items, reasoning_omitted| {
+		{ original_bytes, request } = prepare_summary(items, reasoning_omitted)?
 		replies = OpenAI.request!(key, request).map_err(OpenAI.error_message)?
 		shorter_summary(original_bytes, replies)
 	}
@@ -24,9 +24,9 @@ visible_items = |items| items.keep_if(
 	},
 )
 
-prepare_summary : List(Conversation.Item) -> Try({ original_bytes : U64, request : OpenAI.RequestOptions({}, {}) }, Str)
-prepare_summary = |items| {
-	original_bytes = encoded_bytes(items)?
+prepare_summary : List(Conversation.Item), Bool -> Try({ original_bytes : U64, request : OpenAI.RequestOptions({}, {}) }, Str)
+prepare_summary = |items, reasoning_omitted| {
+	original_bytes = encoded_bytes(items, reasoning_omitted)?
 	request = {
 		model: Model.active.id,
 		store: False,
@@ -35,8 +35,8 @@ prepare_summary = |items| {
 	Ok({ original_bytes, request })
 }
 
-encoded_bytes : List(Conversation.Item) -> Try(U64, Str)
-encoded_bytes = |items| OpenAI.transcript(items).map_err(OpenAI.error_message).map_ok(|text| text.to_utf8().len())
+encoded_bytes : List(Conversation.Item), Bool -> Try(U64, Str)
+encoded_bytes = |items, reasoning_omitted| OpenAI.transcript(items, reasoning_omitted).map_err(OpenAI.error_message).map_ok(|text| text.to_utf8().len())
 
 shorter_summary : U64, Conversation.Block -> Try(Str, Str)
 shorter_summary = |original_bytes, replies| {
@@ -54,7 +54,7 @@ shorter_summary = |original_bytes, replies| {
 	if text.is_empty() {
 		return Err("Empty compaction summary")
 	}
-	summary_bytes = encoded_bytes([Conversation.summary_item(text)])?
+	summary_bytes = encoded_bytes([Conversation.summary_item(text)], False)?
 	if summary_bytes >= original_bytes {
 		return Err("Summary would not shorten the model input")
 	}
@@ -67,7 +67,7 @@ expect {
 	output = ToolResult({ call_id: "call_1", output: "result" })
 	answer = Assistant("new work", Commentary)
 	items = [prior, Reasoning("opaque"), call, output, answer]
-	match prepare_summary(items) {
+	match prepare_summary(items, False) {
 		Ok({ request, .. }) => request.input == [Message({ role: Developer, content: instructions }), prior, call, output, answer] and
 			request.store == False and request.?tools == Err(MissingField) and request.?include == Err(MissingField)
 		Err(_) => False
@@ -79,22 +79,29 @@ expect {
 	encrypted = "A".repeat(512)
 	reasoning = Reasoning("{\"id\":\"rs_compaction\",\"encrypted_content\":\"${encrypted}\",\"summary\":[]}")
 	summary = "Continue checking the parser changes, then report which files changed and whether their tests passed."
-	match prepare_summary([reasoning, prompt]) {
-		Ok({ original_bytes, request }) =>
-			request.input == [Message({ role: Developer, content: instructions }), prompt] and
-				shorter_summary(original_bytes, [Assistant(summary, FinalAnswer)]) == Ok(summary)
-		Err(_) => False
+	items = [reasoning, prompt]
+	replies = [Assistant(summary, FinalAnswer)]
+	short = "Check the parser."
+	match (prepare_summary(items, False), prepare_summary(items, True)) {
+		(Ok(encrypted_history), Ok(notices)) => {
+			input = [Message({ role: Developer, content: instructions }), prompt]
+			fits_encrypted = shorter_summary(encrypted_history.original_bytes, replies) == Ok(summary)
+			too_long_for_notices = shorter_summary(notices.original_bytes, replies) == Err("Summary would not shorten the model input")
+			fits_notices = shorter_summary(notices.original_bytes, [Assistant(short, FinalAnswer)]) == Ok(short)
+			encrypted_history.request.input == input and notices.request.input == input and fits_encrypted and too_long_for_notices and fits_notices
+		}
+		_ => False
 	}
 }
 
 expect {
 	turn = [Message({ role: User, content: "Which files changed?" }), Assistant("Only the parser and its tests.", FinalAnswer)]
-	original_bytes = encoded_bytes(turn) ?? 0
+	original_bytes = encoded_bytes(turn, False) ?? 0
 	tool = ToolCall({ call_id: "a", tool: Repl({ source: "1" }) })
 	valid = shorter_summary(original_bytes, [Assistant(" parser only ", Unspecified)]) == Ok("parser only")
 	blank = shorter_summary(original_bytes, [Reasoning("opaque"), Assistant(" ", Unspecified)])
 	unexpected = shorter_summary(original_bytes, [Assistant("summary", Unspecified), tool])
-	same_size = encoded_bytes([Conversation.summary_item("summary")]) ?? 0
+	same_size = encoded_bytes([Conversation.summary_item("summary")], False) ?? 0
 	unchanged = shorter_summary(same_size, [Assistant("summary", FinalAnswer)])
 	larger = shorter_summary(same_size, [Assistant("longer summary", FinalAnswer)])
 	valid and blank.is_err() and unexpected.is_err() and unchanged.is_err() and larger.is_err()
