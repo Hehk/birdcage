@@ -30,6 +30,10 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 		}
 	}
 
+	EventRow : { event_id : I64, created_at : Str, version : I64, data : Str }
+	replay_page! : Storage, I64, I64 => Try(List(EventRow), Error)
+	replay_page! = |Storage.{ db, .. }, after_id, page_size| Database.many!(db, Queries.replay_page({ after_id, page_size }))
+
 	rebuild! : Storage => Try({}, Error)
 	rebuild! = |Storage.{ db, .. }| transaction!(
 		db,
@@ -47,7 +51,7 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 			var $after_id = 0.I64
 			var $more = True
 			while $more {
-				page = Database.many!(db, Queries.replay_page({ after_id: $after_id }))?
+				page = Database.many!(db, Queries.replay_page({ after_id: $after_id, page_size: 256 }))?
 				$more = !page.is_empty()
 				for { event_id, created_at, version, data } in page {
 					apply_event!(db, event_id, created_at, decode_event(event_id, version, data)?, True)?
@@ -239,6 +243,39 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 			Ok({})
 		},
 	)
+
+	repl_program! : Storage, I64 => Try(Option({ bundle : List(U8) }), Error)
+	repl_program! = |Storage.{ db, .. }, call_event_id| Database.optional!(db, Queries.repl_program({ call_event_id: call_event_id }))
+
+	repl_replies! : Storage, I64 => Try(List(Try(Str, Str)), Error)
+	repl_replies! = |Storage.{ db, .. }, call_event_id| {
+		var $replies = []
+		for { step, ok, text } in Database.many!(db, Queries.repl_replies({ call_event_id: call_event_id }))? {
+			if step != $replies.len().to_i64_wrap() {
+				return Err(DecodeFailed("repl_replies.step"))
+			}
+			$replies = $replies.append(
+				if ok == 1 {
+					Ok(text)
+				} else {
+					Err(text)
+				},
+			)
+		}
+		Ok($replies)
+	}
+
+	save_repl_program! : Storage, I64, Str, List(U8) => Try({}, Error)
+	save_repl_program! = |Storage.{ db, .. }, call_event_id, source, bundle| transaction!(db, || Database.execute!(db, Queries.save_repl_program({ call_event_id, source, bundle })))
+
+	append_repl_reply! : Storage, I64, I64, Try(Str, Str), I64 => Try({}, Error)
+	append_repl_reply! = |Storage.{ db, .. }, call_event_id, step, reply, journal_bytes| {
+		(ok, text) = match reply {
+			Ok(value) => (1, value)
+			Err(detail) => (0, detail)
+		}
+		transaction!(db, || Database.execute!(db, Queries.append_repl_reply({ call_event_id, step, ok, text, journal_bytes })))
+	}
 
 	search_sessions! : Storage, Str => Try(List(Candidate), Error)
 	search_sessions! = |Storage.{ db, .. }, query| Database.many!(db, Queries.routing_candidates({ term: query.trim() }))
@@ -484,6 +521,8 @@ initialize! = |db, target| {
 	applied = Migrations.applied!(db)?
 	changes = Migrations.plan(MigrationRegistry.entries, applied, target).map_err(|why| MigrationFailed(why))?
 	Sqlite.enable_wal!(db).map_err(Database.connection_error)?
+	# We want REPL progress and message history to be durable.
+	exec!(db, "PRAGMA synchronous = FULL")?
 	# SQLite REPLACE bypasses delete triggers unless recursive triggers are enabled.
 	exec!(db, "PRAGMA recursive_triggers = ON")?
 	exec!(db, "PRAGMA foreign_keys = ON")?

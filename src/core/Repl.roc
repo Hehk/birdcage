@@ -1,6 +1,5 @@
 import pf.Env
 import pf.File
-import pf.Hash
 import pf.Process
 import pf.Sandbox
 import pf.Wasm
@@ -10,11 +9,10 @@ import "../../platform/repl/worker/main.roc" as worker_main : Str
 import "../../platform/repl/worker/Tools.roc" as worker_tools : Str
 import wire.ToolRequest
 import AgentSession
-import Session
 import Storage
 import Uuid
 
-Repl := { agent : [Worker, Router], paths : Session.Paths, storage : Storage, send : (AgentSession.Send => Try(Str, Str)) }.{
+Repl := { agent : [Worker, Router], workspace : Str, storage : Storage, send : (AgentSession.Send => Try(Str, Str)) }.{
 	Outcome : Try(Str, Str)
 	RunError : [CompilationFailure(Str), RunFailure(Str)]
 	Agent : [Router, Worker]
@@ -39,8 +37,7 @@ Repl := { agent : [Worker, Router], paths : Session.Paths, storage : Storage, se
 
 	dispatch! : Repl, ToolRequest.Request => Try(Str, Str)
 	dispatch! = |runtime, request| {
-		Repl.{ storage, agent, paths, send: send! } = runtime
-		workspace = paths.workspace
+		Repl.{ storage, agent, workspace, send: send! } = runtime
 		match request {
 			Read({ path }) => File.read_beneath!(workspace, path, 16384).map_err(read_error)
 			Write({ path, content }) => {
@@ -93,41 +90,31 @@ Repl := { agent : [Worker, Router], paths : Session.Paths, storage : Storage, se
 		}
 	}
 
-	# Replay a synced outcome; retry an effect if it has no synced outcome.
+	# Replay a committed reply; retry an effect if it has no committed reply.
 	run! : Repl, I64, Str => Try(Outcome, Str)
 	run! = |runtime, event_id, source| {
 		match validate_source(source) {
 			Err(detail) => return Ok(Err(detail))
 			Ok(_) => {}
 		}
-		Repl.{ agent, paths, .. } = runtime
-		hash = Hash.sha256!(source.to_utf8())
-		directory = "${paths.repl}/${event_id.to_str()}-${hash}"
-		File.create_dir_all_synced!(directory).map_err(|e| "Create REPL directory: ${Str.inspect(e)}")?
-		journal = "${directory}/repl.jsonl"
-		artifact = "${directory}/repl.wasm"
-		bundle = match File.read_synced_bytes!(artifact, bundle_limit) {
-			Ok(saved) => saved
-			Err(NotFound) => match pin!(agent, artifact, journal, source) {
-				Ok(bytes) => bytes
-				Err(CompilationFailure(detail)) => return Ok(Err(detail))
-				Err(RunFailure(detail)) => return Err(detail)
-			}
-			Err(error) => return Err("Read Wasm bundle: ${Str.inspect(error)}")
+		{ bundle, replies } = match recover!(runtime, event_id, source) {
+			Ok(recovery) => recovery
+			Err(CompilationFailure(detail)) => return Ok(Err(detail))
+			Err(RunFailure(detail)) => return Err(detail)
 		}
-		recorded = load_journal!(journal)?
 		var $index = 0.U64
+		var $journal_bytes = 0.U64
 		var $step = Wasm.eval!(bundle, { namespace: "birdcage_v1", name: "call_tool" }).map_err(Str.inspect)?
 		while True {
 			match $step {
 				Done(outcome) => {
-					if $index < recorded.len() {
+					if $index < replies.len() {
 						return Err("Guest finished before consuming the journal")
 					}
 					return Ok(outcome)
 				}
 				Next({ request, resume }) => {
-					reply = match resolve!(request, recorded.get($index), journal, runtime) {
+					(reply, total) = match resolve!(runtime, event_id, $index, request, replies, $journal_bytes) {
 						Ok(value) => value
 						Err(detail) => {
 							_ = Wasm.cancel!(resume)
@@ -135,6 +122,7 @@ Repl := { agent : [Worker, Router], paths : Session.Paths, storage : Storage, se
 						}
 					}
 					$index = $index + 1
+					$journal_bytes = total
 					$step = Wasm.resume!(resume, reply).map_err(Str.inspect)?
 				}
 			}
@@ -142,7 +130,7 @@ Repl := { agent : [Worker, Router], paths : Session.Paths, storage : Storage, se
 	}
 }
 
-# Pinned programs can branch on the original tool error strings.
+# Saved programs can branch on the original tool error strings.
 read_error : File.ReadBeneathError -> Str
 read_error = |error| match error {
 	NotFound => "No such file or directory"
@@ -161,45 +149,68 @@ write_error = |error| match error {
 	WriteFailed(detail) => detail
 }
 
-load_journal! = |path| {
-	bytes = match File.read_synced_bytes!(path, journal_limit) {
-		Ok(saved) => saved
-		Err(NotFound) => {
-			_ = append_file!(path, "")?
-			[]
+Recovery : { bundle : List(U8), replies : List(Repl.Outcome) }
+
+recover! : Repl, I64, Str => Try(Recovery, Repl.RunError)
+recover! = |runtime, event_id, source| {
+	Repl.{ agent, storage, .. } = runtime
+	match storage.repl_program!(event_id).map_err(recovery_error)? {
+		Some({ bundle }) => {
+			replies = storage.repl_replies!(event_id).map_err(recovery_error)?
+			return Ok({ bundle, replies })
 		}
-		Err(error) => return Err("Read journal: ${Str.inspect(error)}")
+		None => {}
 	}
-	{ retained, recorded } = recover_history(bytes)?
-	if retained < bytes.len() {
-		_ = File.shrink_synced!(path, retained).map_err(|error| "Trim journal tail: ${Str.inspect(error)}")?
-	}
-	Ok(recorded)
+	bundle = Repl.compile!(agent, source).map_err(
+		|error| match error {
+			CompilationFailure(detail) => CompilationFailure(detail)
+			CompilerUnavailable(detail) => RunFailure(detail)
+		},
+	)?
+	storage.save_repl_program!(event_id, source, bundle).map_err(recovery_error)?
+	Ok({ bundle, replies: [] })
 }
 
-journal_limit : U64
-journal_limit = 8 * 1024 * 1024
+recovery_error = |error| RunFailure(Storage.error_message(error))
 
-bundle_limit : U64
-bundle_limit = 1024 * 1024
-
-pin! : Repl.Agent, Str, Str, Str => Try(List(U8), Repl.RunError)
-pin! = |agent, artifact, journal, source| {
-	match File.read_synced_bytes!(journal, journal_limit) {
-		Err(NotFound) => {
-			bundle = Repl.compile!(agent, source).map_err(
-				|error| match error {
-					CompilationFailure(detail) => CompilationFailure(detail)
-					CompilerUnavailable(detail) => RunFailure(detail)
-				},
-			)?
-			_ = File.create_synced!(artifact, bundle).map_err(|error| RunFailure("Pin Wasm bundle: ${Str.inspect(error)}"))?
-			Ok(bundle)
+resolve! = |runtime, event_id, index, raw, replies, journal_bytes| {
+	(reply, fresh) = match replies.get(index) {
+		Ok(value) => (value, False)
+		Err(_) => {
+			# Don't dispatch if even an empty reply won't fit.
+			_ = charge_reply(journal_bytes, Ok(""))?
+			(runtime.dispatch!(ToolRequest.decode(raw)?), True)
 		}
-		Ok(_) => Err(RunFailure("Journal exists without its Wasm bundle"))
-		Err(error) => Err(RunFailure("Read journal: ${Str.inspect(error)}"))
+	}
+	total = charge_reply(journal_bytes, reply)?
+	if fresh {
+		Repl.{ storage, .. } = runtime
+		storage.append_repl_reply!(event_id, index.to_i64_wrap(), reply, total.to_i64_wrap()).map_err(Storage.error_message)?
+	}
+	Ok((reply, total))
+}
+
+charge_reply : U64, Repl.Outcome -> Try(U64, Str)
+charge_reply = |journal_bytes, reply| {
+	text = match reply {
+		Ok(value) | Err(value) => value
+	}
+	# Charge per row too, so a stream of empty replies cannot grow without bound.
+	total = journal_bytes + text.to_utf8().len() + 32
+	if total > 8 * 1024 * 1024 {
+		Err("REPL journal budget exceeded")
+	} else {
+		Ok(total)
 	}
 }
+
+expect {
+	bytes = charge_reply(8388608 - 71, Ok("雪")) ?? 0
+	bytes == 8388608 - 36 and charge_reply(bytes, Err("🦜")) == Ok(8388608)
+}
+
+expect charge_reply(8388608 - 32, Ok("")) == Ok(8388608)
+expect charge_reply(8388608 - 31, Ok("")).is_err()
 
 io_error = |error| CompilerUnavailable(Str.inspect(error))
 
@@ -238,7 +249,7 @@ build! = |agent, source, dir, deadline| {
 	if link.status != 0 {
 		return Err(CompilerUnavailable("Wasm linker exited ${link.status.to_str()}"))
 	}
-	bytes = match File.read_bytes!("${dir}/guest.wasm", bundle_limit) {
+	bytes = match File.read_bytes!("${dir}/guest.wasm", 1024 * 1024) {
 		Ok(bundle) => bundle
 		Err(FileTooBig) => return Err(CompilationFailure("Compiled bundle too large"))
 		Err(e) => return Err(io_error(e))
@@ -272,79 +283,6 @@ command! = |dir, deadline, argv| {
 	}
 	Ok(result)
 }
-
-append_file! = |path, line| {
-	File.append_synced!(path, line, journal_limit).map_err(|error| "Append journal: ${Str.inspect(error)}")
-}
-
-resolve! = |raw, recorded, path, runtime| match recorded {
-	Ok(saved) => Ok(saved)
-	Err(_) => {
-		request = ToolRequest.decode(raw)?
-		reply = runtime.dispatch!(request)
-		append_file!(path, encode_line(reply))?
-		Ok(reply)
-	}
-}
-
-recover_history : List(U8) -> Try({ retained : U64, recorded : List(Repl.Outcome) }, Str)
-recover_history = |bytes| {
-	var $end = bytes.len()
-	while $end > 0 {
-		if bytes.get($end - 1) == Ok(10) {
-			break
-		}
-		$end = $end - 1
-	}
-	# The partial line may end inside a UTF-8 character.
-	history = Str.from_utf8(bytes.take_first($end)).map_err(|_| "Invalid UTF-8 in journal")?
-	recorded = parse_history(history)?
-	Ok({ retained: $end, recorded })
-}
-
-parse_history : Str -> Try(List(Repl.Outcome), Str)
-parse_history = |history| {
-	if history.is_empty() {
-		return Ok([])
-	}
-	lines = history.split_on("\n")
-	var $index = 0.U64
-	var $outcomes = []
-	while $index + 1 < lines.len() {
-		line = lines.get($index).map_err(|_| "Invalid journal line")?
-		row : Try({ v : U8, ok : Bool, text : Str }, _)
-		row = Json.parse(line)
-		outcome = match row {
-			Ok({ v: 1, ok: True, text }) => Ok(text)
-			Ok({ v: 1, ok: False, text }) => Err(text)
-			_ => return Err("Invalid journal line")
-		}
-		$outcomes = $outcomes.append(outcome)
-		$index = $index + 1
-	}
-	Ok($outcomes)
-}
-
-encode_line : Repl.Outcome -> Str
-encode_line = |outcome| {
-	row : { v : U8, ok : Bool, text : Str }
-	row = match outcome {
-		Ok(text) => { v: 1.U8, ok: True, text }
-		Err(text) => { v: 1.U8, ok: False, text }
-	}
-	"${Json.to_str(row)}\n"
-}
-
-expect parse_history("${encode_line(Ok("a\nb"))}${encode_line(Err("missing"))}") == Ok([Ok("a\nb"), Err("missing")])
-expect recover_history("{}".to_utf8()) == Ok({ retained: 0, recorded: [] })
-expect {
-	prefix = encode_line(Ok("saved")).to_utf8()
-	recover_history(prefix.concat([123, 34, 0xe9])) == Ok({ retained: prefix.len(), recorded: [Ok("saved")] })
-}
-expect recover_history("{}\npartial".to_utf8()) == Err("Invalid journal line")
-expect recover_history([0xe9, 10]) == Err("Invalid UTF-8 in journal")
-expect parse_history("{}\n") == Err("Invalid journal line")
-expect parse_history("${encode_line(Ok("a"))}\n") == Err("Invalid journal line")
 
 candidate_rows : List(Storage.Candidate) -> Str
 candidate_rows = |rows| {

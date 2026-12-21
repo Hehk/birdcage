@@ -262,7 +262,7 @@ perform! = |inbox, storage, key, id, request, job| {
 		Tool(call) => {
 			runtime = Repl.{
 				storage,
-				paths: Session.paths(storage, id),
+				workspace: Session.workspace(storage, id),
 				agent: if router {
 					Router
 				} else {
