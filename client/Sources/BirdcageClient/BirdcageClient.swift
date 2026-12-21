@@ -7,7 +7,8 @@ public struct BirdcageClient: Sendable {
 
     public enum Action: Sendable {
         case sync
-        case send(String, sessionID: String? = nil)
+        /// Supply a UUID to reconcile applied changes and reuse it only to retry the same message and target.
+        case send(String, sessionID: String? = nil, clientMessageID: UUID? = nil)
         case httpResult(id: RequestID, HTTPResult)
         case applyResult(id: RequestID, success: Bool)
     }
@@ -54,47 +55,61 @@ public struct BirdcageClient: Sendable {
         public let eventID: Int64
         public let sessionID: String
         public let value: String
+        /// Correlates with a send. Multiple events may carry the same UUID.
+        public let clientMessageID: UUID?
 
         private enum CodingKeys: String, CodingKey {
             case kind, value
             case eventID = "event_id"
             case sessionID = "session_id"
+            case clientMessageID = "client_message_id"
         }
     }
 
-    private enum Phase: Equatable {
-        case idle, fetching, sending
-        case applying(cursor: Int64, hasMore: Bool)
+    private enum SyncPhase {
+        case fetching(RequestID)
+        case applying(RequestID, cursor: Int64, hasMore: Bool)
     }
 
     /// The last acknowledged cursor, not a pending page's proposed cursor.
     public private(set) var cursor: Int64
-    private var phase: Phase = .idle
+    private var syncPhase: SyncPhase?
+    private var sendID: RequestID?
     private var requestID: RequestID = 0
 
     public init(cursor: Int64 = 0) {
         self.cursor = cursor
     }
 
-    /// Returns nil for a stale or out-of-order result. A busy failure leaves the current operation intact.
+    /// One sync and one send may overlap. Duplicate actions of the same kind fail as busy.
+    /// Returns nil for a stale or out-of-order result.
     public mutating func handle(_ action: Action) -> Effect? {
-        switch (action, phase) {
-        case (.sync, .idle):
+        switch action {
+        case .sync:
+            guard syncPhase == nil else { return .failed(.busy) }
             return fetch()
-        case (.send(let text, let sessionID), .idle):
+        case .send(let text, let sessionID, let clientMessageID):
+            guard sendID == nil else { return .failed(.busy) }
             let body = withBytes(Data(text.utf8)) { text in
-                withBytes(Data((sessionID ?? "").utf8)) { session in owned(bc_message_body(text, session)) }
+                withBytes(Data((sessionID ?? "").utf8)) { session in
+                    withBytes(Data((clientMessageID?.uuidString ?? "").utf8)) { id in
+                        owned(bc_message_body(text, session, id))
+                    }
+                }
             }
             guard !body.isEmpty else { return .failed(.bridgeFailure) }
-            requestID += 1
-            phase = .sending
-            return .post(id: requestID, path: "/message", body: body)
-        case (.sync, _), (.send, _):
-            return .failed(.busy)
-        case (.httpResult(let id, let result), .fetching), (.httpResult(let id, let result), .sending):
-            guard id == requestID else { return nil }
-            let isSend = phase == .sending
-            phase = .idle
+            let id = nextRequestID()
+            sendID = id
+            return .post(id: id, path: "/message", body: body)
+        case .httpResult(let id, let result):
+            let isSend = id == sendID
+            if isSend {
+                sendID = nil
+            } else if case .fetching(id) = syncPhase {
+                syncPhase = nil
+            } else {
+                return nil
+            }
             guard case .response(let status, let body) = result else { return .failed(.transportFailure) }
             guard (200..<300).contains(status) else { return .failed(.httpStatus(status)) }
             if isSend { return .sent }
@@ -104,25 +119,28 @@ public struct BirdcageClient: Sendable {
                 return .failed(.invalidPage)
             }
             guard page.cursor != cursor else { return .synced(cursor: cursor) }
-            phase = .applying(cursor: page.cursor, hasMore: page.hasMore)
+            syncPhase = .applying(id, cursor: page.cursor, hasMore: page.hasMore)
             return .apply(id: id, page: page)
-        case (.applyResult(let id, let success), .applying(let proposed, let hasMore)):
-            guard id == requestID else { return nil }
-            phase = .idle
+        case .applyResult(let id, let success):
+            guard case .applying(id, let proposed, let hasMore) = syncPhase else { return nil }
+            syncPhase = nil
             guard success else { return .failed(.applyFailure) }
             cursor = proposed
             return hasMore ? fetch() : .synced(cursor: cursor)
-        default:
-            return nil
         }
+    }
+
+    private mutating func nextRequestID() -> RequestID {
+        requestID += 1
+        return requestID
     }
 
     private mutating func fetch() -> Effect {
         let path = String(decoding: owned(bc_events_path(cursor)), as: UTF8.self)
         guard path.hasPrefix("/") else { return .failed(.bridgeFailure) }
-        requestID += 1
-        phase = .fetching
-        return .get(id: requestID, path: path)
+        let id = nextRequestID()
+        syncPhase = .fetching(id)
+        return .get(id: id, path: path)
     }
 }
 

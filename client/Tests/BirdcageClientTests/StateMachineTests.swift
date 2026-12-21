@@ -18,8 +18,9 @@ import Testing
         #expect(batch.changes.map(\.eventID) == [large, large + 1])
         #expect(batch.changes.map(\.sessionID) == ["router", "router"])
         #expect(batch.changes.map(\.value) == ["Inbox", "Hi 💬\n"])
+        #expect(batch.changes.allSatisfy { $0.clientMessageID == nil })
         #expect(client.cursor == large - 1)
-        #expect(client.handle(.send("busy")) == .failed(.busy))
+        #expect(client.handle(.sync) == .failed(.busy))
         #expect(client.handle(response) == nil)
 
         let next = try get(client.handle(.applyResult(id: first.id, success: true)))
@@ -79,7 +80,6 @@ import Testing
         #expect(first.path == "/message")
         #expect(first.body == ["message": text])
         #expect(client.handle(.send("busy")) == .failed(.busy))
-        #expect(client.handle(.sync) == .failed(.busy))
         #expect(client.handle(.httpResult(id: first.id, .response(status: 204))) == .sent)
 
         let direct = try post(client.handle(.send(text, sessionID: "worker\\id")))
@@ -93,6 +93,82 @@ import Testing
         #expect(client.handle(.httpResult(id: lost.id, .response(status: 200))) == nil)
         #expect(client.cursor == 7)
         #expect(try get(client.handle(.sync)).path == "/events?after=7")
+    }
+
+    @Test func syncReconcilesRoutedMessageBeforePostCompletes() throws {
+        var client = Client()
+        let fetch = try get(client.handle(.sync))
+        let send = try post(client.handle(.send("hello", clientMessageID: messageID)))
+        #expect(send.body == ["message": "hello", "client_message_id": wireMessageID])
+        #expect(fetch.id != send.id)
+        #expect(client.handle(.sync) == .failed(.busy))
+        #expect(client.handle(.send("busy")) == .failed(.busy))
+
+        let routed = event(4, "UserReceived", #"{"session_id":"router","content":"hello","client_message_id":"\#(wireMessageID)"}"#)
+        let batch = try apply(client.handle(reply(fetch.id, page([routed], more: true))), id: fetch.id)
+        #expect(batch.changes.map(\.kind) == [.user])
+        #expect(batch.changes.map(\.eventID) == [4])
+        #expect(batch.changes.map(\.clientMessageID) == [messageID])
+        #expect(client.handle(.applyResult(id: send.id, success: true)) == nil)
+        #expect(client.cursor == 0)
+        let next = try get(client.handle(.applyResult(id: fetch.id, success: true)))
+        #expect(next.path == "/events?after=4")
+        #expect(next.id != send.id)
+        #expect(client.handle(reply(fetch.id, page([]))) == nil)
+        #expect(client.handle(.httpResult(id: next.id, .failure)) == .failed(.transportFailure))
+        #expect(client.handle(.send("busy")) == .failed(.busy))
+        #expect(client.handle(.httpResult(id: send.id, .response(status: 204))) == .sent)
+        #expect(client.cursor == 4)
+    }
+
+    @Test func postCompletesBeforeSyncReconcilesBothDirectEvents() throws {
+        var client = Client()
+        let send = try post(client.handle(.send("continue", sessionID: "worker", clientMessageID: messageID)))
+        #expect(send.body == ["message": "continue", "session_id": "worker", "client_message_id": wireMessageID])
+        let fetch = try get(client.handle(.sync))
+        #expect(client.handle(.httpResult(id: send.id, .response(status: 204))) == .sent)
+        #expect(client.handle(.httpResult(id: send.id, .failure)) == nil)
+        #expect(client.cursor == 0)
+
+        let legacy = event(7, "UserReceived", #"{"session_id":"router","content":"old message"}"#)
+        let direct = event(8, "DirectSubmitted", #"{"session_id":"router","to":"worker","content":"continue","client_message_id":"\#(wireMessageID)"}"#)
+        let instruction = event(9, "InstructionReceived", #"{"session_id":"worker","source":8,"content":"continue","client_message_id":"\#(wireMessageID)"}"#)
+        let batch = try apply(client.handle(reply(fetch.id, page([legacy, direct, instruction]))), id: fetch.id)
+        #expect(batch.changes.map(\.kind) == [.user, .user, .instruction])
+        #expect(batch.changes.map(\.sessionID) == ["router", "router", "worker"])
+        #expect(batch.changes.map(\.eventID) == [7, 8, 9])
+        #expect(batch.changes.map(\.clientMessageID) == [nil, messageID, messageID])
+        #expect(client.handle(.applyResult(id: fetch.id, success: true)) == .synced(cursor: 9))
+    }
+
+    @Test func transportFailureStillAllowsReconciliationAndAnExactExplicitRetry() throws {
+        var client = Client()
+        let action = Client.Action.send("uncertain \"delivery\"\n💬", clientMessageID: messageID)
+        let first = try post(client.handle(action))
+        let fetch = try get(client.handle(.sync))
+        #expect(client.handle(.httpResult(id: first.id, .failure)) == .failed(.transportFailure))
+
+        let routed = event(2, "UserReceived", #"{"session_id":"router","content":"uncertain \"delivery\"\n💬","client_message_id":"\#(wireMessageID)"}"#)
+        let batch = try apply(client.handle(reply(fetch.id, page([routed]))), id: fetch.id)
+        #expect(batch.changes.map(\.clientMessageID) == [messageID])
+        #expect(batch.changes.map(\.value) == ["uncertain \"delivery\"\n💬"])
+
+        let retry = try post(client.handle(action))
+        #expect(retry.id != first.id)
+        #expect(retry.path == first.path)
+        #expect(retry.bytes == first.bytes)
+        #expect(client.handle(.httpResult(id: first.id, .response(status: 204))) == nil)
+        #expect(client.handle(.httpResult(id: retry.id, .response(status: 204))) == .sent)
+        #expect(client.handle(.applyResult(id: fetch.id, success: true)) == .synced(cursor: 2))
+    }
+
+    @Test func conflictIsReportedWithoutRetryingOrAffectingSync() throws {
+        var client = Client()
+        let fetch = try get(client.handle(.sync))
+        let send = try post(client.handle(.send("conflict", clientMessageID: messageID)))
+        #expect(client.handle(.httpResult(id: send.id, .response(status: 409))) == .failed(.httpStatus(409)))
+        #expect(client.handle(reply(fetch.id, page([]))) == .synced(cursor: 0))
+        _ = try post(client.handle(.send("another message")))
     }
 
     @Test func copiesAdvanceIndependentlyWithDeterministicIDs() throws {
@@ -111,6 +187,8 @@ import Testing
 
 private typealias Client = BirdcageClient
 private struct UnexpectedEffect: Error { let effect: Client.Effect? }
+private let wireMessageID = "01234567-89ab-4cde-8f01-23456789abcd"
+private let messageID = UUID(uuidString: wireMessageID)!
 
 private func get(_ effect: Client.Effect?) throws -> (id: Client.RequestID, path: String) {
     guard case .get(let id, let path) = effect else { throw UnexpectedEffect(effect: effect) }
@@ -122,9 +200,9 @@ private func apply(_ effect: Client.Effect?, id: Client.RequestID) throws -> Cli
     return page
 }
 
-private func post(_ effect: Client.Effect?) throws -> (id: Client.RequestID, path: String, body: [String: String]) {
-    guard case .post(let id, let path, let body) = effect else { throw UnexpectedEffect(effect: effect) }
-    return (id, path, try JSONDecoder().decode([String: String].self, from: body))
+private func post(_ effect: Client.Effect?) throws -> (id: Client.RequestID, path: String, body: [String: String], bytes: Data) {
+    guard case .post(let id, let path, let bytes) = effect else { throw UnexpectedEffect(effect: effect) }
+    return (id, path, try JSONDecoder().decode([String: String].self, from: bytes), bytes)
 }
 
 private func reply(_ id: Client.RequestID, _ body: String) -> Client.Action {
