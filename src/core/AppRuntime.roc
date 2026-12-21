@@ -4,11 +4,11 @@ import pf.Stderr
 import AgentIO
 import AgentSession
 import App
-import Conversation
+import events.Conversation
 import Repl
 import RouterAgent
 import Session
-import SessionEvent
+import events.SessionEvent
 import Storage
 import WorkerAgent
 

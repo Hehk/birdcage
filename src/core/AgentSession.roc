@@ -1,4 +1,4 @@
-import Conversation
+import events.Conversation
 
 AgentSession := [].{
 	Request : { turn : I64, sequence : U64 }

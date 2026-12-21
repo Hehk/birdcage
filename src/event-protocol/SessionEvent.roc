@@ -1,6 +1,7 @@
 import Conversation
 
 SessionEvent := [].{
+	Encoded(cursor, encoding) : JsonValue(cursor, encoding)
 	Option(a) : [None, Some(a)]
 	Event : [
 		SessionCreated({ session_id : Str, kind : [Router, Worker], title : Option(Str) }),
@@ -55,18 +56,31 @@ SessionEvent := [].{
 	}
 
 	decode : I64, Str -> Try(Event, [Malformed, UnsupportedVersion(I64)])
-	decode = |stored_version, data| match stored_version {
-		1 => decode_v1(data)
-		_ => Err(UnsupportedVersion(stored_version))
+	decode = |stored_version, data| {
+		check_version(stored_version)?
+		fields = Json.parse(data).map_err(|_| Malformed)?
+		decode_fields(fields)
+	}
+
+	decode_nested : I64, Encoded(_, _) -> Try(Event, [Malformed, UnsupportedVersion(I64)])
+	decode_nested = |stored_version, encoded| {
+		check_version(stored_version)?
+		decode_fields(read(encoded)?)
 	}
 
 	report_text : { session_id : Str, worker_id : Str, summary : Str } -> Str
 	report_text = |{ worker_id, summary, .. }| Json.to_str({ session_id: worker_id, summary })
 }
 
+check_version = |stored_version| if stored_version == SessionEvent.version {
+	Ok({})
+} else {
+	Err(UnsupportedVersion(stored_version))
+}
+
 envelope = |kind, payload| Json.to_str({ kind, payload })
 
-# Keep a cursor for each field so kind can follow payload without decoding it twice.
+# Keep the original cursor so decoding never round-trips numbers through a generic JSON value.
 JsonValue(cursor, encoding) := { cursor : cursor, encoding : encoding }.{
 	parser_for = |encoding| |cursor| {
 		skipped : Try(_, [InvalidJson(Str)])
@@ -75,10 +89,8 @@ JsonValue(cursor, encoding) := { cursor : cursor, encoding : encoding }.{
 	}
 }
 
-decode_v1 = |data| {
-	parsed : Try(Dict(Str, JsonValue(_, _)), _)
-	parsed = Json.parse(data)
-	fields = parsed.map_err(|_| Malformed)?
+decode_fields : Dict(Str, JsonValue(_, _)) -> Try(SessionEvent.Event, [Malformed])
+decode_fields = |fields| {
 	if fields.len() != 2 {
 		return Err(Malformed)
 	}

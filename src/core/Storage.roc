@@ -1,10 +1,10 @@
 import pf.Sqlite
-import Conversation
+import events.Conversation
 import Database
 import Queries
 import Migrations
 import MigrationRegistry
-import SessionEvent
+import events.SessionEvent
 
 Storage := { db : Sqlite.Connection, directory : Str }.{
 	sessions_directory : Storage -> Str

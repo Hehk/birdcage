@@ -1,5 +1,5 @@
 import AgentSession
-import Conversation
+import events.Conversation
 
 App := [].{
 	router_session_id : Str
