@@ -217,14 +217,13 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 	save_repl_program! : Storage, I64, Str, List(U8) => Try({}, Error)
 	save_repl_program! = |Storage.{ db, .. }, call_event_id, source, bundle| transaction!(db, || Database.execute!(db, Queries.save_repl_program({ call_event_id, source, bundle })))
 
-	append_repl_reply! : Storage, I64, I64, Try(Str, Str) => Try({}, Error)
-	append_repl_reply! = |Storage.{ db, .. }, call_event_id, step, reply| {
+	append_repl_reply! : Storage, I64, I64, Try(Str, Str), I64 => Try({}, Error)
+	append_repl_reply! = |Storage.{ db, .. }, call_event_id, step, reply, journal_bytes| {
 		(ok, text) = match reply {
 			Ok(value) => (1, value)
 			Err(detail) => (0, detail)
 		}
-		reply_bytes = text.to_utf8().len().to_i64_wrap() + 32
-		transaction!(db, || Database.execute!(db, Queries.append_repl_reply({ call_event_id, step, ok, text, reply_bytes })))
+		transaction!(db, || Database.execute!(db, Queries.append_repl_reply({ call_event_id, step, ok, text, journal_bytes })))
 	}
 
 	search_sessions! : Storage, Str => Try(List(Candidate), Error)
@@ -383,6 +382,7 @@ initialize! = |db, target| {
 	applied = Migrations.applied!(db)?
 	changes = Migrations.plan(MigrationRegistry.entries, applied, target).map_err(|why| MigrationFailed(why))?
 	Sqlite.enable_wal!(db).map_err(Database.connection_error)?
+	# On this shared connection, WAL commits must survive power loss before Wasm resumes.
 	exec!(db, "PRAGMA synchronous = FULL")?
 	# SQLite REPLACE bypasses delete triggers unless recursive triggers are enabled.
 	exec!(db, "PRAGMA recursive_triggers = ON")?

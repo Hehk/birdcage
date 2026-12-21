@@ -2,10 +2,12 @@ CREATE TEMP TABLE upgrade_guard (
     pending INTEGER CONSTRAINT "Unresolved tool calls on open turns: finish prior work with the previous version or start with a fresh state directory" CHECK (pending = 0)
 ) STRICT;
 
+-- Refuse live legacy calls rather than risk repeating effects without their replies.
 INSERT INTO upgrade_guard SELECT EXISTS (
-    SELECT 1 FROM turns
-    JOIN session_messages AS call ON call.turn_id = turns.turn_id
-    WHERE turns.end_id IS NULL AND call.kind = 'tool_call'
+    SELECT 1 FROM sessions AS s
+    JOIN turns AS t ON t.session_id = s.id AND t.turn_id = s.open_turn_id AND t.input_id = s.pending_input_id
+    JOIN session_messages AS call ON call.turn_id = t.turn_id
+    WHERE s.deleted_at IS NULL AND t.end_id IS NULL AND call.kind = 'tool_call'
       AND NOT EXISTS (
           SELECT 1 FROM session_messages AS result
           WHERE result.turn_id = call.turn_id AND result.call_event_id = call.event_id

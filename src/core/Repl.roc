@@ -103,6 +103,7 @@ Repl := { agent : [Worker, Router], workspace : Str, storage : Storage, send : (
 			Err(RunFailure(detail)) => return Err(detail)
 		}
 		var $index = 0.U64
+		var $journal_bytes = 0.U64
 		var $step = Wasm.eval!(bundle, { namespace: "birdcage_v1", name: "call_tool" }).map_err(Str.inspect)?
 		while True {
 			match $step {
@@ -113,7 +114,7 @@ Repl := { agent : [Worker, Router], workspace : Str, storage : Storage, send : (
 					return Ok(outcome)
 				}
 				Next({ request, resume }) => {
-					reply = match resolve!(runtime, event_id, $index, request, replies) {
+					(reply, total) = match resolve!(runtime, event_id, $index, request, replies, $journal_bytes) {
 						Ok(value) => value
 						Err(detail) => {
 							_ = Wasm.cancel!(resume)
@@ -121,6 +122,7 @@ Repl := { agent : [Worker, Router], workspace : Str, storage : Storage, send : (
 						}
 					}
 					$index = $index + 1
+					$journal_bytes = total
 					$step = Wasm.resume!(resume, reply).map_err(Str.inspect)?
 				}
 			}
@@ -171,16 +173,44 @@ recover! = |runtime, event_id, source| {
 
 recovery_error = |error| RunFailure(Storage.error_message(error))
 
-resolve! = |runtime, event_id, index, raw, replies| match replies.get(index) {
-	Ok(saved) => Ok(saved)
-	Err(_) => {
+resolve! = |runtime, event_id, index, raw, replies, journal_bytes| {
+	(reply, fresh) = match replies.get(index) {
+		Ok(value) => (value, False)
+		Err(_) => {
+			# Don't dispatch if even an empty reply won't fit.
+			_ = charge_reply(journal_bytes, Ok(""))?
+			(runtime.dispatch!(ToolRequest.decode(raw)?), True)
+		}
+	}
+	total = charge_reply(journal_bytes, reply)?
+	if fresh {
 		Repl.{ storage, .. } = runtime
-		request = ToolRequest.decode(raw)?
-		reply = runtime.dispatch!(request)
-		storage.append_repl_reply!(event_id, index.to_i64_wrap(), reply).map_err(Storage.error_message)?
-		Ok(reply)
+		storage.append_repl_reply!(event_id, index.to_i64_wrap(), reply, total.to_i64_wrap()).map_err(Storage.error_message)?
+	}
+	Ok((reply, total))
+}
+
+charge_reply : U64, Repl.Outcome -> Try(U64, Str)
+charge_reply = |journal_bytes, reply| {
+	text = match reply {
+		Ok(value) | Err(value) => value
+	}
+	# Charge per row too, so a stream of empty replies cannot grow without bound.
+	total = journal_bytes + text.to_utf8().len() + 32
+	if total > 8 * 1024 * 1024 {
+		Err("REPL journal budget exceeded")
+	} else {
+		Ok(total)
 	}
 }
+
+expect {
+	bytes = charge_reply(8388608 - 71, Ok("雪")) ?? 0
+	bytes == 8388608 - 36 and charge_reply(bytes, Err("🦜")) == Ok(8388608)
+}
+
+expect charge_reply(8388608 - 32, Ok("")) == Ok(8388608)
+expect charge_reply(8388608 - 31, Ok("")).is_err()
 
 io_error = |error| CompilerUnavailable(Str.inspect(error))
 

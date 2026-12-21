@@ -10,8 +10,4 @@ SELECT step, ok, text FROM repl_replies WHERE call_event_id = sqlc.arg(call_even
 
 -- name: append_repl_reply :exec
 INSERT INTO repl_replies (call_event_id, step, ok, text, journal_bytes)
-VALUES (sqlc.arg(call_event_id), sqlc.arg(step), sqlc.arg(ok), sqlc.arg(text),
-    CAST(sqlc.arg(reply_bytes) AS INTEGER) + CASE WHEN sqlc.arg(step) = 0 THEN 0 ELSE (
-        SELECT journal_bytes FROM repl_replies
-        WHERE call_event_id = sqlc.arg(call_event_id) AND step = sqlc.arg(step) - 1
-    ) END);
+VALUES (sqlc.arg(call_event_id), sqlc.arg(step), sqlc.arg(ok), sqlc.arg(text), sqlc.arg(journal_bytes));
