@@ -125,7 +125,7 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 		},
 	)
 
-	compaction_input! : Storage, Str, I64 => Try({ through_id : I64, summary : Option(Str), events : List(Conversation.Event), reasoning_omitted : Bool }, Error)
+	compaction_input! : Storage, Str, I64 => Try({ through_id : I64, summary : Option(Str), events : List(Conversation.Event), reasoning_omitted : Option(Bool) }, Error)
 	compaction_input! = |Storage.{ db, .. }, session, turn| transaction!(
 		db,
 		|| {
@@ -152,9 +152,8 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 				return Err(CompactionUnavailable)
 			}
 			reasoning_omitted = match input {
-				Some(row) => row.reasoning_omitted == 1
-				# No marker means there is no proof that the input fit with reasoning.
-				None => True
+				Some(row) => Some(row.reasoning_omitted == 1)
+				None => None
 			}
 			Ok({ through_id: cut.through_id, summary: checkpoint.summary, events, reasoning_omitted })
 		},

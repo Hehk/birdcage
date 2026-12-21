@@ -81,7 +81,7 @@ compaction! = |db| {
 	first = db.compaction_input!(session_id, c.id).map_err(Storage.error_message)?
 	check(first.through_id == end_a, "C cut: expected A's end (${end_a.to_str()}), got ${first.through_id.to_str()}")?
 	check(first.summary == None and first.events == [user("A"), Assistant("answer A", FinalAnswer), Finished(Ok({}))], "C candidate must contain only A, without its deferred delivery")?
-	check(first.reasoning_omitted, "C candidate must use the latest accepted reasoning flag")?
+	check(first.reasoning_omitted == Some(True), "C candidate must use the latest accepted reasoning flag")?
 	db.rebuild!().map_err(Storage.error_message)?
 	check(db.compaction_input!(session_id, c.id) == Ok(first), "rebuild changed the accepted fallback input")?
 
@@ -109,7 +109,7 @@ compaction! = |db| {
 	_ = append!(db, session_id, c.id, answer("answer C"))?
 	d = open_turn!(db, session_id, "D")?
 	next = db.compaction_input!(session_id, d.id).map_err(Storage.error_message)?
-	check(next == { through_id: end_b, summary: Some("summary A"), events: preserved, reasoning_omitted: False }, "D candidate must cut at B's end with the prior summary, delivery, and all of B")
+	check(next == { through_id: end_b, summary: Some("summary A"), events: preserved, reasoning_omitted: Some(False) }, "D candidate must cut at B's end with the prior summary, delivery, and all of B")
 }
 
 legacy_history! = |db| {
@@ -128,10 +128,10 @@ legacy! : Storage, { opening_id : I64, end_id : I64 } => Try({}, Str)
 legacy! = |db, { opening_id, end_id }| {
 	session_id = "worker"
 	b = db.open_turn!(session_id).map_err(Storage.error_message)?
-	opening = { through_id: opening_id, summary: None, events: [user("legacy A")], reasoning_omitted: True }
-	check(db.compaction_input!(session_id, b.id) == Ok(opening), "upgraded session can only cut at A's confirmed opening and must assume omitted reasoning")?
+	opening = { through_id: opening_id, summary: None, events: [user("legacy A")], reasoning_omitted: None }
+	check(db.compaction_input!(session_id, b.id) == Ok(opening), "upgraded session must cut at A's confirmed opening with an unknown reasoning flag")?
 	db.rebuild!().map_err(Storage.error_message)?
-	check(db.compaction_input!(session_id, b.id) == Ok(opening), "rebuild changed the pre-0003 input or reasoning fallback")?
+	check(db.compaction_input!(session_id, b.id) == Ok(opening), "rebuild changed the pre-0003 input")?
 	checkpoint = |through_id| ContextCompacted({ session_id, through_id, summary: "legacy summary" })
 	check(db.record!(checkpoint(end_id)) == Err(InvalidCompactionBoundary(end_id)), "the closing event is not a confirmed legacy input")?
 	_ = record!(db, checkpoint(opening_id))?
@@ -144,8 +144,8 @@ legacy! = |db, { opening_id, end_id }| {
 	check(db.compaction_input!(session_id, c.id) == Err(CompactionUnavailable), "legacy fallback must not be reused after a checkpoint")?
 	_ = append!(db, session_id, c.id, answer("answer C"))?
 	d = open_turn!(db, session_id, "D")?
-	candidate = { through_id: end_b, summary: Some("legacy summary"), events: [Assistant("answer A", FinalAnswer), Finished(Ok({})), user("legacy B"), Finished(Ok({}))], reasoning_omitted: False }
-	check(db.compaction_input!(session_id, d.id) == Ok(candidate), "a normal accepted input must replace the reasoning fallback")?
+	candidate = { through_id: end_b, summary: Some("legacy summary"), events: [Assistant("answer A", FinalAnswer), Finished(Ok({})), user("legacy B"), Finished(Ok({}))], reasoning_omitted: Some(False) }
+	check(db.compaction_input!(session_id, d.id) == Ok(candidate), "a normal accepted input must supply its reasoning flag")?
 	db.rebuild!().map_err(Storage.error_message)?
 	check(db.compaction_input!(session_id, d.id) == Ok(candidate), "rebuild must preserve the accepted reasoning flag")
 }

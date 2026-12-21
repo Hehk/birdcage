@@ -1,9 +1,10 @@
+import AgentSession
 import Conversation
 import Model
 import OpenAI
 
 AgentIO := [].{
-	Response : Try(Conversation.Completion, [ContextLengthExceeded(Str), ModelError(Str)])
+	Response : AgentSession.Response
 
 	request! : Str, Str, List(Conversation.Item) => Response
 	request! = |key, tools, input| OpenAI.request_with_usage!(
@@ -20,9 +21,9 @@ AgentIO := [].{
 	).map_err(model_error)
 }
 
-model_error : OpenAI.Error -> [ContextLengthExceeded(Str), ModelError(Str)]
+model_error : OpenAI.Error -> AgentSession.ModelFailure
 model_error = |error| match error {
-	ContextLengthExceeded(detail) => ContextLengthExceeded(detail)
+	ContextLengthExceeded(detail, reasoning_omitted) => ContextLengthExceeded(detail, reasoning_omitted)
 	_ => ModelError(OpenAI.error_message(error))
 }
 
@@ -37,7 +38,7 @@ repl_tool = |api| {
 	parameters: { type: "object", properties: { source: { type: "string" } }, required: ["source"], additionalProperties: False },
 }
 
-expect model_error(ContextLengthExceeded("request too large")) == ContextLengthExceeded("request too large")
+expect [False, True].all(|omitted| model_error(ContextLengthExceeded("request too large", omitted)) == ContextLengthExceeded("request too large", omitted))
 expect model_error(HttpError(400, "unrelated bad request")) == ModelError("OpenAI HTTP 400: unrelated bad request")
 
 expect {

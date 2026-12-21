@@ -236,13 +236,13 @@ perform! : AppRuntime.Inbox, Storage, Str, Str, AgentSession.Request, AgentSessi
 perform! = |inbox, storage, key, id, request, job| {
 	router = id == App.router_session_id
 	event = match job {
-		Compact => {
+		Compact(rejected_omitted) => {
 			format = if router {
 				Conversation.with_roles
 			} else {
 				|items| items
 			}
-			result = match compact!(storage, key, id, request.turn, format) {
+			result = match compact!(storage, key, id, request.turn, format, rejected_omitted) {
 				Ok(value) => value
 				Err(detail) => {
 					Stderr.line!("Session ${id}: compaction skipped: ${detail}")
@@ -279,17 +279,33 @@ perform! = |inbox, storage, key, id, request, job| {
 	}
 }
 
-compact! : Storage, Str, Str, I64, (List(Conversation.Item) -> List(Conversation.Item)) => Try([None, Some(AgentSession.Checkpoint)], Str)
-compact! = |storage, key, session, turn, format| {
+compact! : Storage, Str, Str, I64, (List(Conversation.Item) -> List(Conversation.Item)), [None, Some(Bool)] => Try([None, Some(AgentSession.Checkpoint)], Str)
+compact! = |storage, key, session, turn, format, rejected_omitted| {
 	input = match storage.compaction_input!(session, turn) {
 		Ok(value) => value
 		Err(CompactionUnavailable) => return Ok(None)
 		Err(error) => return Err(Storage.error_message(error))
 	}
+	reasoning_omitted = match compaction_reasoning(input.reasoning_omitted, rejected_omitted) {
+		Some(flag) => flag
+		None => return Ok(None)
+	}
 	prior = Conversation.restore(input.summary, 0, input.events)?
-	summary = Compaction.summarize!(key, format(prior.history), input.reasoning_omitted)?
+	summary = Compaction.summarize!(key, format(prior.history), reasoning_omitted)?
 	Ok(Some({ through_id: input.through_id, summary }))
 }
+
+compaction_reasoning : [None, Some(Bool)], [None, Some(Bool)] -> [None, Some(Bool)]
+compaction_reasoning = |accepted, rejected| match accepted {
+	Some(_) => accepted
+	None => rejected
+}
+
+expect [False, True].all(|flag| compaction_reasoning(None, Some(flag)) == Some(flag))
+
+expect [False, True].all(
+	|flag| compaction_reasoning(Some(flag), Some(!flag)) == Some(flag) and compaction_reasoning(Some(flag), None) == Some(flag),
+)
 
 run_tool! : Repl, Conversation.PendingCall => Try(Str, Str)
 run_tool! = |runtime, { event_id, call }| {
