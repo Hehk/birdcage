@@ -1,6 +1,7 @@
 app [main!] { core: "../core/main.roc", pf: platform "../../platform/webserver/main.roc" }
 
 import Config
+import Events
 import Sessions
 import pf.Headers
 import pf.HttpServer
@@ -45,6 +46,10 @@ respond! = |storage, inbox, token, request| {
 	method_not_allowed = HttpServer.plain(405, "Method not allowed")
 	match request.path.drop_prefix("/").split_on("/") {
 		[""] if request.path == "/" => method_not_allowed
+		["events"] => match request.method {
+			Get => Events.list!(storage, request.query)
+			_ => method_not_allowed
+		}
 		["sessions"] => match request.method {
 			Get => Sessions.list!(storage, request)
 			_ => method_not_allowed
