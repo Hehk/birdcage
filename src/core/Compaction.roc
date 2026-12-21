@@ -5,9 +5,8 @@ import OpenAI
 Compaction := [].{
 	summarize! : Str, List(Conversation.Item) => Try(Str, Str)
 	summarize! = |key, items| {
-		prefix = visible_items(items)
-		original_bytes = encoded_bytes(prefix)?
-		replies = OpenAI.request!(key, summary_request(prefix)).map_err(OpenAI.error_message)?
+		{ original_bytes, request } = prepare_summary(items)?
+		replies = OpenAI.request!(key, request).map_err(OpenAI.error_message)?
 		shorter_summary(original_bytes, replies)
 	}
 }
@@ -25,11 +24,15 @@ visible_items = |items| items.keep_if(
 	},
 )
 
-summary_request : List(Conversation.Item) -> OpenAI.RequestOptions({}, {})
-summary_request = |prefix| {
-	model: Model.active.id,
-	store: False,
-	input: prefix.prepend(Message({ role: Developer, content: instructions })),
+prepare_summary : List(Conversation.Item) -> Try({ original_bytes : U64, request : OpenAI.RequestOptions({}, {}) }, Str)
+prepare_summary = |items| {
+	original_bytes = encoded_bytes(items)?
+	request = {
+		model: Model.active.id,
+		store: False,
+		input: visible_items(items).prepend(Message({ role: Developer, content: instructions })),
+	}
+	Ok({ original_bytes, request })
 }
 
 encoded_bytes : List(Conversation.Item) -> Try(U64, Str)
@@ -64,9 +67,24 @@ expect {
 	output = ToolResult({ call_id: "call_1", output: "result" })
 	answer = Assistant("new work", Commentary)
 	items = [prior, Reasoning("opaque"), call, output, answer]
-	request = summary_request(visible_items(items))
-	request.input == [Message({ role: Developer, content: instructions }), prior, call, output, answer] and
-		request.store == False and request.?tools == Err(MissingField) and request.?include == Err(MissingField)
+	match prepare_summary(items) {
+		Ok({ request, .. }) => request.input == [Message({ role: Developer, content: instructions }), prior, call, output, answer] and
+			request.store == False and request.?tools == Err(MissingField) and request.?include == Err(MissingField)
+		Err(_) => False
+	}
+}
+
+expect {
+	prompt = Message({ role: User, content: "Go." })
+	encrypted = "A".repeat(512)
+	reasoning = Reasoning("{\"id\":\"rs_compaction\",\"encrypted_content\":\"${encrypted}\",\"summary\":[]}")
+	summary = "Continue checking the parser changes, then report which files changed and whether their tests passed."
+	match prepare_summary([reasoning, prompt]) {
+		Ok({ original_bytes, request }) =>
+			request.input == [Message({ role: Developer, content: instructions }), prompt] and
+				shorter_summary(original_bytes, [Assistant(summary, FinalAnswer)]) == Ok(summary)
+		Err(_) => False
+	}
 }
 
 expect {

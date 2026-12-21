@@ -40,6 +40,11 @@ pub fn build(b: *std.Build) void {
     const install = b.addInstallFileWithDir(server, .prefix, name);
     b.getInstallStep().dependOn(&install.step);
     addWasmTests(b, wasm_api, wasm_lib);
+
+    const storage_test = linkWithHost(b, pkg_config, wasm_lib, host, b.path("build/libstorage-test.a"), "storage-test");
+    const run_storage_test = std.Build.Step.Run.create(b, "run storage-test");
+    run_storage_test.addFileArg(storage_test);
+    b.step("test-storage", "Test SQLite storage").dependOn(&run_storage_test.step);
 }
 
 fn linkWithHost(b: *std.Build, pkg_config: []const u8, wasm_lib: []const u8, host: *std.Build.Step.Compile, app: std.Build.LazyPath, name: []const u8) std.Build.LazyPath {

@@ -1,5 +1,5 @@
 -- name: context_checkpoint :one
-SELECT c.through_id, c.summary, t.turn_id, t.input_id AS preserve_from, c.keep_receipts
+SELECT c.through_id, c.summary, t.turn_id, t.input_id AS preserve_from, c.keep_receipts, c.request_turn
 FROM context_checkpoints AS c
 LEFT JOIN session_messages AS m ON m.event_id = c.through_id AND m.kind = 'tool_result'
 LEFT JOIN turns AS t ON t.turn_id = coalesce(c.request_turn, m.turn_id)
@@ -15,7 +15,11 @@ ON CONFLICT (session_id) DO UPDATE SET through_id = excluded.through_id, summary
 DELETE FROM context_checkpoints;
 
 -- name: model_input :one
-SELECT i.turn_id, t.input_id, t.end_id, i.through_id, i.input_tokens
+SELECT i.turn_id, t.input_id, t.end_id, i.through_id, i.input_tokens,
+    CAST(EXISTS (
+        SELECT 1 FROM session_messages AS m
+        WHERE m.turn_id = i.turn_id AND m.kind = 'tool_result' AND m.event_id <= i.through_id
+    ) AS INTEGER) AS saw_tool_results
 FROM model_inputs AS i JOIN turns AS t ON t.turn_id = i.turn_id
 WHERE i.session_id = sqlc.arg(session);
 
@@ -36,8 +40,36 @@ DELETE FROM model_inputs WHERE session_id = sqlc.arg(session);
 -- name: clear_model_inputs :exec
 DELETE FROM model_inputs;
 
+-- name: earlier_turn_cut :one
+SELECT t.turn_id, t.input_id, CAST(t.end_id AS INTEGER) AS through_id
+FROM turns AS t
+WHERE t.session_id = sqlc.arg(session) AND t.end_id > CAST(sqlc.arg(after_id) AS INTEGER)
+  AND t.end_id <= CAST(sqlc.arg(fit_through) AS INTEGER)
+  AND t.turn_id < (
+    SELECT latest.turn_id FROM turns AS latest WHERE latest.session_id = sqlc.arg(session) AND latest.end_id IS NOT NULL
+    ORDER BY latest.turn_id DESC LIMIT 1
+  )
+ORDER BY t.turn_id DESC LIMIT 1;
+
+-- name: only_closed_opening :one
+SELECT t.turn_id, t.input_id FROM turns AS t
+WHERE t.session_id = sqlc.arg(session) AND t.end_id IS NOT NULL
+  AND NOT EXISTS (
+    SELECT 1 FROM turns AS other WHERE other.session_id = sqlc.arg(session) AND other.end_id IS NOT NULL LIMIT 1 OFFSET 1
+  )
+LIMIT 1;
+
+-- name: legacy_fit_opening :one
+SELECT t.input_id FROM turns AS t
+JOIN sessions AS s ON s.id = t.session_id AND s.open_turn_id IS NOT NULL
+WHERE t.session_id = sqlc.arg(session) AND (t.outcome = 'succeeded' OR EXISTS (
+    SELECT 1 FROM session_messages AS m
+    WHERE m.turn_id = t.turn_id AND m.kind IN ('assistant', 'reasoning', 'tool_call')
+))
+ORDER BY t.turn_id DESC LIMIT 1;
+
 -- name: require_turn_end :one
-SELECT turn_id FROM turns WHERE session_id = sqlc.arg(session) AND end_id = sqlc.arg(through_id);
+SELECT turn_id FROM turns WHERE session_id = sqlc.arg(session) AND end_id = CAST(sqlc.arg(through_id) AS INTEGER);
 
 -- name: completed_tool_batch :one
 SELECT boundary.event_id AS through_id

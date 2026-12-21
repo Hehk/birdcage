@@ -50,7 +50,7 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 				page = Database.many!(db, Queries.replay_page({ after_id: $after_id }))?
 				$more = !page.is_empty()
 				for { event_id, created_at, version, data } in page {
-					apply_event!(db, event_id, created_at, decode_event(event_id, version, data)?)?
+					apply_event!(db, event_id, created_at, decode_event(event_id, version, data)?, True)?
 					$after_id = event_id
 				}
 			}
@@ -131,26 +131,23 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 				return Err(CompactionUnavailable)
 			}
 			checkpoint = checkpoint!(db, session)?
-			input = match Database.optional!(db, Queries.model_input({ session: session }))? {
-				Some(row) if row.through_id > checkpoint.after_id => row
-				_ => return Err(CompactionUnavailable)
+			input = Database.optional!(db, Queries.model_input({ session: session }))?
+			cut = match compaction_cut!(db, session, checkpoint, input)? {
+				Some(row) => row
+				None => return Err(CompactionUnavailable)
 			}
-			through_id = input.through_id
-			messages = history!(db, session, checkpoint, Some(through_id))?
-			# Direct deliveries were hidden from this request. Keep open-turn instructions verbatim too.
-			var $events = []
-			for { id, item } in messages {
-				match item {
-					Message({ role, .. }) if id >= input.input_id and (role == Direct or input.turn_id == turn) => {}
-					_ => {
-						$events = $events.append(item)
-					}
-				}
-			}
-			if $events.is_empty() {
+			messages = history!(db, session, checkpoint, Some(cut.through_id))?
+			# Defer direct deliveries to the next turn; keep active receipts verbatim too.
+			events = messages.keep_if(
+				|{ id, item }| match item {
+					Message({ role, .. }) => id < cut.input_id or (role != Direct and cut.keep_receipts == 0)
+					_ => True
+				},
+			).map(|row| row.item)
+			if events.is_empty() {
 				return Err(CompactionUnavailable)
 			}
-			Ok({ through_id, summary: checkpoint.summary, events: $events })
+			Ok({ through_id: cut.through_id, summary: checkpoint.summary, events })
 		},
 	)
 
@@ -285,12 +282,12 @@ append! = |db, event| {
 		_ => {}
 	}
 	{ event_id, created_at } = Database.one!(db, Queries.append_event({ version: SessionEvent.version, data: SessionEvent.encode(event) }))?
-	apply_event!(db, event_id, created_at, event)?
+	apply_event!(db, event_id, created_at, event, False)?
 	Ok(event_id)
 }
 
-apply_event! : Sqlite.Connection, I64, Str, SessionEvent.Event => Try({}, Storage.Error)
-apply_event! = |db, event_id, stamp, event| match event {
+apply_event! : Sqlite.Connection, I64, Str, SessionEvent.Event, Bool => Try({}, Storage.Error)
+apply_event! = |db, event_id, stamp, event, replaying| match event {
 	SessionCreated({ session_id, kind, title }) => {
 		name = match kind {
 			Router => "router"
@@ -339,28 +336,27 @@ apply_event! = |db, event_id, stamp, event| match event {
 		if summary.trim().is_empty() {
 			return Err(BlankCompactionSummary)
 		}
-		{ after_id, .. } = checkpoint!(db, session_id)?
-		if through_id <= after_id {
+		checkpoint = checkpoint!(db, session_id)?
+		if through_id <= checkpoint.after_id {
 			return Err(InvalidCompactionBoundary(through_id))
 		}
-		(request_turn, keep_receipts) = match Database.optional!(db, Queries.model_input({ session: session_id }))? {
-			Some(input) if input.through_id == through_id => (
-				Some(input.turn_id),
-				if input.end_id == None {
-					1.I64
-				} else {
-					0.I64
-				},
-			)
-			Some(_) => return Err(InvalidCompactionBoundary(through_id))
-			None => {
-				# Older checkpoints predate recorded model inputs.
-				end = Database.optional!(db, Queries.require_turn_end({ session: session_id, through_id: Some(through_id) }))?
+		input = Database.optional!(db, Queries.model_input({ session: session_id }))?
+		candidate = match input {
+			# Older checkpoints used the whole accepted input, including the last closed turn’s tools.
+			Some(row) if replaying and row.through_id == through_id => Some(accepted_cut(row))
+			_ => compaction_cut!(db, session_id, checkpoint, input)?
+		}
+		(request_turn, keep_receipts) = match candidate {
+			Some(cut) if cut.through_id == through_id => (Some(cut.turn_id), cut.keep_receipts)
+			_ if replaying and input == None and checkpoint.request_turn == None => {
+				# Older writers could cut at a turn end or completed batch without proof of fit.
+				end = Database.optional!(db, Queries.require_turn_end({ session: session_id, through_id }))?
 				if end == None and !completed_batch!(db, session_id, through_id)? {
 					return Err(InvalidCompactionBoundary(through_id))
 				}
 				(None, 1.I64)
 			}
+			_ => return Err(InvalidCompactionBoundary(through_id))
 		}
 		Database.execute!(db, Queries.save_context_checkpoint({ session: session_id, through_id, summary, request_turn, keep_receipts }))?
 		Database.execute!(db, Queries.forget_model_input({ session: session_id }))
@@ -369,22 +365,46 @@ apply_event! = |db, event_id, stamp, event| match event {
 
 completed_batch! = |db, session, id| Ok(Database.optional!(db, Queries.completed_tool_batch({ session, through_id: id }))? != None)
 
+accepted_cut = |{ turn_id, input_id, through_id, end_id, .. }| {
+	turn_id,
+	input_id,
+	through_id,
+	keep_receipts: if end_id == None {
+		1.I64
+	} else {
+		0.I64
+	},
+}
+
+compaction_cut! = |db, session, { after_id, request_turn, .. }, input| {
+	fit_through = match input {
+		Some(row) if row.through_id <= after_id => return Ok(None)
+		Some(row) if row.end_id == None and row.saw_tool_results == 1 => return Ok(Some(accepted_cut(row)))
+		Some(row) => row.through_id
+		# A checkpoint with a request turn has already used the available proof of fit.
+		None if request_turn != None => return Ok(None)
+		None => match Database.optional!(db, Queries.legacy_fit_opening({ session: session }))? {
+			Some(row) => row.input_id
+			None => return Ok(None)
+		}
+	}
+	match Database.optional!(db, Queries.earlier_turn_cut({ session, after_id, fit_through }))? {
+		Some({ turn_id, input_id, through_id }) => Ok(Some({ turn_id, input_id, through_id, keep_receipts: 0.I64 }))
+		None => match Database.optional!(db, Queries.only_closed_opening({ session: session }))? {
+			Some({ turn_id, input_id }) if input_id > after_id and input_id <= fit_through => Ok(Some({ turn_id, input_id, through_id: input_id, keep_receipts: 0.I64 }))
+			_ => Ok(None)
+		}
+	}
+}
+
 checkpoint! = |db, session| match Database.optional!(db, Queries.context_checkpoint({ session: session }))? {
-	Some({ through_id, summary, turn_id, preserve_from, keep_receipts }) => Ok({ after_id: through_id, summary: Some(summary), turn_id, preserve_from, keep_receipts })
-	None => Ok({ after_id: 0.I64, summary: None, turn_id: None, preserve_from: None, keep_receipts: 0.I64 })
+	Some({ through_id, summary, turn_id, preserve_from, keep_receipts, request_turn }) => Ok({ after_id: through_id, summary: Some(summary), turn_id, preserve_from, keep_receipts, request_turn })
+	None => Ok({ after_id: 0.I64, summary: None, turn_id: None, preserve_from: None, keep_receipts: 0.I64, request_turn: None })
 }
 
 history! = |db, session, { after_id, preserve_from, keep_receipts, .. }, through_id| {
 	var $messages = []
-	match preserve_from {
-		Some(input_id) => {
-			for row in Database.many!(db, Queries.retained_receipts({ session, input_id, through_id: after_id, keep_receipts }))? {
-				$messages = $messages.append({ id: row.event_id, item: conversation_item(row)? })
-			}
-		}
-		None => {}
-	}
-	for row in Database.many!(db, Queries.history({ session, after_id, through_id }))? {
+	for row in Database.many!(db, Queries.history({ session, after_id, through_id, preserve_from, keep_receipts }))? {
 		$messages = $messages.append({ id: row.event_id, item: conversation_item(row)? })
 	}
 	Ok($messages)
