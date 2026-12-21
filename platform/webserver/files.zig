@@ -34,7 +34,6 @@ export fn roc_file_replace_beneath(root: h.Str, path: h.Str, content: h.Str) h.a
         });
     return h.ok(Result, .{});
 }
-const Unit = h.abi.FileCreate_dir_allResult;
 const dir_flags = c.O_RDONLY | c.O_DIRECTORY | c.O_CLOEXEC;
 // A deferred close can yield before reporting an error. Save errno on stack.
 fn checked(err: *c_int, n: anytype) !@TypeOf(n) {
@@ -65,7 +64,6 @@ fn failed(comptime T: type, err: *c_int, e: anyerror) T {
         error.WouldBlock => tagOrIo(Tag, .AlreadyLocked),
         error.BadPathName, error.EmbeddedNul => tagOrIo(Tag, .InvalidInput),
         error.InvalidUtf8 => tagOrIo(Tag, .InvalidUtf8),
-        error.InvalidLength => tagOrIo(Tag, .InvalidLength),
         error.NotRegularFile => tagOrIo(Tag, .NotRegularFile),
         error.FileTooBig, error.StreamTooLong => tagOrIo(Tag, .FileTooBig),
         else => .IoFailure,
@@ -87,7 +85,7 @@ fn open(
         .handle = try checked(err, c.open(z, flags | c.O_CLOEXEC, mode)),
     };
 }
-fn mkdirs(err: *c_int, path: []const u8, synced: bool) !void {
+fn mkdirs(err: *c_int, path: []const u8) !void {
     var it = std.mem.tokenizeScalar(u8, path, '/');
     while (it.next() != null) {
         const prefix = try h.cstr(path[0..it.index]);
@@ -99,8 +97,6 @@ fn mkdirs(err: *c_int, path: []const u8, synced: bool) !void {
             const f = try open(err, prefix, dir_flags, 0);
             f.close(h.io);
         }
-        // An earlier attempt may have created the entry without syncing it.
-        if (synced) try syncParent(err, prefix);
     }
 }
 
@@ -143,18 +139,12 @@ export fn roc_file_write(path: h.Str, bytes: h.Bytes) h.abi.FileWriteResult {
     return h.ok(Result, .{});
 }
 
-export fn roc_file_create_dir_all(p: h.Str) Unit {
-    return createDirAll(p, false);
-}
-export fn roc_file_create_dir_all_synced(p: h.Str) Unit {
-    return createDirAll(p, true);
-}
-fn createDirAll(p: h.Str, synced: bool) Unit {
+export fn roc_file_create_dir_all(path: h.Str) h.abi.FileCreate_dir_allResult {
+    const Result = h.abi.FileCreate_dir_allResult;
+    defer path.decref(&h.host);
     var errno_value: c_int = 0;
-    const err = &errno_value;
-    defer p.decref(&h.host);
-    mkdirs(err, p.asSlice(), synced) catch |e| return failed(Unit, err, e);
-    return h.ok(Unit, .{});
+    mkdirs(&errno_value, path.asSlice()) catch |e| return failed(Result, &errno_value, e);
+    return h.ok(Result, .{});
 }
 export fn roc_file_lock_until_exit(p: h.Str) h.abi.FileLock_until_exitResult {
     const Result = h.abi.FileLock_until_exitResult;
@@ -172,106 +162,22 @@ export fn roc_file_lock_until_exit(p: h.Str) h.abi.FileLock_until_exitResult {
     return h.ok(Result, .{});
 }
 
-const synced_file_flags = c.O_NOFOLLOW | c.O_NONBLOCK;
-
-const Bytes = h.abi.FileRead_synced_bytesResult;
-
-export fn roc_file_read_synced_bytes(path: h.Str, max_bytes: u64) Bytes {
-    return readBytes(path, max_bytes, true);
-}
-
-export fn roc_file_read_bytes(path: h.Str, max_bytes: u64) Bytes {
-    return readBytes(path, max_bytes, false);
-}
-
-fn readBytes(path: h.Str, max_bytes: u64, sync: bool) Bytes {
+export fn roc_file_read_bytes(path: h.Str, max_bytes: u64) h.abi.FileRead_bytesResult {
+    const Result = h.abi.FileRead_bytesResult;
     defer path.decref(&h.host);
     var errno_value: c_int = 0;
-    const bytes = readRegular(&errno_value, path.asSlice(), max_bytes, sync) catch |e| return failed(Bytes, &errno_value, e);
+    const bytes = readRegular(&errno_value, path.asSlice(), max_bytes) catch |e| return failed(Result, &errno_value, e);
     defer h.A.free(bytes);
-    return h.ok(Bytes, h.Bytes.fromSlice(bytes, &h.host));
+    return h.ok(Result, h.Bytes.fromSlice(bytes, &h.host));
 }
 
-fn readRegular(err: *c_int, path: []const u8, max_bytes: u64, sync: bool) ![]u8 {
-    const file = try open(err, path, c.O_RDONLY | synced_file_flags, 0);
+fn readRegular(err: *c_int, path: []const u8, max_bytes: u64) ![]u8 {
+    const file = try open(err, path, c.O_RDONLY | c.O_NOFOLLOW | c.O_NONBLOCK, 0);
     defer file.close(h.io);
     if ((try file.stat(h.io)).kind != .file) return error.NotRegularFile;
     var buffer: [4096]u8 = undefined;
     var reader = file.readerStreaming(h.io, &buffer);
-    const bytes = try reader.interface.allocRemaining(h.A, .limited(@intCast(max_bytes)));
-    errdefer h.A.free(bytes);
-    if (sync) try syncFileAndParent(err, file, path);
-    return bytes;
-}
-
-export fn roc_file_create_synced(path: h.Str, bytes: h.Bytes) h.abi.FileCreate_syncedResult {
-    const Result = h.abi.FileCreate_syncedResult;
-    defer path.decref(&h.host);
-    defer bytes.decref(&h.host);
-    var errno_value: c_int = 0;
-    createSynced(&errno_value, path.asSlice(), bytes.items()) catch |e| return failed(Result, &errno_value, e);
-    return h.ok(Result, .{});
-}
-
-fn createSynced(err: *c_int, path: []const u8, bytes: []const u8) !void {
-    if (std.mem.indexOfScalar(u8, path, 0) != null) return error.EmbeddedNul;
-    const dir = try open(err, std.fs.path.dirname(path) orelse ".", dir_flags, 0);
-    defer dir.close(h.io);
-    var pending = try (std.Io.Dir{ .handle = dir.handle }).createFileAtomic(h.io, std.fs.path.basename(path), .{ .permissions = .fromMode(0o600) });
-    defer pending.deinit(h.io);
-    try pending.file.writeStreamingAll(h.io, bytes);
-    try pending.file.sync(h.io);
-    try pending.link(h.io);
-    try dir.sync(h.io);
-}
-
-export fn roc_file_append_synced(path: h.Str, text: h.Str, max_bytes: u64) h.abi.FileAppend_syncedResult {
-    const Result = h.abi.FileAppend_syncedResult;
-    defer path.decref(&h.host);
-    defer text.decref(&h.host);
-    var errno_value: c_int = 0;
-    appendSynced(&errno_value, path.asSlice(), text.asSlice(), max_bytes) catch |e| return failed(Result, &errno_value, e);
-    return h.ok(Result, .{});
-}
-
-fn appendSynced(err: *c_int, path: []const u8, bytes: []const u8, max_bytes: u64) !void {
-    if (bytes.len > max_bytes) return error.FileTooBig;
-    const file = try open(err, path, c.O_WRONLY | c.O_CREAT | c.O_APPEND | synced_file_flags, 0o600);
-    defer file.close(h.io);
-    const info = try file.stat(h.io);
-    if (info.kind != .file) return error.NotRegularFile;
-    if (info.size > max_bytes - bytes.len) return error.FileTooBig;
-    try file.writeStreamingAll(h.io, bytes);
-    try syncFileAndParent(err, file, path);
-}
-
-export fn roc_file_shrink_synced(path: h.Str, length: u64) h.abi.FileShrink_syncedResult {
-    const Result = h.abi.FileShrink_syncedResult;
-    defer path.decref(&h.host);
-    var errno_value: c_int = 0;
-    shrinkSynced(&errno_value, path.asSlice(), length) catch |e| return failed(Result, &errno_value, e);
-    return h.ok(Result, .{});
-}
-
-fn shrinkSynced(err: *c_int, path: []const u8, length: u64) !void {
-    const file = try open(err, path, c.O_WRONLY | synced_file_flags, 0);
-    defer file.close(h.io);
-    const info = try file.stat(h.io);
-    if (info.kind != .file) return error.NotRegularFile;
-    if (length > info.size) return error.InvalidLength;
-    try file.setLength(h.io, length);
-    try syncFileAndParent(err, file, path);
-}
-
-fn syncFileAndParent(err: *c_int, file: std.Io.File, path: []const u8) !void {
-    try file.sync(h.io);
-    try syncParent(err, path);
-}
-
-fn syncParent(err: *c_int, path: []const u8) !void {
-    const dir = try open(err, std.fs.path.dirname(path) orelse ".", dir_flags, 0);
-    defer dir.close(h.io);
-    try dir.sync(h.io);
+    return reader.interface.allocRemaining(h.A, .limited(@intCast(max_bytes)));
 }
 
 fn checkedBeneath(n: anytype) !@TypeOf(n) {
