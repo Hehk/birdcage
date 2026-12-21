@@ -1,4 +1,5 @@
 import Conversation
+import Model
 import OpenAI
 
 Compaction := [].{
@@ -26,7 +27,7 @@ visible_items = |items| items.keep_if(
 
 summary_request : List(Conversation.Item) -> OpenAI.RequestOptions({}, {})
 summary_request = |prefix| {
-	model: "gpt-6.2-sol",
+	model: Model.active.id,
 	store: False,
 	input: prefix.prepend(Message({ role: Developer, content: instructions })),
 }

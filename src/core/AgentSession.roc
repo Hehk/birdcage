@@ -1,4 +1,5 @@
 import Conversation
+import Model
 
 AgentSession := [].{
 	Request : { turn : I64, sequence : U64 }
@@ -20,9 +21,8 @@ AgentSession := [].{
 	Ack : [ContextSaved(Conversation), BlockAccepted(List(I64)), ResultSaved, FailureSaved]
 	Cmd : [Keep, Launch(Job), Commit(Write), Stopped(Str), Closed]
 
-	# Leave room below the model's 922k input limit for the summary instructions.
 	input_token_threshold : I64
-	input_token_threshold = 800000
+	input_token_threshold = Model.safe_input_tokens(Model.active.context_tokens)
 
 	round_limit : U64
 	round_limit = 64
@@ -128,7 +128,7 @@ expect {
 
 expect {
 	original = Conversation.init([{ role: User, content: "five" }])
-	(ready, _) = AgentSession.init(8, original, Some(700000))
+	(ready, _) = AgentSession.init(8, original, Some(AgentSession.input_token_threshold - 1))
 	full = Err(ContextLengthExceeded("too full"))
 	(compacting, job) = AgentSession.update(ready, ModelReplied(ready.request, full))
 	(_, unavailable) = AgentSession.update(compacting, Compacted(compacting.request, None))
