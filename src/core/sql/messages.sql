@@ -9,6 +9,13 @@ WHERE session_id = sqlc.arg(session) AND event_id > sqlc.arg(after_id)
   AND event_id <= coalesce(CAST(sqlc.narg(through_id) AS INTEGER), 9223372036854775807)
 ORDER BY event_id;
 
+-- name: retained_receipts :many
+SELECT event_id, kind, message_role, phase, content, call_id, call_event_id
+FROM session_messages
+WHERE session_id = sqlc.arg(session) AND event_id >= sqlc.arg(input_id) AND event_id <= sqlc.arg(through_id)
+  AND kind IN ('message_received', 'user')
+ORDER BY event_id;
+
 -- name: read_dialogue :many
 SELECT event_id, turn_id, kind, phase, content
 FROM public_session_messages WHERE session_id = sqlc.arg(session) AND event_id >= sqlc.arg(from_id) AND kind <> 'user'

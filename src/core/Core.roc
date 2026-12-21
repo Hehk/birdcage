@@ -1,6 +1,5 @@
 import App
 import AppRuntime
-import Compaction
 import Migrations
 import Session
 import Storage
@@ -34,10 +33,13 @@ Core := [].{
 	}
 
 	rebuild! : Str => Try({}, Str)
-	rebuild! = |directory| offline!(directory, |storage| storage.rebuild!().map_err(Storage.error_message))
-
-	compact! : Str, Str, Str => Try({}, Str)
-	compact! = |directory, session, key| offline!(directory, |storage| Compaction.run!(storage, session, key))
+	rebuild! = |directory| {
+		storage = open_database!(directory, RequireLatest)?
+		result = storage.rebuild!()
+		closed = storage.close!()
+		result.map_err(Storage.error_message)?
+		closed.map_err(Storage.error_message)
+	}
 
 	Option(a) : Storage.Option(a)
 	SessionInfo : Storage.SessionInfo
@@ -73,15 +75,6 @@ Core := [].{
 	submit! = AppRuntime.submit!
 	pending_sessions! = |storage| storage.pending_sessions!().map_err(Storage.error_message)
 	run! = AppRuntime.run!
-}
-
-offline! : Str, (Storage => Try({}, Str)) => Try({}, Str)
-offline! = |directory, action!| {
-	storage = Core.open_database!(directory, RequireLatest)?
-	result = action!(storage)
-	closed = storage.close!()
-	result?
-	closed.map_err(Storage.error_message)
 }
 
 session_error : Storage.Error -> Core.SessionError

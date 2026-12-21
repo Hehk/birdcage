@@ -3,18 +3,24 @@ import Conversation
 AgentSession := [].{
 	Request : { turn : I64, sequence : U64 }
 	State : { request : Request, conversation : Conversation, phase : Phase }
-	Phase : [AwaitingModel, RunningTool(Conversation.PendingCall), Committing(Write)]
+	Checkpoint : { through_id : I64, summary : Str }
+	Phase : [Compacting, AwaitingModel, RunningTool(Conversation.PendingCall), Committing(Write)]
 	Send : [Create({ to : Str, content : Str }), To({ to : Str, content : Str }), Summary(Str)]
 	Action : [
 		Received(Conversation.Message),
+		Compacted(Request, [None, Some(Checkpoint)]),
 		ModelReplied(Request, Try(Conversation.Block, Str)),
 		ToolCompleted(Request, Try(Str, Str)),
 		Committed(Ack),
 	]
-	Job : [Model(Conversation), Tool(Conversation.PendingCall)]
-	Write : [Accept(Conversation.Block), Save(Conversation.PendingCall, Str), Fail(Str)]
-	Ack : [BlockAccepted(List(I64)), ResultSaved, FailureSaved]
+	Job : [Compact, Model(Conversation), Tool(Conversation.PendingCall)]
+	Write : [SaveContext(Checkpoint), Accept(Conversation.Block), Save(Conversation.PendingCall, Str), Fail(Str)]
+	Ack : [ContextSaved(Conversation), BlockAccepted(List(I64)), ResultSaved, FailureSaved]
 	Cmd : [Keep, Launch(Job), Commit(Write), Stopped(Str), Closed]
+
+	# Soft limit on history bytes, not a provider token count.
+	history_budget : U64
+	history_budget = 256 * 1024
 
 	round_limit : U64
 	round_limit = 64
@@ -31,6 +37,10 @@ AgentSession := [].{
 	update : State, Action -> (State, Cmd)
 	update = |state, action| match (state.phase, action) {
 		(_, Received(message)) => ({ ..state, conversation: state.conversation.receive(message) }, Keep)
+		(Compacting, Compacted(request, result)) if request == state.request => match result {
+			Some(checkpoint) => commit(state, SaveContext(checkpoint))
+			None => ask_model(request, state.conversation.drain())
+		}
 		(AwaitingModel, ModelReplied(request, response)) if request == state.request => {
 			if !state.conversation.inbox.is_empty() {
 				return resume(request, state.conversation.drain())
@@ -44,7 +54,8 @@ AgentSession := [].{
 			Ok(output) => commit(state, Save(call, output))
 			Err(detail) => (state, Stopped(detail))
 		}
-		(_, ModelReplied(_, _)) | (_, ToolCompleted(_, _)) => (state, Keep)
+		(_, Compacted(_, _)) | (_, ModelReplied(_, _)) | (_, ToolCompleted(_, _)) => (state, Keep)
+		(Committing(SaveContext(_)), Committed(ContextSaved(conversation))) => ask_model(state.request, conversation)
 		(Committing(Accept(block)), Committed(BlockAccepted(ids))) => match Conversation.committed_events(block, ids) {
 			Ok(_) if ids.is_empty() => (state, Closed)
 			Ok(events) => committed(state, events)
@@ -69,11 +80,79 @@ resume = |request, conversation| {
 	match conversation.calls {
 		[call, ..] => ({ request: next, conversation, phase: RunningTool(call) }, Launch(Tool(call)))
 		[] if conversation.round >= AgentSession.round_limit => commit({ request, conversation }, Fail("Agent turn round limit reached"))
-		[] => ({ request: next, conversation, phase: AwaitingModel }, Launch(Model(conversation)))
+		[] if over_budget(conversation.history) => ({ request: next, conversation, phase: Compacting }, Launch(Compact))
+		[] => ask_model(request, conversation)
 	}
 }
 
+# Always make progress after a compaction attempt, even if the newest input alone exceeds the budget.
+ask_model : AgentSession.Request, Conversation -> (AgentSession.State, AgentSession.Cmd)
+ask_model = |request, conversation| {
+	next = { ..request, sequence: request.sequence + 1 }
+	({ request: next, conversation, phase: AwaitingModel }, Launch(Model(conversation)))
+}
+
+over_budget : List(Conversation.Item) -> Bool
+over_budget = |history| {
+	var $bytes = 0.U64
+	for item in history {
+		text = match item {
+			Message(message) => message.content
+			Assistant(content, _) | Reasoning(content) => content
+			Call({ tool: Repl({ source }), .. }) => source
+			ToolResult(result) => result.output
+			Failure(_) => ""
+		}
+		$bytes = $bytes + text.to_utf8().len() + 64
+		if $bytes >= AgentSession.history_budget {
+			return True
+		}
+	}
+	False
+}
+
 commit = |{ request, conversation, .. }, write| ({ request, conversation, phase: Committing(write) }, Commit(write))
+
+expect {
+	opening = { role: User, content: "read both files" }
+	a = { call_id: "a", tool: Repl({ source: "1" }) }
+	b = { ..a, call_id: "b" }
+	initial = Conversation.init([opening]).apply([Call(11, a), Call(12, b)]) ?? {
+		crash "invalid calls"
+	}
+	(first, _) = AgentSession.init(8, initial)
+	large = Str.join_with(List.repeat("large output ", 22000), "")
+	(saving, _) = AgentSession.update(first, ToolCompleted(first.request, Ok(large)))
+	(second, next) = AgentSession.update(saving, Committed(ResultSaved))
+	(saved, _) = AgentSession.update(second, ToolCompleted(second.request, Ok("done")))
+	(compacting, job) = AgentSession.update(saved, Committed(ResultSaved))
+	checkpoint = { through_id: 15, summary: "read both" }
+	(_, stale) = AgentSession.update(compacting, Compacted(second.request, Some(checkpoint)))
+	(committing, write) = AgentSession.update(compacting, Compacted(compacting.request, Some(checkpoint)))
+	restored = Conversation.restore(Some(checkpoint.summary), 1, [Message(opening)]) ?? {
+		crash "invalid checkpoint"
+	}
+	(ready, model) = AgentSession.update(committing, Committed(ContextSaved(restored)))
+	waited = next == Launch(Tool({ event_id: 12, call: b })) and job == Launch(Compact)
+	durable = stale == Keep and write == Commit(SaveContext(checkpoint)) and model == Launch(Model(restored))
+	waited and durable and ready.conversation.round == 1 and ready.request.turn == first.request.turn
+}
+
+expect {
+	opening = { role: User, content: "read file" }
+	call = { call_id: "a", tool: Repl({ source: "1" }) }
+	large = Str.join_with(List.repeat("large output ", 22000), "")
+	events = [Message(opening), Call(7, call), ToolResult({ call_event_id: 7, output: large })]
+	prior = Conversation.init([]).apply(events) ?? {
+		crash "invalid result"
+	}
+	(compacting, job) = AgentSession.init(5, prior)
+	correction = { role: User, content: "stop" }
+	(waiting, _) = AgentSession.update(compacting, Received(correction))
+	(ready, fallback) = AgentSession.update(waiting, Compacted(compacting.request, None))
+	(_, duplicate) = AgentSession.update(ready, Compacted(compacting.request, None))
+	job == Launch(Compact) and fallback == Launch(Model(prior.receive(correction).drain())) and duplicate == Keep
+}
 
 expect {
 	call = { call_id: "a", tool: Repl({ source: "1" }) }

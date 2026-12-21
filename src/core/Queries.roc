@@ -5,16 +5,33 @@ Queries := [].{
 	Command : { sql : Str, params : List(Cell) }
 	Query(mode, row) : { mode : mode, sql : Str, params : List(Cell), parse : List(Cell) -> Try(row, [DecodeFailed(Str)]) }
 
-	context_checkpoint : { session : Str } -> Query([One], { through_id : I64, summary : Str })
+	context_checkpoint : { session : Str } -> Query([One], { through_id : I64, summary : Str, turn_id : Option(I64), preserve_from : Option(I64) })
 	context_checkpoint = |args| {
 		sql =
-			\\SELECT through_id, summary FROM context_checkpoints WHERE session_id = ?1
+			\\SELECT c.through_id, c.summary, t.turn_id, t.input_id AS preserve_from
+			\\FROM context_checkpoints AS c
+			\\LEFT JOIN session_messages AS m ON m.event_id = c.through_id AND m.kind = 'tool_result'
+			\\LEFT JOIN turns AS t ON t.turn_id = m.turn_id
+			\\WHERE c.session_id = ?1
 		{
 			sql,
 			params: [Text(args.session)],
 			mode: One,
 			parse: |row| match row {
-				[Integer(v0), Text(v1)] => Ok({ through_id: v0, summary: v1 })
+				[Integer(v0), Text(v1), v2, v3] => Ok({
+					through_id: v0,
+					summary: v1,
+					turn_id: match v2 {
+						Null => None
+						Integer(x) => Some(x)
+						_ => return Err(DecodeFailed("context_checkpoint.turn_id"))
+					},
+					preserve_from: match v3 {
+						Null => None
+						Integer(x) => Some(x)
+						_ => return Err(DecodeFailed("context_checkpoint.preserve_from"))
+					},
+				})
 				_ => Err(DecodeFailed("context_checkpoint"))
 			},
 		}
@@ -36,12 +53,12 @@ Queries := [].{
 		{ sql, params: [] }
 	}
 
-	second_latest_turn_end : { session : Str } -> Query([One], { end_id : Option(I64) })
-	second_latest_turn_end = |args| {
+	latest_turn_end : { session : Str } -> Query([One], { end_id : Option(I64) })
+	latest_turn_end = |args| {
 		sql =
 			\\SELECT end_id FROM turns
 			\\WHERE session_id = ?1 AND end_id IS NOT NULL
-			\\ORDER BY end_id DESC LIMIT 1 OFFSET 1
+			\\ORDER BY end_id DESC LIMIT 1
 		{
 			sql,
 			params: [Text(args.session)],
@@ -51,10 +68,10 @@ Queries := [].{
 					end_id: match v0 {
 						Null => None
 						Integer(x) => Some(x)
-						_ => return Err(DecodeFailed("second_latest_turn_end.end_id"))
+						_ => return Err(DecodeFailed("latest_turn_end.end_id"))
 					},
 				})
-				_ => Err(DecodeFailed("second_latest_turn_end"))
+				_ => Err(DecodeFailed("latest_turn_end"))
 			},
 		}
 	}
@@ -76,6 +93,67 @@ Queries := [].{
 			parse: |row| match row {
 				[Integer(v0)] => Ok({ turn_id: v0 })
 				_ => Err(DecodeFailed("require_turn_end"))
+			},
+		}
+	}
+
+	completed_tool_batch : { session : Str, after_id : I64, last_id : I64 } -> Query([One], { through_id : I64 })
+	completed_tool_batch = |args| {
+		sql =
+			\\SELECT boundary.event_id AS through_id
+			\\FROM session_messages AS boundary
+			\\WHERE boundary.session_id = ?1 AND boundary.kind = 'tool_result'
+			\\  AND boundary.event_id > ?2 AND boundary.event_id <= ?3
+			\\  AND NOT EXISTS (
+			\\      SELECT 1 FROM session_messages AS call
+			\\      WHERE call.turn_id = boundary.turn_id AND call.kind = 'tool_call'
+			\\        AND call.event_id < boundary.event_id
+			\\        AND (SELECT count(*) FROM session_messages AS result
+			\\             WHERE result.turn_id = call.turn_id AND result.kind = 'tool_result'
+			\\               AND result.call_event_id = call.event_id AND result.event_id > call.event_id
+			\\               AND result.event_id <= boundary.event_id) <> 1
+			\\  )
+			\\  AND NOT EXISTS (
+			\\      SELECT 1 FROM session_messages AS result
+			\\      LEFT JOIN session_messages AS call ON call.event_id = result.call_event_id
+			\\          AND call.turn_id = result.turn_id AND call.kind = 'tool_call' AND call.event_id < result.event_id
+			\\      WHERE result.turn_id = boundary.turn_id AND result.kind = 'tool_result'
+			\\        AND result.event_id <= boundary.event_id AND call.event_id IS NULL
+			\\  )
+			\\ORDER BY boundary.event_id DESC LIMIT 1
+		{
+			sql,
+			params: [Text(args.session), Integer(args.after_id), Integer(args.last_id)],
+			mode: One,
+			parse: |row| match row {
+				[Integer(v0)] => Ok({ through_id: v0 })
+				_ => Err(DecodeFailed("completed_tool_batch"))
+			},
+		}
+	}
+
+	covered_tool_rounds : { turn : Option(I64), through_id : I64 } -> Query([One], { rounds : I64 })
+	covered_tool_rounds = |args| {
+		sql =
+			\\SELECT count(*) AS rounds FROM (
+			\\    SELECT sum(CASE kind WHEN 'tool_call' THEN 1 ELSE -1 END) OVER (ORDER BY event_id) AS pending
+			\\    FROM session_messages
+			\\    WHERE turn_id = ?1 AND event_id <= ?2
+			\\      AND kind IN ('tool_call', 'tool_result')
+			\\) WHERE pending = 0
+		{
+			sql,
+			params: [
+				match args.turn {
+					None => Null
+					Some(v) => Integer(v)
+				},
+				Integer(args.through_id),
+			],
+			mode: One,
+			parse: |row| match row {
+				[Integer(v0)] => Ok({ rounds: v0 })
+				_ => Err(DecodeFailed("covered_tool_rounds"))
 			},
 		}
 	}
@@ -227,6 +305,49 @@ Queries := [].{
 					},
 				})
 				_ => Err(DecodeFailed("history"))
+			},
+		}
+	}
+
+	retained_receipts : { session : Str, input_id : I64, through_id : I64 } -> Query([Many], { event_id : I64, kind : Str, message_role : Option(Str), phase : Option(Str), content : Str, call_id : Option(Str), call_event_id : Option(I64) })
+	retained_receipts = |args| {
+		sql =
+			\\SELECT event_id, kind, message_role, phase, content, call_id, call_event_id
+			\\FROM session_messages
+			\\WHERE session_id = ?1 AND event_id >= ?2 AND event_id <= ?3
+			\\  AND kind IN ('message_received', 'user')
+			\\ORDER BY event_id
+		{
+			sql,
+			params: [Text(args.session), Integer(args.input_id), Integer(args.through_id)],
+			mode: Many,
+			parse: |row| match row {
+				[Integer(v0), Text(v1), v2, v3, Text(v4), v5, v6] => Ok({
+					event_id: v0,
+					kind: v1,
+					message_role: match v2 {
+						Null => None
+						Text(x) => Some(x)
+						_ => return Err(DecodeFailed("retained_receipts.message_role"))
+					},
+					phase: match v3 {
+						Null => None
+						Text(x) => Some(x)
+						_ => return Err(DecodeFailed("retained_receipts.phase"))
+					},
+					content: v4,
+					call_id: match v5 {
+						Null => None
+						Text(x) => Some(x)
+						_ => return Err(DecodeFailed("retained_receipts.call_id"))
+					},
+					call_event_id: match v6 {
+						Null => None
+						Integer(x) => Some(x)
+						_ => return Err(DecodeFailed("retained_receipts.call_event_id"))
+					},
+				})
+				_ => Err(DecodeFailed("retained_receipts"))
 			},
 		}
 	}

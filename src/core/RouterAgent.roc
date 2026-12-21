@@ -3,21 +3,12 @@ import Conversation
 import "../../platform/repl/router/Tools.roc" as router_tools : Str
 
 RouterAgent := [].{
-	format_history : List(Conversation.Item) -> List(Conversation.Item)
-	format_history = |history| history.map(format_message)
-
 	model! : Str, Conversation => Try(Conversation.Block, Str)
 	model! = |key, conversation| AgentIO.request!(key, router_tools, prompt(conversation.history))
 }
 
 prompt : List(Conversation.Item) -> List(Conversation.Item)
-prompt = |history| RouterAgent.format_history(history).prepend(Message({ role: Developer, content: instructions }))
-
-format_message : Conversation.Item -> Conversation.Item
-format_message = |item| match item {
-	Message({ role, content }) => Message({ role: User, content: Json.to_str({ message: { role: Conversation.role_name(role), content } }) })
-	_ => item
-}
+prompt = |history| Conversation.with_roles(history).prepend(Message({ role: Developer, content: instructions }))
 
 expect {
 	opening = { role: User, content: "start" }
