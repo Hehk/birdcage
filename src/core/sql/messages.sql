@@ -13,7 +13,7 @@ ORDER BY event_id;
 SELECT event_id, kind, message_role, phase, content, call_id, call_event_id
 FROM session_messages
 WHERE session_id = sqlc.arg(session) AND event_id >= sqlc.arg(input_id) AND event_id <= sqlc.arg(through_id)
-  AND kind IN ('message_received', 'user')
+  AND kind IN ('message_received', 'user') AND (CAST(sqlc.arg(keep_receipts) AS INTEGER) = 1 OR kind = 'user')
 ORDER BY event_id;
 
 -- name: read_dialogue :many

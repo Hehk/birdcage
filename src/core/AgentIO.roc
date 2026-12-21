@@ -1,8 +1,11 @@
+import Conversation
 import OpenAI
 
 AgentIO := [].{
+	Response : Try(OpenAI.Completion, [ContextLengthExceeded(Str), ModelError(Str)])
 
-	request! = |key, tools, input| OpenAI.request!(
+	request! : Str, Str, List(Conversation.Item) => Response
+	request! = |key, tools, input| OpenAI.request_with_usage!(
 		key,
 		{
 			model: "gpt-6.2-sol",
@@ -13,7 +16,13 @@ AgentIO := [].{
 			reasoning: { effort: "medium" },
 			tools: [repl_tool(tools)],
 		},
-	).map_err(OpenAI.error_message)
+	).map_err(model_error)
+}
+
+model_error : OpenAI.Error -> [ContextLengthExceeded(Str), ModelError(Str)]
+model_error = |error| match error {
+	ContextLengthExceeded(detail) => ContextLengthExceeded(detail)
+	_ => ModelError(OpenAI.error_message(error))
 }
 
 ReplTool : { type : Str, name : Str, strict : Bool, description : Str, parameters : { type : Str, properties : { source : { type : Str } }, required : List(Str), additionalProperties : Bool } }
@@ -26,6 +35,9 @@ repl_tool = |api| {
 	description: "Write only the body of Roc main! in source. Birdcage supplies the app, platform, imports and braces. No Markdown fences. Your platform\n\n```roc\n${api}```",
 	parameters: { type: "object", properties: { source: { type: "string" } }, required: ["source"], additionalProperties: False },
 }
+
+expect model_error(ContextLengthExceeded("request too large")) == ContextLengthExceeded("request too large")
+expect model_error(HttpError(400, "unrelated bad request")) == ModelError("OpenAI HTTP 400: unrelated bad request")
 
 expect {
 	encoded = Json.to_str([repl_tool("Tools")])

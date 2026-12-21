@@ -3,7 +3,7 @@ import Conversation
 import "../../platform/repl/router/Tools.roc" as router_tools : Str
 
 RouterAgent := [].{
-	model! : Str, Conversation => Try(Conversation.Block, Str)
+	model! : Str, Conversation => AgentIO.Response
 	model! = |key, conversation| AgentIO.request!(key, router_tools, prompt(conversation.history))
 }
 

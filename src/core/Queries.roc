@@ -5,20 +5,20 @@ Queries := [].{
 	Command : { sql : Str, params : List(Cell) }
 	Query(mode, row) : { mode : mode, sql : Str, params : List(Cell), parse : List(Cell) -> Try(row, [DecodeFailed(Str)]) }
 
-	context_checkpoint : { session : Str } -> Query([One], { through_id : I64, summary : Str, turn_id : Option(I64), preserve_from : Option(I64) })
+	context_checkpoint : { session : Str } -> Query([One], { through_id : I64, summary : Str, turn_id : Option(I64), preserve_from : Option(I64), keep_receipts : I64 })
 	context_checkpoint = |args| {
 		sql =
-			\\SELECT c.through_id, c.summary, t.turn_id, t.input_id AS preserve_from
+			\\SELECT c.through_id, c.summary, t.turn_id, t.input_id AS preserve_from, c.keep_receipts
 			\\FROM context_checkpoints AS c
 			\\LEFT JOIN session_messages AS m ON m.event_id = c.through_id AND m.kind = 'tool_result'
-			\\LEFT JOIN turns AS t ON t.turn_id = m.turn_id
+			\\LEFT JOIN turns AS t ON t.turn_id = coalesce(c.request_turn, m.turn_id)
 			\\WHERE c.session_id = ?1
 		{
 			sql,
 			params: [Text(args.session)],
 			mode: One,
 			parse: |row| match row {
-				[Integer(v0), Text(v1), v2, v3] => Ok({
+				[Integer(v0), Text(v1), v2, v3, Integer(v4)] => Ok({
 					through_id: v0,
 					summary: v1,
 					turn_id: match v2 {
@@ -31,19 +31,33 @@ Queries := [].{
 						Integer(x) => Some(x)
 						_ => return Err(DecodeFailed("context_checkpoint.preserve_from"))
 					},
+					keep_receipts: v4,
 				})
 				_ => Err(DecodeFailed("context_checkpoint"))
 			},
 		}
 	}
 
-	save_context_checkpoint : { session : Str, through_id : I64, summary : Str } -> Command
+	save_context_checkpoint : { session : Str, through_id : I64, summary : Str, request_turn : Option(I64), keep_receipts : I64 } -> Command
 	save_context_checkpoint = |args| {
 		sql =
-			\\INSERT INTO context_checkpoints (session_id, through_id, summary)
-			\\VALUES (?1, ?2, ?3)
-			\\ON CONFLICT (session_id) DO UPDATE SET through_id = excluded.through_id, summary = excluded.summary
-		{ sql, params: [Text(args.session), Integer(args.through_id), Text(args.summary)] }
+			\\INSERT INTO context_checkpoints (session_id, through_id, summary, request_turn, keep_receipts)
+			\\VALUES (?1, ?2, ?3, ?4, ?5)
+			\\ON CONFLICT (session_id) DO UPDATE SET through_id = excluded.through_id, summary = excluded.summary,
+			\\    request_turn = excluded.request_turn, keep_receipts = excluded.keep_receipts
+		{
+			sql,
+			params: [
+				Text(args.session),
+				Integer(args.through_id),
+				Text(args.summary),
+				match args.request_turn {
+					None => Null
+					Some(v) => Integer(v)
+				},
+				Integer(args.keep_receipts),
+			],
+		}
 	}
 
 	clear_context_checkpoints : () -> Command
@@ -53,27 +67,87 @@ Queries := [].{
 		{ sql, params: [] }
 	}
 
-	latest_turn_end : { session : Str } -> Query([One], { end_id : Option(I64) })
-	latest_turn_end = |args| {
+	model_input : { session : Str } -> Query([One], { turn_id : I64, input_id : I64, end_id : Option(I64), through_id : I64, input_tokens : Option(I64) })
+	model_input = |args| {
 		sql =
-			\\SELECT end_id FROM turns
-			\\WHERE session_id = ?1 AND end_id IS NOT NULL
-			\\ORDER BY end_id DESC LIMIT 1
+			\\SELECT i.turn_id, t.input_id, t.end_id, i.through_id, i.input_tokens
+			\\FROM model_inputs AS i JOIN turns AS t ON t.turn_id = i.turn_id
+			\\WHERE i.session_id = ?1
 		{
 			sql,
 			params: [Text(args.session)],
 			mode: One,
 			parse: |row| match row {
-				[v0] => Ok({
-					end_id: match v0 {
+				[Integer(v0), Integer(v1), v2, Integer(v3), v4] => Ok({
+					turn_id: v0,
+					input_id: v1,
+					end_id: match v2 {
 						Null => None
 						Integer(x) => Some(x)
-						_ => return Err(DecodeFailed("latest_turn_end.end_id"))
+						_ => return Err(DecodeFailed("model_input.end_id"))
+					},
+					through_id: v3,
+					input_tokens: match v4 {
+						Null => None
+						Integer(x) => Some(x)
+						_ => return Err(DecodeFailed("model_input.input_tokens"))
 					},
 				})
-				_ => Err(DecodeFailed("latest_turn_end"))
+				_ => Err(DecodeFailed("model_input"))
 			},
 		}
+	}
+
+	last_visible_input : { session : Str } -> Query([One], { event_id : I64 })
+	last_visible_input = |args| {
+		sql =
+			\\SELECT event_id FROM session_messages
+			\\WHERE session_id = ?1 AND kind <> 'user'
+			\\ORDER BY event_id DESC LIMIT 1
+		{
+			sql,
+			params: [Text(args.session)],
+			mode: One,
+			parse: |row| match row {
+				[Integer(v0)] => Ok({ event_id: v0 })
+				_ => Err(DecodeFailed("last_visible_input"))
+			},
+		}
+	}
+
+	save_model_input : { session : Str, turn : I64, through_id : I64, input_tokens : Option(I64) } -> Command
+	save_model_input = |args| {
+		sql =
+			\\INSERT INTO model_inputs (session_id, turn_id, through_id, input_tokens)
+			\\VALUES (?1, ?2, ?3, ?4)
+			\\ON CONFLICT (session_id) DO UPDATE SET turn_id = excluded.turn_id,
+			\\    through_id = excluded.through_id, input_tokens = excluded.input_tokens
+		{
+			sql,
+			params: [
+				Text(args.session),
+				Integer(args.turn),
+				Integer(args.through_id),
+				match args.input_tokens {
+					None => Null
+					Some(v) => Integer(v)
+				},
+			],
+		}
+	}
+
+	forget_model_input : { session : Str } -> Command
+	forget_model_input = |args| {
+		sql =
+			\\DELETE FROM model_inputs WHERE session_id = ?1
+		{ sql, params: [Text(args.session)] }
+	}
+
+	clear_model_inputs : () -> Command
+	clear_model_inputs = || {
+		sql =
+			\\DELETE FROM model_inputs
+		{ sql, params: [] }
 	}
 
 	require_turn_end : { session : Str, through_id : Option(I64) } -> Query([One], { turn_id : I64 })
@@ -97,13 +171,13 @@ Queries := [].{
 		}
 	}
 
-	completed_tool_batch : { session : Str, after_id : I64, last_id : I64 } -> Query([One], { through_id : I64 })
+	completed_tool_batch : { session : Str, through_id : I64 } -> Query([One], { through_id : I64 })
 	completed_tool_batch = |args| {
 		sql =
 			\\SELECT boundary.event_id AS through_id
 			\\FROM session_messages AS boundary
 			\\WHERE boundary.session_id = ?1 AND boundary.kind = 'tool_result'
-			\\  AND boundary.event_id > ?2 AND boundary.event_id <= ?3
+			\\  AND boundary.event_id = ?2
 			\\  AND NOT EXISTS (
 			\\      SELECT 1 FROM session_messages AS call
 			\\      WHERE call.turn_id = boundary.turn_id AND call.kind = 'tool_call'
@@ -120,10 +194,9 @@ Queries := [].{
 			\\      WHERE result.turn_id = boundary.turn_id AND result.kind = 'tool_result'
 			\\        AND result.event_id <= boundary.event_id AND call.event_id IS NULL
 			\\  )
-			\\ORDER BY boundary.event_id DESC LIMIT 1
 		{
 			sql,
-			params: [Text(args.session), Integer(args.after_id), Integer(args.last_id)],
+			params: [Text(args.session), Integer(args.through_id)],
 			mode: One,
 			parse: |row| match row {
 				[Integer(v0)] => Ok({ through_id: v0 })
@@ -309,17 +382,17 @@ Queries := [].{
 		}
 	}
 
-	retained_receipts : { session : Str, input_id : I64, through_id : I64 } -> Query([Many], { event_id : I64, kind : Str, message_role : Option(Str), phase : Option(Str), content : Str, call_id : Option(Str), call_event_id : Option(I64) })
+	retained_receipts : { session : Str, input_id : I64, through_id : I64, keep_receipts : I64 } -> Query([Many], { event_id : I64, kind : Str, message_role : Option(Str), phase : Option(Str), content : Str, call_id : Option(Str), call_event_id : Option(I64) })
 	retained_receipts = |args| {
 		sql =
 			\\SELECT event_id, kind, message_role, phase, content, call_id, call_event_id
 			\\FROM session_messages
 			\\WHERE session_id = ?1 AND event_id >= ?2 AND event_id <= ?3
-			\\  AND kind IN ('message_received', 'user')
+			\\  AND kind IN ('message_received', 'user') AND (CAST(?4 AS INTEGER) = 1 OR kind = 'user')
 			\\ORDER BY event_id
 		{
 			sql,
-			params: [Text(args.session), Integer(args.input_id), Integer(args.through_id)],
+			params: [Text(args.session), Integer(args.input_id), Integer(args.through_id), Integer(args.keep_receipts)],
 			mode: Many,
 			parse: |row| match row {
 				[Integer(v0), Text(v1), v2, v3, Text(v4), v5, v6] => Ok({

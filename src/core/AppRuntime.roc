@@ -100,9 +100,9 @@ drain! = |inbox, storage, key, initial, effects| {
 
 load! : Storage, Str => Try(App.Opening, Str)
 load! = |storage, session| {
-	{ id, opening, conversation, first_turn_id, auto_title } = restore!(storage, session).map_err(Storage.error_message)?
+	{ id, opening, conversation, first_turn_id, auto_title, input_tokens } = restore!(storage, session).map_err(Storage.error_message)?
 	if session == App.router_session_id {
-		return Ok({ id, conversation, follow_up: None })
+		return Ok({ id, conversation, input_tokens, follow_up: None })
 	}
 	Session.prepare_workspace!(storage, session).map_err(|error| workspace_error(session, error))?
 	follow_up = if first_turn_id == id and auto_title.is_empty() {
@@ -110,14 +110,14 @@ load! = |storage, session| {
 	} else {
 		None
 	}
-	Ok({ id, conversation, follow_up })
+	Ok({ id, conversation, input_tokens, follow_up })
 }
 
 restore! = |storage, session| {
-	{ id, input_id, messages, first_turn_id, auto_title, summary, initial_round } = Storage.open_turn!(storage, session)?
+	{ id, input_id, messages, first_turn_id, auto_title, summary, initial_round, input_tokens } = Storage.open_turn!(storage, session)?
 	{ opening, events } = conversation_input(input_id, messages).map_err(|detail| DecodeFailed(detail))?
 	conversation = Conversation.restore(summary, initial_round, events).map_err(|detail| DecodeFailed(detail))?
-	Ok({ id, opening, conversation, first_turn_id, auto_title })
+	Ok({ id, opening, conversation, first_turn_id, auto_title, input_tokens })
 }
 
 conversation_input : I64, List(Storage.SessionMessage) -> Try({ opening : Str, events : List(Conversation.Event) }, Str)
@@ -185,7 +185,7 @@ commit! = |storage, session, turn, write| match write {
 		restored = restore!(storage, session)?
 		Ok(ContextSaved(restored.conversation))
 	}
-	Accept(items) => {
+	Accept(items, input_tokens) => {
 		replies = items.map(|item| Reply(item))
 		finished = Conversation.ends_turn(items)
 		changes = if finished {
@@ -193,13 +193,13 @@ commit! = |storage, session, turn, write| match write {
 		} else {
 			replies
 		}
-		match storage.append_events!(session, turn, changes)? {
+		match storage.append_events!(session, turn, Response(input_tokens, changes))? {
 			Appended(events) => Ok(BlockAccepted(events.keep_if(is_tool_call).map(|row| row.id)))
 			AlreadyClosed if finished => Ok(BlockAccepted([]))
 			AlreadyClosed => Err(TurnNotFound(turn))
 		}
 	}
-	Save(call, output) => match storage.append_events!(session, turn, [Result(call.event_id, output)])? {
+	Save(call, output) => match storage.append_events!(session, turn, Step(Result(call.event_id, output)))? {
 		Appended(_) => Ok(ResultSaved)
 		AlreadyClosed => Err(TurnNotFound(turn))
 	}
@@ -209,7 +209,7 @@ commit! = |storage, session, turn, write| match write {
 		} else {
 			"Session ${session} failed: ${detail}"
 		}
-		_ = storage.append_events!(session, turn, [Failed(message)])?
+		_ = storage.append_events!(session, turn, Step(Failed(message)))?
 		Ok(FailureSaved)
 	}
 }
@@ -237,7 +237,12 @@ perform! = |inbox, storage, key, id, request, job| {
 	router = id == App.router_session_id
 	event = match job {
 		Compact => {
-			result = match compact!(storage, key, id, request.turn) {
+			format = if router {
+				Conversation.with_roles
+			} else {
+				|items| items
+			}
+			result = match compact!(storage, key, id, request.turn, format) {
 				Ok(value) => value
 				Err(detail) => {
 					Stderr.line!("Session ${id}: compaction skipped: ${detail}")
@@ -274,15 +279,15 @@ perform! = |inbox, storage, key, id, request, job| {
 	}
 }
 
-compact! : Storage, Str, Str, I64 => Try([None, Some(AgentSession.Checkpoint)], Str)
-compact! = |storage, key, session, turn| {
+compact! : Storage, Str, Str, I64, (List(Conversation.Item) -> List(Conversation.Item)) => Try([None, Some(AgentSession.Checkpoint)], Str)
+compact! = |storage, key, session, turn, format| {
 	input = match storage.compaction_input!(session, turn) {
 		Ok(value) => value
 		Err(CompactionUnavailable) => return Ok(None)
 		Err(error) => return Err(Storage.error_message(error))
 	}
 	prior = Conversation.restore(input.summary, 0, input.events)?
-	summary = Compaction.summarize!(key, Conversation.with_roles(prior.history))?
+	summary = Compaction.summarize!(key, format(prior.history))?
 	Ok(Some({ through_id: input.through_id, summary }))
 }
 

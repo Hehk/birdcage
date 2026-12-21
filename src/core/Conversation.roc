@@ -76,9 +76,8 @@ Conversation := {
 		self
 	}
 
-	block : Try(Block, Str) -> Try(Block, Str)
-	block = |response| {
-		replies = response?
+	block : Block -> Try(Block, Str)
+	block = |replies| {
 		var $ids = []
 		for reply in replies {
 			match reply {

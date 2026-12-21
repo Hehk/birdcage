@@ -35,6 +35,7 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 		db,
 		|| {
 			for command in [
+				Queries.clear_model_inputs(),
 				Queries.clear_context_checkpoints(),
 				Queries.clear_work(),
 				Queries.clear_messages(),
@@ -87,7 +88,7 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 
 	SessionMessage : { id : I64, item : Conversation.Event }
 
-	open_turn! : Storage, Str => Try({ id : I64, input_id : I64, messages : List(SessionMessage), first_turn_id : I64, auto_title : Str, summary : Option(Str), initial_round : U64 }, Error)
+	open_turn! : Storage, Str => Try({ id : I64, input_id : I64, messages : List(SessionMessage), first_turn_id : I64, auto_title : Str, summary : Option(Str), initial_round : U64, input_tokens : Option(I64) }, Error)
 	open_turn! = |Storage.{ db, .. }, session| transaction!(
 		db,
 		|| {
@@ -112,7 +113,11 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 				Some(first) => first
 				None => id
 			}
-			Ok({ id, input_id, messages, first_turn_id, auto_title: work.auto_title, summary: checkpoint.summary, initial_round })
+			input_tokens = match Database.optional!(db, Queries.model_input({ session: session }))? {
+				Some(input) => input.input_tokens
+				None => None
+			}
+			Ok({ id, input_id, messages, first_turn_id, auto_title: work.auto_title, summary: checkpoint.summary, initial_round, input_tokens })
 		},
 	)
 
@@ -126,37 +131,47 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 				return Err(CompactionUnavailable)
 			}
 			checkpoint = checkpoint!(db, session)?
-			# The session has only one open turn, so this range cannot include another turn's tool results.
-			batch = Database.optional!(db, Queries.completed_tool_batch({ session, after_id: I64.max(checkpoint.after_id, turn), last_id: state.tail_id }))?
-			(through_id, preserve_from) = match batch {
-				Some(batch_end) => (batch_end.through_id, Some(state.input_id))
-				None => match Database.optional!(db, Queries.latest_turn_end({ session: session }))? {
-					Some({ end_id: Some(id) }) if id > checkpoint.after_id => (id, None)
-					_ => return Err(CompactionUnavailable)
-				}
+			input = match Database.optional!(db, Queries.model_input({ session: session }))? {
+				Some(row) if row.through_id > checkpoint.after_id => row
+				_ => return Err(CompactionUnavailable)
 			}
+			through_id = input.through_id
 			messages = history!(db, session, checkpoint, Some(through_id))?
-			# The same receipts are replayed verbatim by history! after the checkpoint is saved.
+			# Direct deliveries were hidden from this request. Keep open-turn instructions verbatim too.
 			var $events = []
 			for { id, item } in messages {
-				match (preserve_from, item) {
-					(Some(start), Message(_)) if id >= start => {}
+				match item {
+					Message({ role, .. }) if id >= input.input_id and (role == Direct or input.turn_id == turn) => {}
 					_ => {
 						$events = $events.append(item)
 					}
 				}
 			}
+			if $events.is_empty() {
+				return Err(CompactionUnavailable)
+			}
 			Ok({ through_id, summary: checkpoint.summary, events: $events })
 		},
 	)
 
-	append_events! : Storage, Str, I64, List(SessionEvent.Change) => Try([Appended(List({ id : I64, event : SessionEvent.Event })), AlreadyClosed], Error)
-	append_events! = |Storage.{ db, .. }, session, turn, changes| transaction!(
+	Batch : [Response(Option(I64), List(SessionEvent.Change)), Step(SessionEvent.Change)]
+
+	append_events! : Storage, Str, I64, Batch => Try([Appended(List({ id : I64, event : SessionEvent.Event })), AlreadyClosed], Error)
+	append_events! = |Storage.{ db, .. }, session, turn, batch| transaction!(
 		db,
 		|| {
 			state = turn_state!(db, session, turn)?
 			if state.end_id != None {
 				return Ok(AlreadyClosed)
+			}
+			changes = match batch {
+				Step(change) => [change]
+				Response(input_tokens, replies) => {
+					# The owner discards replies interrupted by a new receipt. Snapshot before appending any output.
+					last = Database.one!(db, Queries.last_visible_input({ session: session }))?
+					_ = append!(db, ModelInputAccepted({ session_id: session, turn_id: turn, through_id: last.event_id, input_tokens }))?
+					replies
+				}
 			}
 			var $parent = state.tail_id
 			var $appended = []
@@ -242,9 +257,9 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 	error_message = |error| match error {
 		NotFound => "Session not found"
 		InputUnavailable => "No pending input"
-		CompactionUnavailable => "No new closed turns or completed tool batches eligible for context compaction"
+		CompactionUnavailable => "No accepted model input available for compaction"
 		BlankCompactionSummary => "Context compaction summary must not be blank"
-		InvalidCompactionBoundary(id) => "Context compaction boundary ${id.to_str()} must advance to a closed turn outcome or completed tool batch in this session"
+		InvalidCompactionBoundary(id) => "Context compaction boundary ${id.to_str()} must advance to a valid model input in this session"
 		UnexpectedRow => "Unexpected SQLite row"
 		DecodeFailed(name) => "Unexpected SQLite row for ${name}"
 		UnknownEvent(kind) => "Unexpected session event: ${kind}"
@@ -311,6 +326,14 @@ apply_event! = |db, event_id, stamp, event| match event {
 	}
 	TurnSucceeded(p) => finish!(db, p, event_id, "succeeded", "")
 	TurnFailed(p) => finish!(db, p, event_id, "failed", p.detail)
+	ModelInputAccepted({ session_id, turn_id, through_id, input_tokens }) => {
+		state = turn_state!(db, session_id, turn_id)?
+		last = Database.one!(db, Queries.last_visible_input({ session: session_id }))?
+		if state.end_id != None or last.event_id != through_id or (state.tail_id != state.input_id and !completed_batch!(db, session_id, state.tail_id)?) {
+			return Err(InvalidCompactionBoundary(through_id))
+		}
+		Database.execute!(db, Queries.save_model_input({ session: session_id, turn: turn_id, through_id, input_tokens }))
+	}
 	ContextCompacted({ session_id, through_id, summary }) => {
 		_ = Database.one!(db, Queries.require_live_session({ id: session_id }))?
 		if summary.trim().is_empty() {
@@ -320,24 +343,42 @@ apply_event! = |db, event_id, stamp, event| match event {
 		if through_id <= after_id {
 			return Err(InvalidCompactionBoundary(through_id))
 		}
-		end = Database.optional!(db, Queries.require_turn_end({ session: session_id, through_id: Some(through_id) }))?
-		if end == None and Database.optional!(db, Queries.completed_tool_batch({ session: session_id, after_id: through_id - 1, last_id: through_id }))? == None {
-			return Err(InvalidCompactionBoundary(through_id))
+		(request_turn, keep_receipts) = match Database.optional!(db, Queries.model_input({ session: session_id }))? {
+			Some(input) if input.through_id == through_id => (
+				Some(input.turn_id),
+				if input.end_id == None {
+					1.I64
+				} else {
+					0.I64
+				},
+			)
+			Some(_) => return Err(InvalidCompactionBoundary(through_id))
+			None => {
+				# Older checkpoints predate recorded model inputs.
+				end = Database.optional!(db, Queries.require_turn_end({ session: session_id, through_id: Some(through_id) }))?
+				if end == None and !completed_batch!(db, session_id, through_id)? {
+					return Err(InvalidCompactionBoundary(through_id))
+				}
+				(None, 1.I64)
+			}
 		}
-		Database.execute!(db, Queries.save_context_checkpoint({ session: session_id, through_id, summary }))
+		Database.execute!(db, Queries.save_context_checkpoint({ session: session_id, through_id, summary, request_turn, keep_receipts }))?
+		Database.execute!(db, Queries.forget_model_input({ session: session_id }))
 	}
 }
 
+completed_batch! = |db, session, id| Ok(Database.optional!(db, Queries.completed_tool_batch({ session, through_id: id }))? != None)
+
 checkpoint! = |db, session| match Database.optional!(db, Queries.context_checkpoint({ session: session }))? {
-	Some({ through_id, summary, turn_id, preserve_from }) => Ok({ after_id: through_id, summary: Some(summary), turn_id, preserve_from })
-	None => Ok({ after_id: 0.I64, summary: None, turn_id: None, preserve_from: None })
+	Some({ through_id, summary, turn_id, preserve_from, keep_receipts }) => Ok({ after_id: through_id, summary: Some(summary), turn_id, preserve_from, keep_receipts })
+	None => Ok({ after_id: 0.I64, summary: None, turn_id: None, preserve_from: None, keep_receipts: 0.I64 })
 }
 
-history! = |db, session, { after_id, preserve_from, .. }, through_id| {
+history! = |db, session, { after_id, preserve_from, keep_receipts, .. }, through_id| {
 	var $messages = []
 	match preserve_from {
 		Some(input_id) => {
-			for row in Database.many!(db, Queries.retained_receipts({ session, input_id, through_id: after_id }))? {
+			for row in Database.many!(db, Queries.retained_receipts({ session, input_id, through_id: after_id, keep_receipts }))? {
 				$messages = $messages.append({ id: row.event_id, item: conversation_item(row)? })
 			}
 		}

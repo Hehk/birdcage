@@ -6,6 +6,8 @@ import "../../migrations/0002_context_checkpoints.up.sql" as m2_up : Str
 import "../../migrations/0002_context_checkpoints.down.sql" as m2_down : Str
 import "../../migrations/0003_tool_checkpoints.up.sql" as m3_up : Str
 import "../../migrations/0003_tool_checkpoints.down.sql" as m3_down : Str
+import "../../migrations/0004_model_inputs.up.sql" as m4_up : Str
+import "../../migrations/0004_model_inputs.down.sql" as m4_down : Str
 
 MigrationRegistry := [].{
 	entries : List(Migrations.Entry)
@@ -13,5 +15,6 @@ MigrationRegistry := [].{
 		{ number: 1, name: "session_messages", up: Sql(m1_up), down: Irreversible(m1_down.trim().drop_prefix("-- irreversible:").trim()) },
 		{ number: 2, name: "context_checkpoints", up: Sql(m2_up), down: Sql(m2_down) },
 		{ number: 3, name: "tool_checkpoints", up: Sql(m3_up), down: Sql(m3_down) },
+		{ number: 4, name: "model_inputs", up: Sql(m4_up), down: Sql(m4_down) },
 	]
 }
