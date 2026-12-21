@@ -22,14 +22,14 @@ Queries := [].{
 		}
 	}
 
-	replay_page : { after_id : I64 } -> Query([Many], { event_id : I64, created_at : Str, version : I64, data : Str })
+	replay_page : { after_id : I64, page_size : I64 } -> Query([Many], { event_id : I64, created_at : Str, version : I64, data : Str })
 	replay_page = |args| {
 		sql =
 			\\SELECT event_id, created_at, version, data FROM events
-			\\WHERE event_id > ?1 ORDER BY event_id LIMIT 256
+			\\WHERE event_id > ?1 ORDER BY event_id LIMIT ?2
 		{
 			sql,
-			params: [Integer(args.after_id)],
+			params: [Integer(args.after_id), Integer(args.page_size)],
 			mode: Many,
 			parse: |row| match row {
 				[Integer(v0), Text(v1), Integer(v2), Text(v3)] => Ok({ event_id: v0, created_at: v1, version: v2, data: v3 })

@@ -30,6 +30,10 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 		}
 	}
 
+	EventRow : { event_id : I64, created_at : Str, version : I64, data : Str }
+	replay_page! : Storage, I64, I64 => Try(List(EventRow), Error)
+	replay_page! = |Storage.{ db, .. }, after_id, page_size| Database.many!(db, Queries.replay_page({ after_id, page_size }))
+
 	rebuild! : Storage => Try({}, Error)
 	rebuild! = |Storage.{ db, .. }| transaction!(
 		db,
@@ -45,7 +49,7 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 			var $after_id = 0.I64
 			var $more = True
 			while $more {
-				page = Database.many!(db, Queries.replay_page({ after_id: $after_id }))?
+				page = Database.many!(db, Queries.replay_page({ after_id: $after_id, page_size: 256 }))?
 				$more = !page.is_empty()
 				for { event_id, created_at, version, data } in page {
 					apply_event!(db, event_id, created_at, decode_event(event_id, version, data)?)?
