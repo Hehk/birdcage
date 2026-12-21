@@ -42,12 +42,55 @@ fn unit(comptime T: type, code: c_int) T {
 export fn roc_sqlite_version() h.Str {
     return h.str(std.mem.span(c.sqlite3_libversion()));
 }
+fn privacyFailure(path: []const u8, operation: []const u8, detail: []const u8) Id {
+    const msg = std.fmt.allocPrint(h.A, "{s} {s}: {s}", .{ operation, path, detail }) catch
+        return status(Id, c.SQLITE_NOMEM);
+    defer h.A.free(msg);
+    return failure(Id, c.SQLITE_CANTOPEN, msg);
+}
+fn fileFailure(path: []const u8, operation: []const u8, err: c_int) Id {
+    return privacyFailure(path, operation, std.mem.span(c.strerror(err)));
+}
+fn privateFile(path: [:0]const u8, create: bool) ?Id {
+    const flags = c.O_RDONLY | c.O_NOFOLLOW | c.O_NONBLOCK | c.O_CLOEXEC;
+    const fd = if (create)
+        c.open(path.ptr, flags | c.O_CREAT, @as(c_uint, 0o600))
+    else
+        c.open(path.ptr, flags);
+    if (fd < 0) {
+        const err = c.__errno_location().*;
+        if (!create and err == c.ENOENT) return null;
+        return fileFailure(path, "open", err);
+    }
+    defer _ = c.close(fd);
+    var st: c.struct_stat = undefined;
+    if (c.fstat(fd, &st) != 0) return fileFailure(path, "stat", c.__errno_location().*);
+    if ((st.st_mode & c.S_IFMT) != c.S_IFREG or st.st_uid != c.geteuid() or st.st_nlink != 1)
+        return privacyFailure(path, "validate", "expected a regular file owned by the effective user with one link");
+    const mode = st.st_mode & 0o7777;
+    const owner_mode = mode & 0o700;
+    if (mode != owner_mode and c.fchmod(fd, owner_mode) != 0)
+        return fileFailure(path, "restrict permissions on", c.__errno_location().*);
+    return null;
+}
 export fn roc_sqlite_open(path: h.Str) Id {
     defer path.decref(&h.host);
     const s = h.cstr(path.asSlice()) catch return status(Id, c.SQLITE_MISUSE);
     defer h.A.free(s);
+    if (s.len == 0 or std.mem.eql(u8, s, ":memory:") or std.mem.startsWith(u8, s, "file:"))
+        return failure(Id, c.SQLITE_MISUSE, "expected a SQLite database file path");
+
+    // Closing a separate descriptor could drop an active SQLite connection's POSIX locks.
+    if (connections.count() != 0) return failure(Id, c.SQLITE_BUSY, "a SQLite connection is already open");
+    if (privateFile(s, true)) |err| return err;
+    for ([_][]const u8{ "-wal", "-shm", "-journal" }) |suffix| {
+        const sidecar = std.fmt.allocPrintSentinel(h.A, "{s}{s}", .{ s, suffix }, 0) catch
+            return status(Id, c.SQLITE_NOMEM);
+        defer h.A.free(sidecar);
+        if (privateFile(sidecar, false)) |err| return err;
+    }
     var db: ?*c.sqlite3 = null;
-    const rc = c.sqlite3_open(s.ptr, &db);
+    const rc = c.sqlite3_open_v2(s.ptr, &db, c.SQLITE_OPEN_READWRITE | c.SQLITE_OPEN_NOFOLLOW, null);
     if (rc != c.SQLITE_OK) {
         defer _ = c.sqlite3_close(db);
         return status(Id, rc);

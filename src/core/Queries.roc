@@ -177,6 +177,52 @@ Queries := [].{
 		}
 	}
 
+	repl_program : { call_event_id : I64 } -> Query([One], { bundle : List(U8) })
+	repl_program = |args| {
+		sql =
+			\\SELECT bundle FROM repl_programs WHERE call_event_id = ?1
+		{
+			sql,
+			params: [Integer(args.call_event_id)],
+			mode: One,
+			parse: |row| match row {
+				[Blob(v0)] => Ok({ bundle: v0 })
+				_ => Err(DecodeFailed("repl_program"))
+			},
+		}
+	}
+
+	save_repl_program : { call_event_id : I64, source : Str, bundle : List(U8) } -> Command
+	save_repl_program = |args| {
+		sql =
+			\\INSERT INTO repl_programs (call_event_id, source, bundle)
+			\\VALUES (?1, ?2, ?3)
+		{ sql, params: [Integer(args.call_event_id), Text(args.source), Blob(args.bundle)] }
+	}
+
+	repl_replies : { call_event_id : I64 } -> Query([Many], { step : I64, ok : I64, text : Str })
+	repl_replies = |args| {
+		sql =
+			\\SELECT step, ok, text FROM repl_replies WHERE call_event_id = ?1 ORDER BY step
+		{
+			sql,
+			params: [Integer(args.call_event_id)],
+			mode: Many,
+			parse: |row| match row {
+				[Integer(v0), Integer(v1), Text(v2)] => Ok({ step: v0, ok: v1, text: v2 })
+				_ => Err(DecodeFailed("repl_replies"))
+			},
+		}
+	}
+
+	append_repl_reply : { call_event_id : I64, step : I64, ok : I64, text : Str, journal_bytes : I64 } -> Command
+	append_repl_reply = |args| {
+		sql =
+			\\INSERT INTO repl_replies (call_event_id, step, ok, text, journal_bytes)
+			\\VALUES (?1, ?2, ?3, ?4, ?5)
+		{ sql, params: [Integer(args.call_event_id), Integer(args.step), Integer(args.ok), Text(args.text), Integer(args.journal_bytes)] }
+	}
+
 	routing_candidates : { term : Str } -> Query([Many], { id : Str, title : Str, summary : Str, opening : Option(Str), latest_outcome : Option(Str), active_instruction : Option(Str) })
 	routing_candidates = |args| {
 		sql =

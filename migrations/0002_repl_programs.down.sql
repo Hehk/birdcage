@@ -1,0 +1,1 @@
+-- irreversible: Downgrading would discard SQLite-only REPL recovery data
