@@ -4,7 +4,6 @@ import Database
 import Queries
 import Migrations
 import MigrationRegistry
-import ReplHistory
 import SessionEvent
 
 Storage := { db : Sqlite.Connection, directory : Str }.{
@@ -194,15 +193,10 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 		},
 	)
 
-	ReplPin : [Missing, Legacy, Pinned(List(U8))]
-	repl_pin! : Storage, I64 => Try(ReplPin, Error)
-	repl_pin! = |Storage.{ db, .. }, call_event_id| match Database.optional!(db, Queries.repl_pin({ call_event_id: call_event_id }))? {
-		None => Ok(Missing)
-		Some({ bundle: None }) => Ok(Legacy)
-		Some({ bundle: Some(bundle) }) => Ok(Pinned(bundle))
-	}
+	repl_program! : Storage, I64 => Try(Option({ bundle : List(U8) }), Error)
+	repl_program! = |Storage.{ db, .. }, call_event_id| Database.optional!(db, Queries.repl_program({ call_event_id: call_event_id }))
 
-	repl_replies! : Storage, I64 => Try(List(ReplHistory.Outcome), Error)
+	repl_replies! : Storage, I64 => Try(List(Try(Str, Str)), Error)
 	repl_replies! = |Storage.{ db, .. }, call_event_id| {
 		var $replies = []
 		for { step, ok, text } in Database.many!(db, Queries.repl_replies({ call_event_id: call_event_id }))? {
@@ -220,22 +214,18 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 		Ok($replies)
 	}
 
-	save_repl! : Storage, I64, List(U8), List(ReplHistory.Outcome) => Try({}, Error)
-	save_repl! = |Storage.{ db, .. }, call_event_id, bundle, replies| transaction!(
-		db,
-		|| {
-			_ = Database.one!(db, Queries.save_repl_pin({ call_event_id, bundle: Some(bundle) }))?
-			var $step = 0.I64
-			for reply in replies {
-				write_repl_reply!(db, call_event_id, $step, reply)?
-				$step = $step + 1
-			}
-			Ok({})
-		},
-	)
+	save_repl_program! : Storage, I64, Str, List(U8) => Try({}, Error)
+	save_repl_program! = |Storage.{ db, .. }, call_event_id, source, bundle| transaction!(db, || Database.execute!(db, Queries.save_repl_program({ call_event_id, source, bundle })))
 
-	append_repl_reply! : Storage, I64, I64, ReplHistory.Outcome => Try({}, Error)
-	append_repl_reply! = |Storage.{ db, .. }, call_event_id, step, reply| transaction!(db, || write_repl_reply!(db, call_event_id, step, reply))
+	append_repl_reply! : Storage, I64, I64, Try(Str, Str) => Try({}, Error)
+	append_repl_reply! = |Storage.{ db, .. }, call_event_id, step, reply| {
+		(ok, text) = match reply {
+			Ok(value) => (1, value)
+			Err(detail) => (0, detail)
+		}
+		reply_bytes = text.to_utf8().len().to_i64_wrap() + 32
+		transaction!(db, || Database.execute!(db, Queries.append_repl_reply({ call_event_id, step, ok, text, reply_bytes })))
+	}
 
 	search_sessions! : Storage, Str => Try(List(Candidate), Error)
 	search_sessions! = |Storage.{ db, .. }, query| Database.many!(db, Queries.routing_candidates({ term: query.trim() }))
@@ -260,16 +250,6 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 		InvalidStatement => "Invalid SQLite statement"
 		DatabaseFailed({ code, detail }) => "SQLite ${Str.inspect(code)}: ${detail}"
 	}
-}
-
-write_repl_reply! : Sqlite.Connection, I64, I64, ReplHistory.Outcome => Try({}, Storage.Error)
-write_repl_reply! = |db, call_event_id, step, reply| {
-	line_bytes = ReplHistory.line_bytes(reply)
-	(ok, text) = match reply {
-		Ok(value) => (1, value)
-		Err(detail) => (0, detail)
-	}
-	Database.execute!(db, Queries.append_repl_reply({ call_event_id, step, ok, text, line_bytes }))
 }
 
 append! : Sqlite.Connection, SessionEvent.Event => Try(I64, Storage.Error)

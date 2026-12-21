@@ -9,13 +9,11 @@ import "../../platform/repl/worker/main.roc" as worker_main : Str
 import "../../platform/repl/worker/Tools.roc" as worker_tools : Str
 import wire.ToolRequest
 import AgentSession
-import ReplHistory
-import Session
 import Storage
 import Uuid
 
-Repl := { agent : [Worker, Router], paths : Session.Paths, storage : Storage, send : (AgentSession.Send => Try(Str, Str)) }.{
-	Outcome : ReplHistory.Outcome
+Repl := { agent : [Worker, Router], workspace : Str, storage : Storage, send : (AgentSession.Send => Try(Str, Str)) }.{
+	Outcome : Try(Str, Str)
 	RunError : [CompilationFailure(Str), RunFailure(Str)]
 	Agent : [Router, Worker]
 	CompileError : [CompilationFailure(Str), CompilerUnavailable(Str)]
@@ -39,8 +37,7 @@ Repl := { agent : [Worker, Router], paths : Session.Paths, storage : Storage, se
 
 	dispatch! : Repl, ToolRequest.Request => Try(Str, Str)
 	dispatch! = |runtime, request| {
-		Repl.{ storage, agent, paths, send: send! } = runtime
-		workspace = paths.workspace
+		Repl.{ storage, agent, workspace, send: send! } = runtime
 		match request {
 			Read({ path }) => File.read_beneath!(workspace, path, 16384).map_err(read_error)
 			Write({ path, content }) => {
@@ -131,7 +128,7 @@ Repl := { agent : [Worker, Router], paths : Session.Paths, storage : Storage, se
 	}
 }
 
-# Pinned programs can branch on the original tool error strings.
+# Saved programs can branch on the original tool error strings.
 read_error : File.ReadBeneathError -> Str
 read_error = |error| match error {
 	NotFound => "No such file or directory"
@@ -154,21 +151,13 @@ Recovery : { bundle : List(U8), replies : List(Repl.Outcome) }
 
 recover! : Repl, I64, Str => Try(Recovery, Repl.RunError)
 recover! = |runtime, event_id, source| {
-	Repl.{ agent, paths, storage, .. } = runtime
-	pin = storage.repl_pin!(event_id).map_err(recovery_error)?
-	match pin {
-		Pinned(bundle) => {
+	Repl.{ agent, storage, .. } = runtime
+	match storage.repl_program!(event_id).map_err(recovery_error)? {
+		Some({ bundle }) => {
 			replies = storage.repl_replies!(event_id).map_err(recovery_error)?
 			return Ok({ bundle, replies })
 		}
-		Legacy => match ReplHistory.read_legacy!(paths.repl, event_id, source).map_err(|detail| RunFailure(detail))? {
-			Found(saved) => {
-				storage.save_repl!(event_id, saved.bundle, saved.replies).map_err(recovery_error)?
-				return Ok(saved)
-			}
-			Missing => {}
-		}
-		Missing => {}
+		None => {}
 	}
 	bundle = Repl.compile!(agent, source).map_err(
 		|error| match error {
@@ -176,7 +165,7 @@ recover! = |runtime, event_id, source| {
 			CompilerUnavailable(detail) => RunFailure(detail)
 		},
 	)?
-	storage.save_repl!(event_id, bundle, []).map_err(recovery_error)?
+	storage.save_repl_program!(event_id, source, bundle).map_err(recovery_error)?
 	Ok({ bundle, replies: [] })
 }
 
@@ -230,12 +219,12 @@ build! = |agent, source, dir, deadline| {
 	if link.status != 0 {
 		return Err(CompilerUnavailable("Wasm linker exited ${link.status.to_str()}"))
 	}
-	bytes = match File.read_bytes!("${dir}/guest.wasm", ReplHistory.bundle_limit) {
+	bytes = match File.read_bytes!("${dir}/guest.wasm", 1024 * 1024) {
 		Ok(bundle) => bundle
 		Err(FileTooBig) => return Err(CompilationFailure("Compiled bundle too large"))
 		Err(e) => return Err(io_error(e))
 	}
-	if !ReplHistory.valid_bundle(bytes) {
+	if bytes.take_first(8) != [0, 97, 115, 109, 1, 0, 0, 0] {
 		return Err(CompilerUnavailable("Invalid Wasm output"))
 	}
 	Ok(bytes)

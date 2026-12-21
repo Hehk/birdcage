@@ -5,12 +5,8 @@ import Migrations
 
 Session := [].{
 
-	Paths : { workspace : Str, repl : Str }
-	paths : Storage, Str -> Paths
-	paths = |storage, id| {
-		directory = "${storage.sessions_directory()}/${id}"
-		{ workspace: "${directory}/workspace", repl: "${directory}/repl" }
-	}
+	workspace : Storage, Str -> Str
+	workspace = |storage, id| "${storage.sessions_directory()}/${id}/workspace"
 
 	is_session_id : Str -> Bool
 	is_session_id = valid_session_id
@@ -27,7 +23,7 @@ Session := [].{
 		if !is_session_id(id) {
 			return Err(InvalidSessionId)
 		}
-		File.create_dir_all!(paths(storage, id).workspace).map_err(|error| CreateWorkspaceFailed(error))
+		File.create_dir_all!(workspace(storage, id)).map_err(|error| CreateWorkspaceFailed(error))
 	}
 
 }
