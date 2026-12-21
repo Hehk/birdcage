@@ -74,6 +74,7 @@ ci = {
 		concurrency: CancelPrevious("ci-\${{ github.event_name }}-\${{ github.event.pull_request.number || github.run_id }}"),
 		jobs: Dict.from_list([
 			("test", test),
+			("client", job("just test-client", "client", [])),
 			# Only config-drift needs to save the shared tools shell.
 			("lint", job("just lint", "tools", [("save", Flag(False))])),
 			("config-drift", job("just config --check", "tools", [])),
