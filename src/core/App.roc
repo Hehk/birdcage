@@ -20,6 +20,7 @@ App := [].{
 		Deliver(Delivery(mailbox)),
 		Send(mailbox, Try(Str, Str)),
 		Load(Str),
+		CheckPending(Str),
 		Launch(Str, AgentSession.Request, AgentSession.Job),
 		GenerateMetadata(Str, Str),
 		Commit(Str, I64, AgentSession.Write),
@@ -70,6 +71,13 @@ App := [].{
 	receive = |state, to, message| match state.sessions.get(to) {
 		Err(_) => (state, [Load(to)])
 		Ok(session) => apply(state, to, AgentSession.update(session, Received(message)))
+	}
+
+	retry_submission : State, Str -> List(Effect(mailbox))
+	retry_submission = |state, id| if state.sessions.contains(id) {
+		[]
+	} else {
+		[CheckPending(id)]
 	}
 
 	remove : State, Str -> State
@@ -170,11 +178,12 @@ expect {
 	conversation = Conversation.init([{ role: User, content: "review" }])
 	(opened, jobs) = App.update(delivered, Loaded("w", { id: 2, conversation, follow_up: InitialMetadata("review") }))
 	(interrupted, reports) = App.update(opened, Interrupted("w", "QueueFull"))
-	(_, retry) = App.receive(interrupted, "w", message.message)
+	active_retry = App.retry_submission(opened, "w")
+	interrupted_retry = App.retry_submission(interrupted, "w")
 	match (opened.sessions.get("w"), jobs) {
 		(Ok(worker), [Launch("w", request, Model(input)), GenerateMetadata("w", "review")]) => {
 			receipt == [Send("router tool", Ok("w")), Load("w")] and request == worker.request and input == conversation and
-				reports == [Report("w", "QueueFull")] and retry == [Load("w")]
+				reports == [Report("w", "QueueFull")] and active_retry == [] and interrupted_retry == [CheckPending("w")]
 		}
 		_ => False
 	}

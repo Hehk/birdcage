@@ -78,7 +78,7 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 	record_pair! = |Storage.{ db, .. }, first, second| transaction!(db, || append_pair!(db, first, second))
 
 	Submission : { content : Str, to : Option(Str), client_message_id : SessionEvent.Option(Str) }
-	record_submission! : Storage, Str, Submission => Try([Recorded(Str), Duplicate, Conflict], Error)
+	record_submission! : Storage, Str, Submission => Try([Recorded(Str), Duplicate(Str), Conflict], Error)
 	record_submission! = |Storage.{ db, .. }, router, submission| transaction!(
 		db,
 		|| {
@@ -89,7 +89,7 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 			}
 			event = match classify_submission(router, submission, previous)? {
 				New(value) => value
-				Duplicate => return Ok(Duplicate)
+				Duplicate(session) => return Ok(Duplicate(session))
 				Conflict => return Ok(Conflict)
 			}
 			match to {
@@ -106,6 +106,12 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 
 	turn_input! : Storage, Str, I64 => Try(I64, Error)
 	turn_input! = |Storage.{ db, .. }, session, turn| Database.one!(db, Queries.turn_state({ session, turn })).map_ok(|row| row.input_id)
+
+	has_pending_input! : Storage, Str => Try(Bool, Error)
+	has_pending_input! = |Storage.{ db, .. }, session| {
+		row = Database.optional!(db, Queries.pending_session({ id: session }))?
+		Ok(row != None)
+	}
 
 	pending_sessions! : Storage => Try(List(Str), Error)
 	pending_sessions! = |Storage.{ db, .. }| Database.many!(db, Queries.pending_sessions()).map_ok(|rows| rows.map(|row| row.id))
@@ -274,7 +280,7 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 	}
 }
 
-classify_submission : Str, Storage.Submission, Storage.Option({ event_id : I64, version : I64, data : Str }) -> Try([New(SessionEvent.Event), Duplicate, Conflict], Storage.Error)
+classify_submission : Str, Storage.Submission, Storage.Option({ event_id : I64, version : I64, data : Str }) -> Try([New(SessionEvent.Event), Duplicate(Str), Conflict], Storage.Error)
 classify_submission = |router, { to, content, client_message_id }, previous| {
 	event : SessionEvent.Event
 	event = match to {
@@ -283,7 +289,10 @@ classify_submission = |router, { to, content, client_message_id }, previous| {
 	}
 	match previous {
 		None => Ok(New(event))
-		Some(row) if decode_event(row.event_id, row.version, row.data)? == event => Ok(Duplicate)
+		Some(row) if decode_event(row.event_id, row.version, row.data)? == event => match to {
+			None => Ok(Duplicate(router))
+			Some(session) => Ok(Duplicate(session))
+		}
 		Some(_) => Ok(Conflict)
 	}
 }
@@ -294,11 +303,18 @@ expect {
 		Ok(New(event)) => {
 			stored = Some({ event_id: 3, version: SessionEvent.version, data: SessionEvent.encode(event) })
 			retry = |submission| classify_submission("router", submission, stored)
-			retry(direct) == Ok(Duplicate) and
+			retry(direct) == Ok(Duplicate("worker")) and
 				[{ ..direct, content: "changed" }, { ..direct, to: None }, { ..direct, to: Some("other") }].all(|changed| retry(changed) == Ok(Conflict))
 		}
 		_ => False
 	}
+}
+
+expect {
+	routed = { content: "hello", to: None, client_message_id: Some("01234567-89ab-4cde-8f01-23456789abcd") }
+	event = UserReceived({ session_id: "router", content: routed.content, client_message_id: routed.client_message_id })
+	stored = Some({ event_id: 3, version: SessionEvent.version, data: SessionEvent.encode(event) })
+	classify_submission("router", routed, stored) == Ok(Duplicate("router"))
 }
 
 append_pair! = |db, first, second| {

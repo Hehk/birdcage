@@ -46,6 +46,9 @@ AppRuntime := [].{
 							(next, effects) = App.receive($state, to, { role: User, content: submission.content })
 							$state = drain!(inbox, storage, key, next, effects)
 						}
+						Ok(Duplicate(to)) => {
+							$state = drain!(inbox, storage, key, $state, App.retry_submission($state, to))
+						}
 						_ => {}
 					}
 				}
@@ -101,6 +104,14 @@ drain! = |inbox, storage, key, initial, effects| {
 			Send(mailbox, value) => {
 				_ = mailbox.send!(value)
 				None
+			}
+			CheckPending(id) => match storage.has_pending_input!(id) {
+				Ok(True) => {
+					$queue = $queue.prepend(Load(id))
+					None
+				}
+				Ok(False) => None
+				Err(error) => Some(Interrupted(id, Storage.error_message(error)))
 			}
 			Load(id) => match load!(storage, id) {
 				Ok(opening) => Some(Loaded(id, opening))
