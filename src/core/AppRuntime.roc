@@ -296,16 +296,16 @@ compact! = |storage, key, session, turn, format, rejected_omitted| {
 }
 
 compaction_reasoning : [None, Some(Bool)], [None, Some(Bool)] -> [None, Some(Bool)]
-compaction_reasoning = |accepted, rejected| match accepted {
-	Some(_) => accepted
-	None => rejected
+compaction_reasoning = |accepted, rejected| match rejected {
+	Some(_) => rejected
+	None => accepted
 }
 
+expect compaction_reasoning(Some(True), Some(False)) == Some(False)
+expect compaction_reasoning(Some(False), Some(True)) == Some(True)
 expect [False, True].all(|flag| compaction_reasoning(None, Some(flag)) == Some(flag))
-
-expect [False, True].all(
-	|flag| compaction_reasoning(Some(flag), Some(!flag)) == Some(flag) and compaction_reasoning(Some(flag), None) == Some(flag),
-)
+expect [False, True].all(|flag| compaction_reasoning(Some(flag), None) == Some(flag))
+expect compaction_reasoning(None, None) == None
 
 run_tool! : Repl, Conversation.PendingCall => Try(Str, Str)
 run_tool! = |runtime, { event_id, call }| {
