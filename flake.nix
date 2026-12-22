@@ -49,7 +49,8 @@
           packages = tools ++ [ pkgs.curl ];
         };
         client = pkgs.mkShell {
-          packages = tools ++ (with pkgs; [ curl swift swiftpm swiftPackages.swift-testing ]);
+          WABT_ROOT = "${pkgs.wabt}";
+          packages = tools ++ (with pkgs; [ curl swift swiftpm swiftPackages.swift-testing wabt ]);
         };
         default = pkgs.mkShell {
           WASMTIME_INCLUDE = "${pkgs.wasmtime.dev}/include";

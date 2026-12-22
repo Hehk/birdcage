@@ -12,22 +12,16 @@ build: setup
     @.tools/roc/roc scripts/build.roc
 
 client-lib: setup
-    @mkdir -p build/client
-    @.tools/roc/roc glue .tools/roc/ZigGlue.roc build/client platform/client/main.roc
-    @.tools/roc/roc build --opt=dev --target=x64glibc --output=build/client/libbirdcage.a src/client/main.roc
-    @zig build-obj -O ReleaseSmall -fPIC -lc --dep abi -Mroot=platform/client/bridge.zig -Mabi=build/client/roc_platform_abi.zig -femit-bin=build/client/bridge.o
-    @zig ar rcs build/client/libbirdcage.a build/client/bridge.o
-    @# SwiftPM doesn't track changes to archives outside the package. Force a relink.
-    @rm -f build/swift/debug/BirdcagePackageTests.xctest
-
-swift_flags := '--package-path client --scratch-path "$PWD/build/swift" -Xlinker "-L$PWD/build/client" -Xlinker -z -Xlinker noexecstack'
+    @bash scripts/build-client.sh
 
 client: client-lib
-    @swift build {{swift_flags}}
+    @rm -rf build/BirdcageClient
+    @mkdir -p build/BirdcageClient
+    @cp -R client/Package.swift client/Sources client/Tests build/BirdcageClient/
 
-test-client: client-lib
+test-client: client
     @.tools/roc/roc test src/client/main.roc
-    @swift test {{swift_flags}}
+    @swift test --package-path build/BirdcageClient --scratch-path build/swift
 
 webserver: build
     @build/birdcage-server
@@ -49,4 +43,4 @@ lint: setup
     @.tools/roc/roc scripts/lint.roc
 
 clean:
-    @rm -rf build
+    @rm -rf build client/Sources/CBirdcage/generated

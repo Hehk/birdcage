@@ -12,7 +12,7 @@ platform "BirdcageClient"
 		"roc_page": page_for_host,
 	}
 	targets: {
-		x64glibc: {
+		wasm32: {
 			inputs: [app],
 			output: Archive,
 		},
