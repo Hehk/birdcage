@@ -7,6 +7,7 @@ public struct BirdcageClient: Sendable {
 
     public enum Action: Sendable {
         case sync
+        /// Use nil or "router" to route a message. A worker target requires nonblank text.
         /// Supply a UUID to reconcile applied changes and reuse it only to retry the same message and target.
         case send(String, sessionID: String? = nil, clientMessageID: UUID? = nil)
         case httpResult(id: RequestID, HTTPResult)
@@ -31,7 +32,7 @@ public struct BirdcageClient: Sendable {
     }
 
     public enum Failure: Error, Equatable, Sendable {
-        case busy, bridgeFailure, invalidPage, transportFailure, applyFailure
+        case busy, invalidSubmission, bridgeFailure, invalidPage, transportFailure, applyFailure
         case httpStatus(Int)
     }
 
@@ -49,20 +50,34 @@ public struct BirdcageClient: Sendable {
     public struct Change: Decodable, Equatable, Sendable {
         public enum Kind: String, Decodable, Sendable {
             case router, worker, title, rename, delete, user, assistant, instruction
+            case turnFailed = "turn_failed"
+        }
+
+        public enum AssistantPhase: String, Decodable, Sendable {
+            case commentary, unspecified
+            case finalAnswer = "final_answer"
         }
 
         public let kind: Kind
         public let eventID: Int64
         public let sessionID: String
+        /// For .turnFailed, this is the diagnostic detail.
         public let value: String
         /// Correlates with a send. Multiple events may carry the same UUID.
         public let clientMessageID: UUID?
+        public let destinationSessionID: String?
+        public let sourceEventID: Int64?
+        public let summary: String?
+        /// Nil for non-assistant changes; .unspecified is an assistant phase.
+        public let phase: AssistantPhase?
 
         private enum CodingKeys: String, CodingKey {
-            case kind, value
+            case kind, value, summary, phase
             case eventID = "event_id"
             case sessionID = "session_id"
             case clientMessageID = "client_message_id"
+            case destinationSessionID = "destination_session_id"
+            case sourceEventID = "source_event_id"
         }
     }
 
@@ -90,6 +105,7 @@ public struct BirdcageClient: Sendable {
             return fetch()
         case .send(let text, let sessionID, let clientMessageID):
             guard sendID == nil else { return .failed(.busy) }
+            guard sessionID != "" else { return .failed(.invalidSubmission) }
             let body = withBytes(Data(text.utf8)) { text in
                 withBytes(Data((sessionID ?? "").utf8)) { session in
                     withBytes(Data((clientMessageID?.uuidString ?? "").utf8)) { id in
@@ -98,6 +114,7 @@ public struct BirdcageClient: Sendable {
                 }
             }
             guard !body.isEmpty else { return .failed(.bridgeFailure) }
+            guard body != Data("null".utf8) else { return .failed(.invalidSubmission) }
             let id = nextRequestID()
             sendID = id
             return .post(id: id, path: "/message", body: body)

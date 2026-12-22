@@ -76,7 +76,7 @@ import Testing
     @Test func sendUsesRocJSONAndReportsSuccessOrFailureWithoutRetrying() throws {
         var client = Client(cursor: 7)
         let text = "hello \"Birdcage\"\n💬"
-        let first = try post(client.handle(.send(text)))
+        let first = try post(client.handle(.send(text, sessionID: "router")))
         #expect(first.path == "/message")
         #expect(first.body == ["message": text])
         #expect(client.handle(.send("busy")) == .failed(.busy))
@@ -93,6 +93,26 @@ import Testing
         #expect(client.handle(.httpResult(id: lost.id, .response(status: 200))) == nil)
         #expect(client.cursor == 7)
         #expect(try get(client.handle(.sync)).path == "/events?after=7")
+    }
+
+    @Test(arguments: ["", " \t\r\n", "\u{00A0}\u{2003}\u{3000}"])
+    func rejectsBlankExplicitSessionIDs(sessionID: String) throws {
+        var client = Client()
+        #expect(client.handle(.send("hello", sessionID: sessionID)) == .failed(.invalidSubmission))
+        #expect(try post(client.handle(.send("hello"))).body == ["message": "hello"])
+    }
+
+    @Test(arguments: ["", " \t\r\n", "\u{00A0}\u{2003}\u{3000}"])
+    func rejectsOnlyWorkerSendsWithBlankText(text: String) throws {
+        var client = Client()
+        #expect(client.handle(.send(text, sessionID: "worker")) == .failed(.invalidSubmission))
+        let routed = try post(client.handle(.send(text, sessionID: "router", clientMessageID: messageID)))
+        #expect(routed.body == ["message": text, "client_message_id": wireMessageID])
+        #expect(client.handle(.httpResult(id: routed.id, .response(status: 204))) == .sent)
+
+        let nonblank = "\u{00A0}hello\u{3000}"
+        let direct = try post(client.handle(.send(nonblank, sessionID: "worker")))
+        #expect(direct.body == ["message": nonblank, "session_id": "worker"])
     }
 
     @Test func syncReconcilesRoutedMessageBeforePostCompletes() throws {
@@ -138,7 +158,43 @@ import Testing
         #expect(batch.changes.map(\.sessionID) == ["router", "router", "worker"])
         #expect(batch.changes.map(\.eventID) == [7, 8, 9])
         #expect(batch.changes.map(\.clientMessageID) == [nil, messageID, messageID])
+        #expect(batch.changes.map(\.destinationSessionID) == [nil, "worker", nil])
+        #expect(batch.changes.map(\.sourceEventID) == [nil, nil, 8])
         #expect(client.handle(.applyResult(id: fetch.id, success: true)) == .synced(cursor: 9))
+    }
+
+    @Test func directDeliveryKeepsItsLinkWithoutAClientMessageID() throws {
+        let source: Int64 = 9_007_199_254_740_993
+        var client = Client(cursor: source - 1)
+        let fetch = try get(client.handle(.sync))
+        let submitted = event(source, "DirectSubmitted", #"{"session_id":"router","to":"worker","content":"continue"}"#)
+        let received = event(source + 1, "InstructionReceived", #"{"session_id":"worker","source":\#(source),"content":"continue"}"#)
+        let batch = try apply(client.handle(reply(fetch.id, page([submitted, received]))), id: fetch.id)
+        #expect(batch.changes.map(\.kind) == [.user, .instruction])
+        #expect(batch.changes.map(\.sessionID) == ["router", "worker"])
+        #expect(batch.changes.map(\.eventID) == [source, source + 1])
+        #expect(batch.changes.map(\.value) == ["continue", "continue"])
+        #expect(batch.changes.map(\.destinationSessionID) == ["worker", nil])
+        #expect(batch.changes.map(\.sourceEventID) == [nil, source])
+        #expect(batch.changes.allSatisfy { $0.clientMessageID == nil })
+    }
+
+    @Test func syncProjectsGeneratedMetadataAssistantPhasesAndFailedTurn() throws {
+        var client = Client()
+        let fetch = try get(client.handle(.sync))
+        let metadata = event(1, "InitialMetadata", #"{"session_id":"worker","title":"Trip","summary":"Plan a hike"}"#)
+        let commentary = event(2, "AssistantMessage", #"{"session_id":"worker","turn_id":1,"parent_id":1,"content":"Checking…","phase":"Commentary"}"#)
+        let final = event(3, "AssistantMessage", #"{"session_id":"worker","turn_id":1,"parent_id":2,"content":"Done","phase":"FinalAnswer"}"#)
+        let unspecified = event(4, "AssistantMessage", #"{"session_id":"worker","turn_id":1,"parent_id":3,"content":"Next","phase":"Unspecified"}"#)
+        let failed = event(5, "TurnFailed", #"{"session_id":"worker","turn_id":1,"parent_id":4,"input_id":1,"detail":"Provider offline"}"#)
+        let batch = try apply(client.handle(reply(fetch.id, page([metadata, commentary, final, unspecified, failed]))), id: fetch.id)
+        #expect(batch.changes.map(\.kind) == [.title, .assistant, .assistant, .assistant, .turnFailed])
+        #expect(batch.changes.map(\.eventID) == [1, 2, 3, 4, 5])
+        #expect(batch.changes.allSatisfy { $0.sessionID == "worker" })
+        #expect(batch.changes.map(\.value) == ["Trip", "Checking…", "Done", "Next", "Provider offline"])
+        #expect(batch.changes.map(\.summary) == ["Plan a hike", nil, nil, nil, nil])
+        #expect(batch.changes.map(\.phase) == [nil, .commentary, .finalAnswer, .unspecified, nil])
+        #expect(client.handle(.applyResult(id: fetch.id, success: true)) == .synced(cursor: 5))
     }
 
     @Test func transportFailureStillAllowsReconciliationAndAnExactExplicitRetry() throws {

@@ -1,5 +1,6 @@
 app [events_path, message_body, page] { events: "../event-protocol/main.roc", pf: platform "../../platform/client/main.roc" }
 
+import events.Conversation
 import events.SessionEvent
 
 events_path : I64 -> Str
@@ -7,13 +8,24 @@ events_path = |after| "/events?after=${after.to_str()}"
 
 message_body : Str, Str, Str -> Str
 message_body = |message, session_id, id| {
-	client_message_id = id.with_ascii_lowercased()
-	match (session_id.is_empty(), id.is_empty()) {
-		(True, True) => Json.to_str({ message: message })
-		(False, True) => Json.to_str({ message, session_id })
-		(True, False) => Json.to_str({ message, client_message_id })
-		(False, False) => Json.to_str({ message, session_id, client_message_id })
+	routed = session_id.is_empty() or session_id == "router"
+	if !routed and (session_id.trim().is_empty() or message.trim().is_empty()) {
+		# An empty result is reserved for bridge failures.
+		return "null"
 	}
+	body : { message : Str, session_id ?: Str, client_message_id ?: Str }
+	body = if routed {
+		{ message }
+	} else {
+		{ message, session_id }
+	}
+	Json.to_str(
+		if id.is_empty() {
+			body
+		} else {
+			{ ..body, client_message_id: id.with_ascii_lowercased() }
+		},
+	)
 }
 
 page : I64, Str -> Str
@@ -22,7 +34,17 @@ page = |after, raw| match project_page(after, raw) {
 	Err(InvalidPage) => ""
 }
 
-Change : { kind : Str, event_id : I64, session_id : Str, value : Str, client_message_id ?: Str }
+Change : {
+	kind : Str,
+	event_id : I64,
+	session_id : Str,
+	value : Str,
+	client_message_id ?: Str,
+	destination_session_id ?: Str,
+	source_event_id ?: I64,
+	summary ?: Str,
+	phase ?: Str,
+}
 
 Page : { cursor : I64, has_more : Bool, changes : List(Change) }
 
@@ -59,30 +81,41 @@ project_page = |after, raw| {
 
 change : I64, SessionEvent.Event -> [None, Some(Change)]
 change = |event_id, event| {
-	(projected_kind, session, value, id) = match event {
-		SessionCreated({ session_id, kind, title }) => (
-			match kind {
+	projected : Change
+	projected = match event {
+		SessionCreated({ session_id, kind, title }) => {
+			name = match kind {
 				Router => "router"
 				Worker => "worker"
-			},
-			session_id,
-			title_text(title),
-			None,
-		)
-		InitialMetadata({ session_id, title, .. }) => ("title", session_id, title, None)
-		SessionRenamed({ session_id, title }) => ("rename", session_id, title_text(title), None)
-		SessionDeleted({ session_id }) => ("delete", session_id, "", None)
-		UserReceived({ session_id, content, client_message_id }) | DirectSubmitted({ session_id, content, client_message_id, .. }) => ("user", session_id, content, client_message_id)
-		AssistantMessage({ session_id, content, .. }) => ("assistant", session_id, content, None)
-		InstructionReceived({ session_id, content, client_message_id, .. }) => ("instruction", session_id, content, client_message_id)
+			}
+			{ kind: name, event_id, session_id, value: title_text(title) }
+		}
+		InitialMetadata({ session_id, title, summary }) => { kind: "title", event_id, session_id, value: title, summary }
+		SessionRenamed({ session_id, title }) => { kind: "rename", event_id, session_id, value: title_text(title) }
+		SessionDeleted({ session_id }) => { kind: "delete", event_id, session_id, value: "" }
+		UserReceived({ session_id, content, client_message_id }) =>
+			with_message_id({ kind: "user", event_id, session_id, value: content }, client_message_id)
+		DirectSubmitted({ session_id, to, content, client_message_id }) =>
+			with_message_id({ kind: "user", event_id, session_id, value: content, destination_session_id: to }, client_message_id)
+		InstructionReceived({ session_id, source, content, client_message_id }) =>
+			with_message_id({ kind: "instruction", event_id, session_id, value: content, source_event_id: source }, client_message_id)
+		AssistantMessage({ session_id, content, phase, .. }) => {
+			name = match Conversation.phase_name(phase) {
+				Some(text) => text
+				None => "unspecified"
+			}
+			{ kind: "assistant", event_id, session_id, value: content, phase: name }
+		}
+		TurnFailed({ session_id, detail, .. }) => { kind: "turn_failed", event_id, session_id, value: detail }
 		_ => return None
 	}
-	projected : Change
-	projected = match id {
-		None => { kind: projected_kind, event_id, session_id: session, value }
-		Some(client_message_id) => { kind: projected_kind, event_id, session_id: session, value, client_message_id }
-	}
 	Some(projected)
+}
+
+with_message_id : Change, SessionEvent.Option(Str) -> Change
+with_message_id = |projected, id| match id {
+	None => projected
+	Some(client_message_id) => { ..projected, client_message_id }
 }
 
 title_text : SessionEvent.Option(Str) -> Str
@@ -118,7 +151,7 @@ expect {
 		\\]}
 	actual : Try(Page, _)
 	actual = Json.parse(page(9007199254740992, raw))
-	actual == Ok({ cursor: 9223372036854775807, has_more: True, changes: [{ kind: "assistant", event_id: 9007199254740993, session_id: "worker", value: "done 💬" }] })
+	actual == Ok({ cursor: 9223372036854775807, has_more: True, changes: [{ kind: "assistant", event_id: 9007199254740993, session_id: "worker", value: "done 💬", phase: "final_answer" }] })
 }
 
 expect {
@@ -140,21 +173,19 @@ expect {
 	rows = events.map(|(id, event)| wire_row(id.to_str(), 1, SessionEvent.encode(event)))
 	actual : Try(Page, _)
 	actual = Json.parse(page(0, wire_page(rows, False)))
-	actual == Ok({
-		cursor: 12,
-		has_more: False,
-		changes: [
-			{ kind: "router", event_id: 2, session_id: router, value: "Inbox" },
-			{ kind: "worker", event_id: 4, session_id: worker, value: "" },
-			{ kind: "title", event_id: 5, session_id: worker, value: "Plan" },
-			{ kind: "rename", event_id: 6, session_id: worker, value: "Custom" },
-			{ kind: "rename", event_id: 7, session_id: worker, value: "" },
-			{ kind: "user", event_id: 8, session_id: router, value: "go" },
-			{ kind: "user", event_id: 9, session_id: router, value: "continue" },
-			{ kind: "instruction", event_id: 10, session_id: worker, value: "continue" },
-			{ kind: "delete", event_id: 11, session_id: worker, value: "" },
-		],
-	})
+	changes : List(Change)
+	changes = [
+		{ kind: "router", event_id: 2, session_id: router, value: "Inbox" },
+		{ kind: "worker", event_id: 4, session_id: worker, value: "" },
+		{ kind: "title", event_id: 5, session_id: worker, value: "Plan", summary: "Not a message" },
+		{ kind: "rename", event_id: 6, session_id: worker, value: "Custom" },
+		{ kind: "rename", event_id: 7, session_id: worker, value: "" },
+		{ kind: "user", event_id: 8, session_id: router, value: "go" },
+		{ kind: "user", event_id: 9, session_id: router, value: "continue", destination_session_id: worker },
+		{ kind: "instruction", event_id: 10, session_id: worker, value: "continue", source_event_id: 9 },
+		{ kind: "delete", event_id: 11, session_id: worker, value: "" },
+	]
+	actual == Ok({ cursor: 12, has_more: False, changes })
 }
 
 expect {
@@ -180,11 +211,13 @@ expect {
 expect {
 	data = SessionEvent.encode(SessionDeleted({ session_id: "worker" }))
 	row = |id| wire_row(id, 1, data)
-	["0", "-1", "", "+2", "1_0", "1.0", "9223372036854775808"].all(|id| page(-2, wire_page([row(id)], False)) == "") and
-		page(2, wire_page([row("2")], False)) == "" and
-			page(2, wire_page([row("1")], False)) == "" and
-				page(0, wire_page([row("2"), row("2")], False)) == "" and
-					page(0, wire_page([row("2"), row("1")], False)) == ""
+	[
+		(2, ["2"]),
+		(2, ["1"]),
+		(0, ["2", "2"]),
+		(0, ["2", "1"]),
+	].concat(["0", "-1", "", "+2", "1_0", "1.0", "9223372036854775808"].map(|id| (-2, [id])))
+		.all(|(after, ids)| page(after, wire_page(ids.map(row), False)) == "")
 }
 
 expect {
