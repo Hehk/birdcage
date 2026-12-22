@@ -1,4 +1,4 @@
-import Conversation
+import events.Conversation
 
 ToolCodec := [].{
 	decode : Str, Str, Str -> Try(Conversation.ToolCall, [InvalidToolCall])

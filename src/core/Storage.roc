@@ -1,16 +1,17 @@
 import pf.Sqlite
-import Conversation
+import events.Conversation
 import Database
 import Queries
 import Migrations
 import MigrationRegistry
-import SessionEvent
+import events.SessionEvent
+import Uuid
 
 Storage := { db : Sqlite.Connection, directory : Str }.{
 	sessions_directory : Storage -> Str
 	sessions_directory = |Storage.{ directory, .. }| directory
 
-	Error : [DatabaseFailed(Sqlite.Failure), InvalidConnection, InvalidStatement, NotFound, InputUnavailable, UnexpectedRow, DecodeFailed(Str), UnknownEvent(Str), TurnNotFound(I64), MigrationFailed(Str)]
+	Error : [DatabaseFailed(Sqlite.Failure), InvalidConnection, InvalidStatement, NotFound, EmptyInstruction, InputUnavailable, UnexpectedRow, DecodeFailed(Str), UnknownEvent(Str), TurnNotFound(I64), MigrationFailed(Str)]
 	Option(a) : Queries.Option(a)
 	SessionInfo : { id : Str, kind : Str, title : Option(Str), auto_title : Str, created_at : Str, updated_at : Str, deleted_at : Option(Str), summary : Str }
 	SessionCursor : { activity : I64, id : Str }
@@ -74,16 +75,43 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 	record! = |Storage.{ db, .. }, event| transaction!(db, || append!(db, event))
 
 	record_pair! : Storage, SessionEvent.Event, (I64 -> SessionEvent.Event) => Try(I64, Error)
-	record_pair! = |Storage.{ db, .. }, first, second| transaction!(
+	record_pair! = |Storage.{ db, .. }, first, second| transaction!(db, || append_pair!(db, first, second))
+
+	Submission : { content : Str, to : Option(Str), client_message_id : SessionEvent.Option(Str) }
+	record_submission! : Storage, Str, Submission => Try([Recorded(Str), Duplicate(Str), Conflict], Error)
+	record_submission! = |Storage.{ db, .. }, router, submission| transaction!(
 		db,
 		|| {
-			id = append!(db, first)?
-			append!(db, second(id))
+			{ content, to, client_message_id } = submission
+			previous = match client_message_id {
+				Some(id) => Database.optional!(db, Queries.find_submission({ client_message_id: id }))?
+				None => None
+			}
+			event = match classify_submission(router, submission, previous)? {
+				New(value) => value
+				Duplicate(session) => return Ok(Duplicate(session))
+				Conflict => return Ok(Conflict)
+			}
+			match to {
+				None => append!(db, event).map_ok(|_| Recorded(router))
+				Some(session) => {
+					if !Uuid.is_canonical(session) {
+						return Err(NotFound)
+					}
+					append_pair!(db, event, |source| InstructionReceived({ session_id: session, source, content, client_message_id })).map_ok(|_| Recorded(session))
+				}
+			}
 		},
 	)
 
 	turn_input! : Storage, Str, I64 => Try(I64, Error)
 	turn_input! = |Storage.{ db, .. }, session, turn| Database.one!(db, Queries.turn_state({ session, turn })).map_ok(|row| row.input_id)
+
+	has_pending_input! : Storage, Str => Try(Bool, Error)
+	has_pending_input! = |Storage.{ db, .. }, session| {
+		row = Database.optional!(db, Queries.pending_session({ id: session }))?
+		Ok(row != None)
+	}
 
 	pending_sessions! : Storage => Try(List(Str), Error)
 	pending_sessions! = |Storage.{ db, .. }| Database.many!(db, Queries.pending_sessions()).map_ok(|rows| rows.map(|row| row.id))
@@ -239,6 +267,7 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 	error_message : Error -> Str
 	error_message = |error| match error {
 		NotFound => "Session not found"
+		EmptyInstruction => "Expected a nonempty instruction"
 		InputUnavailable => "No pending input"
 		UnexpectedRow => "Unexpected SQLite row"
 		DecodeFailed(name) => "Unexpected SQLite row for ${name}"
@@ -251,9 +280,52 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 	}
 }
 
+classify_submission : Str, Storage.Submission, Storage.Option({ event_id : I64, version : I64, data : Str }) -> Try([New(SessionEvent.Event), Duplicate(Str), Conflict], Storage.Error)
+classify_submission = |router, { to, content, client_message_id }, previous| {
+	event : SessionEvent.Event
+	event = match to {
+		None => UserReceived({ session_id: router, content, client_message_id })
+		Some(session) => DirectSubmitted({ session_id: router, to: session, content, client_message_id })
+	}
+	match previous {
+		None => Ok(New(event))
+		Some(row) if decode_event(row.event_id, row.version, row.data)? == event => match to {
+			None => Ok(Duplicate(router))
+			Some(session) => Ok(Duplicate(session))
+		}
+		Some(_) => Ok(Conflict)
+	}
+}
+
+expect {
+	direct = { content: "hello", to: Some("worker"), client_message_id: Some("01234567-89ab-4cde-8f01-23456789abcd") }
+	match classify_submission("router", direct, None) {
+		Ok(New(event)) => {
+			stored = Some({ event_id: 3, version: SessionEvent.version, data: SessionEvent.encode(event) })
+			retry = |submission| classify_submission("router", submission, stored)
+			retry(direct) == Ok(Duplicate("worker")) and
+				[{ ..direct, content: "changed" }, { ..direct, to: None }, { ..direct, to: Some("other") }].all(|changed| retry(changed) == Ok(Conflict))
+		}
+		_ => False
+	}
+}
+
+expect {
+	routed = { content: "hello", to: None, client_message_id: Some("01234567-89ab-4cde-8f01-23456789abcd") }
+	event = UserReceived({ session_id: "router", content: routed.content, client_message_id: routed.client_message_id })
+	stored = Some({ event_id: 3, version: SessionEvent.version, data: SessionEvent.encode(event) })
+	classify_submission("router", routed, stored) == Ok(Duplicate("router"))
+}
+
+append_pair! = |db, first, second| {
+	id = append!(db, first)?
+	append!(db, second(id))
+}
+
 append! : Sqlite.Connection, SessionEvent.Event => Try(I64, Storage.Error)
 append! = |db, event| {
 	match event {
+		InstructionReceived({ content, .. }) | ReportReceived({ summary: content, .. }) if content.trim().is_empty() => return Err(EmptyInstruction)
 		InstructionReceived({ session_id, .. }) => {
 			_ = Database.one!(db, Queries.require_live_worker({ id: session_id }))?
 		}
@@ -281,9 +353,9 @@ apply_event! = |db, event_id, stamp, event| match event {
 	InitialMetadata({ session_id, title, summary }) => Database.one!(db, Queries.save_initial_metadata({ id: session_id, title, summary, stamp })).map_ok(|_| {})
 	SessionRenamed({ session_id, title }) => Database.one!(db, Queries.rename_session({ id: session_id, title, stamp })).map_ok(|_| {})
 	SessionDeleted({ session_id }) => Database.one!(db, Queries.delete_session({ id: session_id, stamp })).map_ok(|_| {})
-	UserReceived({ session_id, content }) => receive!(db, session_id, event_id, "user", content, None)
+	UserReceived({ session_id, content, .. }) => receive!(db, session_id, event_id, "user", content, None)
 	ReportReceived(report) => receive!(db, report.session_id, event_id, "worker", SessionEvent.report_text(report), None)
-	InstructionReceived({ session_id, content, source }) => receive!(db, session_id, event_id, "user", content, Some(source))
+	InstructionReceived({ session_id, content, source, .. }) => receive!(db, session_id, event_id, "user", content, Some(source))
 	DirectSubmitted({ session_id, content, .. }) => save!(db, message_row(event_id, session_id, "user", content))
 	TurnStarted({ session_id, input_id }) => {
 		Database.execute!(db, Queries.record_activity({ event_id, session: session_id }))?

@@ -2,14 +2,12 @@
 import pf.File
 import Storage
 import Migrations
+import Uuid
 
 Session := [].{
 
 	workspace : Storage, Str -> Str
 	workspace = |storage, id| "${storage.sessions_directory()}/${id}/workspace"
-
-	is_session_id : Str -> Bool
-	is_session_id = valid_session_id
 
 	open_storage! : Str, Migrations.Target => Try(Storage, [CreateStorageDirectoryFailed(File.DirectoryError), LockStorageFailed({ directory : Str, error : File.LockError }), OpenStorageFailed(Storage.Error)])
 	open_storage! = |directory, target| {
@@ -20,32 +18,10 @@ Session := [].{
 
 	prepare_workspace! : Storage, Str => Try({}, [InvalidSessionId, CreateWorkspaceFailed(File.DirectoryError)])
 	prepare_workspace! = |storage, id| {
-		if !is_session_id(id) {
+		if !Uuid.is_canonical(id) {
 			return Err(InvalidSessionId)
 		}
 		File.create_dir_all!(workspace(storage, id)).map_err(|error| CreateWorkspaceFailed(error))
 	}
 
 }
-
-valid_session_id : Str -> Bool
-valid_session_id = |id| {
-	bytes = id.to_utf8()
-	if bytes.len() != 36 {
-		return False
-	}
-	var $index = 0
-	for byte in bytes {
-		valid = match $index {
-			8 | 13 | 18 | 23 => byte == 45
-			_ => (byte >= 48 and byte <= 57) or (byte >= 97 and byte <= 102)
-		}
-		if !valid {
-			return False
-		}
-		$index = $index + 1
-	}
-	True
-}
-
-expect valid_session_id("00000000-0000-4000-8000-000000000000") and !valid_session_id("00000000-0000-4000-8000-00000000000g") and !valid_session_id("unrelated")

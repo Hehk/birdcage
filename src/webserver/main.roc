@@ -12,18 +12,41 @@ import core.Core
 
 decode_message : Str -> Try(Core.Submission, [InvalidMessage])
 decode_message = |body| {
-	parsed : Try({ message : Str, session_id ?: Str }, _)
+	parsed : Try({ message : Str, session_id ?: Str, client_message_id ?: Str }, _)
 	parsed = Json.parse(body)
 	request = parsed.map_err(|_| InvalidMessage)?
-	match request.?session_id {
-		Ok(id) => Ok(Direct({ to: id, content: request.message }))
-		Err(_) => Ok(Route(request.message))
+	to = match request.?session_id {
+		Ok(id) => Some(id)
+		Err(_) => None
 	}
+	client_message_id = match request.?client_message_id {
+		Ok(id) => Some(Core.canonical_message_id(id).map_err(|_| InvalidMessage)?)
+		Err(_) => None
+	}
+	Ok({ content: request.message, to, client_message_id })
 }
 
-expect decode_message("{\"message\":\"hello\"}") == Ok(Route("hello"))
-expect decode_message("{\"message\":\"hello\",\"session_id\":\"abc\"}") == Ok(Direct({ to: "abc", content: "hello" }))
+expect decode_message("{\"message\":\"hello\"}") == Ok({ content: "hello", to: None, client_message_id: None })
+expect decode_message("{\"message\":\"hello\",\"session_id\":\"abc\"}") == Ok({ content: "hello", to: Some("abc"), client_message_id: None })
 expect decode_message("{\"message\":\"hello\",\"session_id\":42}") == Err(InvalidMessage)
+
+expect {
+	id = "01234567-89ab-cdef-0123-456789abcdef"
+	decode_message("{\"message\":\"hello\",\"client_message_id\":\"${id}\"}") == Ok({ content: "hello", to: None, client_message_id: Some(id) }) and
+		decode_message("{\"message\":\"hello\",\"session_id\":\"abc\",\"client_message_id\":\"01234567-89AB-cDeF-0123-456789ABCDEF\"}") == Ok({ content: "hello", to: Some("abc"), client_message_id: Some(id) })
+}
+
+expect {
+	["null", "42", "false", "[]", "{}"].concat(
+		[
+			"",
+			"0123456789abcdef0123456789abcdef",
+			"01234567-89ab-cdef-0123-456789abcdeg",
+			"01234567-89a-bcdef-0123-456789abcdef",
+			" 01234567-89ab-cdef-0123-456789abcdef",
+		].map(Json.to_str),
+	).all(|id| decode_message("{\"message\":\"hello\",\"client_message_id\":${id}}") == Err(InvalidMessage))
+}
 
 authenticate : Str, Headers -> Try({}, HttpServer.Response)
 authenticate = |token, headers| match headers.get_all("authorization") {
@@ -70,11 +93,18 @@ respond! = |storage, inbox, token, request| {
 message_response! = |inbox, request| {
 	submission = match decode_message(request.body) {
 		Ok(value) => value
-		Err(InvalidMessage) => return HttpServer.plain(400, "Expected a JSON object with a message string and optional session_id string")
+		Err(InvalidMessage) => return HttpServer.plain(400, "Expected a message string, optional session_id string and optional client_message_id UUID")
 	}
 	match Core.submit!(inbox, submission) {
 		Ok({}) => HttpServer.text("")
 		Err(Closed) => HttpServer.plain(503, "Application stopped")
+		Err(Conflict) => HttpServer.plain(409, "client_message_id already used for a different submission")
+		Err(UnknownSession) => HttpServer.plain(404, "Session not found")
+		Err(EmptyInstruction) => HttpServer.plain(400, "Expected a nonempty instruction")
+		Err(SubmissionFailed(detail)) => {
+			Stderr.line!("Could not record submission: ${detail}")
+			HttpServer.plain(500, "Could not record submission")
+		}
 	}
 }
 

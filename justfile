@@ -11,6 +11,18 @@ config *args: setup
 build: setup
     @.tools/roc/roc scripts/build.roc
 
+client-lib: setup
+    @bash scripts/build-client.sh
+
+client: client-lib
+    @rm -rf build/BirdcageClient
+    @mkdir -p build/BirdcageClient
+    @cp -R client/Package.swift client/Sources client/Tests build/BirdcageClient/
+
+test-client: client
+    @.tools/roc/roc test src/client/main.roc
+    @swift test --package-path build/BirdcageClient --scratch-path build/swift
+
 webserver: build
     @build/birdcage-server
 
@@ -31,4 +43,4 @@ lint: setup
     @.tools/roc/roc scripts/lint.roc
 
 clean:
-    @rm -rf build
+    @rm -rf build client/Sources/CBirdcage/generated

@@ -68,12 +68,20 @@ ci = {
 	# https://ziglang.org/download/0.17.0/release-notes.html#Package-Management
 	test = job("env ZIG_DEBUG_CMD=1 just test", "default", [("paths", Text("~/.cache/zig\nbuild/zig-cache"))])
 
+	client = job("just test-client", "client", [])
+	upload_client = Uses({
+		action: "actions/upload-artifact",
+		ref: "cf430e030ddbb5b0abf93d22962f4752f3646cd9", # v7.0.2
+		inputs: [("name", Text("BirdcageClient")), ("path", Text("build/BirdcageClient")), ("if-no-files-found", Text("error"))],
+	})
+
 	Github.workflow({
 		name: "CI",
 		on: { push: Branch("main"), pull_request: True },
 		concurrency: CancelPrevious("ci-\${{ github.event_name }}-\${{ github.event.pull_request.number || github.run_id }}"),
 		jobs: Dict.from_list([
 			("test", test),
+			("client", { ..client, steps: client.steps.append(upload_client) }),
 			# Only config-drift needs to save the shared tools shell.
 			("lint", job("just lint", "tools", [("save", Flag(False))])),
 			("config-drift", job("just config --check", "tools", [])),
