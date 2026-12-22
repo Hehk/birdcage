@@ -9,4 +9,5 @@ Model := [].{
 	safe_input_tokens = |context_tokens| context_tokens * safe_percentage / 100
 }
 
+expect Model.safe_input_tokens(Model.sol_62.context_tokens) == 787_500
 expect Model.safe_input_tokens(1_005) == 753
