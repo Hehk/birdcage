@@ -72,7 +72,7 @@ Output := [Reply(Conversation.Reply), UnencryptedReasoning].{
 }
 
 OpenAI := [].{
-	Error : [TransportError(Http.SendError), HttpError(U16, Str), InvalidUnicode, InvalidResponse, InvalidJson(Str), MissingRequiredField(Str), InvalidPhase(Str), ResponseNotCompleted({ status : Str, reason : Str }), MissingContent, Refused(Str), InvalidToolCall, InvalidReasoning, UnsupportedOutput(Str), UnsupportedContent(Str), InvalidRole]
+	Error : [TransportError(Http.SendError), HttpError(U16, Str), ContextLengthExceeded(Str, Bool), InvalidUnicode, InvalidResponse, InvalidJson(Str), MissingRequiredField(Str), InvalidPhase(Str), ResponseNotCompleted({ status : Str, reason : Str }), MissingContent, Refused(Str), InvalidToolCall, InvalidReasoning, UnsupportedOutput(Str), UnsupportedContent(Str), InvalidRole]
 	SummaryPart : { type : Str, text : Str }
 	ReasoningItem : { id : Str, encrypted_content : Str, summary : List(SummaryPart) }
 	Response : { output : List(Output) }
@@ -103,28 +103,46 @@ OpenAI := [].{
 		reasoning ?: { effort : Str },
 	}
 
+	transcript : List(Conversation.Item), Bool -> Try(Str, Error)
+	transcript = |items, reasoning_omitted| {
+		input = input_items(items)?
+		accepted = if reasoning_omitted {
+			omit_reasoning(input)
+		} else {
+			input
+		}
+		Ok(Json.to_str(accepted))
+	}
+
 	request! : Str, RequestOptions(text, tools) => Try(Conversation.Block, Error) where [text.Json.Encodable([]), tools.Json.Encodable([])]
-	request! = |openai_api_key, options| {
+	request! = |openai_api_key, options| request_with_usage!(openai_api_key, options).map_ok(|completion| completion.replies)
+
+	request_with_usage! : Str, RequestOptions(text, tools) => Try(Conversation.Completion, Error) where [text.Json.Encodable([]), tools.Json.Encodable([])]
+	request_with_usage! = |openai_api_key, options| {
 		input = input_items(options.input)?
 		send! = |items| Http.send!(build_request(openai_api_key, options, items)).map_err(|error| TransportError(error))
 		response = send!(input)?
-		final = match retry_input(response.status, response.body, input) {
-			Some(retry) => send!(retry)?
-			None => response
+		(final, reasoning_omitted) = match retry_input(response.status, response.body, input) {
+			Some(retry) => (send!(retry)?, True)
+			None => (response, False)
 		}
-		decode(final.status, final.body)
+		decode_with_usage(final.status, final.body, reasoning_omitted)
 	}
 
 	decode : U16, List(U8) -> Try(Conversation.Block, Error)
-	decode = |status, body| {
+	decode = |status, body| decode_with_usage(status, body, False).map_ok(|completion| completion.replies)
+
+	decode_with_usage : U16, List(U8), Bool -> Try(Conversation.Completion, Error)
+	decode_with_usage = |status, body, reasoning_omitted| {
 		json = Str.from_utf8(body).map_err(|_| InvalidUnicode)?
 		if status < 200 or status >= 300 {
 			error : Try({ error : { message : Str } }, _)
 			error = Json.parse(json)
-			return match error {
-				Ok(value) => Err(HttpError(status, value.error.message))
-				Err(_) => Err(HttpError(status, "Unexpected error response"))
+			detail = error.map_ok(|value| value.error.message)
+			if status == 400 and has_error_code(json, "context_length_exceeded") {
+				return Err(ContextLengthExceeded(detail ?? "Context length exceeded", reasoning_omitted))
 			}
+			return Err(HttpError(status, detail ?? "Unexpected error response"))
 		}
 		header : Try({ status : Str }, _)
 		header = Json.parse(json)
@@ -153,13 +171,14 @@ OpenAI := [].{
 		if $replies.is_empty() {
 			Err(MissingContent)
 		} else {
-			Ok($replies)
+			Ok({ replies: $replies, input_tokens: reported_input_tokens(json), reasoning_omitted })
 		}
 	}
 	error_message : Error -> Str
 	error_message = |error| match error {
 		TransportError(detail) => "OpenAI request failed: ${Str.inspect(detail)}"
 		HttpError(status, detail) => "OpenAI HTTP ${Str.inspect(status)}: ${detail}"
+		ContextLengthExceeded(detail, _) => "OpenAI HTTP 400: ${detail}"
 		InvalidUnicode => "OpenAI returned invalid UTF-8"
 		InvalidResponse | InvalidJson(_) => "OpenAI returned an invalid response"
 		MissingRequiredField(field) => "OpenAI response is missing ${field}"
@@ -182,11 +201,37 @@ OpenAI := [].{
 	}
 }
 
+reported_input_tokens : Str -> [None, Some(I64)]
+reported_input_tokens = |json| {
+	usage : Try({ usage : { input_tokens : I64 } }, _)
+	usage = Json.parse(json)
+	match usage {
+		Ok(value) if value.usage.input_tokens >= 0 => Some(value.usage.input_tokens)
+		_ => None
+	}
+}
+
+has_error_code : Str, Str -> Bool
+has_error_code = |json, code| {
+	parsed : Try({ error : { code : Str } }, _)
+	parsed = Json.parse(json)
+	parsed == Ok({ error: { code } })
+}
+
 reasoning_notice : OpenAI.InputItem
 reasoning_notice = { type: "message", role: "developer", content: "Birdcage: Historical reasoning was omitted." }
 
 is_reasoning : OpenAI.InputItem -> Bool
 is_reasoning = |item| item.type == "reasoning"
+
+omit_reasoning : List(OpenAI.InputItem) -> List(OpenAI.InputItem)
+omit_reasoning = |input| input.map(
+	|item| if is_reasoning(item) {
+		reasoning_notice
+	} else {
+		item
+	},
+)
 
 retry_input : U16, List(U8), List(OpenAI.InputItem) -> [None, Some(List(OpenAI.InputItem))]
 retry_input = |status, body, input| {
@@ -197,18 +242,8 @@ retry_input = |status, body, input| {
 		Ok(value) => value
 		Err(_) => return None
 	}
-	parsed : Try({ error : { code : Str } }, _)
-	parsed = Json.parse(json)
-	if parsed == Ok({ error: { code: "invalid_encrypted_content" } }) {
-		Some(
-			input.map(
-				|item| if is_reasoning(item) {
-					reasoning_notice
-				} else {
-					item
-				},
-			),
-		)
+	if has_error_code(json, "invalid_encrypted_content") {
+		Some(omit_reasoning(input))
 	} else {
 		None
 	}
@@ -311,6 +346,38 @@ expect {
 }
 
 expect OpenAI.decode(200, "{\"id\":\"resp_test\",\"status\":\"completed\",\"incomplete_details\":null,\"output\":[{\"type\":\"reasoning\",\"summary\":[]},{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Hello \"},{\"type\":\"output_text\",\"text\":\"🦜\"}]}]}".to_utf8()) == Ok([Assistant("Hello 🦜", Unspecified)])
+
+expect {
+	response =
+		\\{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"done"}]}],
+		\\"usage":{"input_tokens":123,"input_tokens_details":{"cached_tokens":20},"output_tokens":7,"total_tokens":130}}
+	[False, True].all(|omitted| OpenAI.decode_with_usage(200, response.to_utf8(), omitted) == Ok({ replies: [Assistant("done", Unspecified)], input_tokens: Some(123), reasoning_omitted: omitted }))
+}
+
+expect {
+	prefix =
+		\\{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"done"}]}]
+	["", ",\"usage\":null", ",\"usage\":{}", ",\"usage\":{\"input_tokens\":null}"].all(
+		|usage| OpenAI.decode_with_usage(200, "${prefix}${usage}}".to_utf8(), False) == Ok({ replies: [Assistant("done", Unspecified)], input_tokens: None, reasoning_omitted: False }),
+	)
+}
+
+expect {
+	body = "{\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"Limit is 100 tokens; received 101\"}}".to_utf8()
+	[False, True].all(|omitted| OpenAI.decode_with_usage(400, body, omitted) == Err(ContextLengthExceeded("Limit is 100 tokens; received 101", omitted))) and
+		OpenAI.decode_with_usage(429, body, False) == Err(HttpError(429, "Limit is 100 tokens; received 101"))
+}
+
+expect OpenAI.decode_with_usage(400, "{\"error\":{\"code\":\"context_length_exceeded\"}}".to_utf8(), False) == Err(ContextLengthExceeded("Context length exceeded", False))
+
+expect {
+	[
+		"{\"error\":{\"message\":\"context_length_exceeded\"}}",
+		"{\"error\":{\"message\":\"context_length_exceeded\",\"code\":null}}",
+		"{\"error\":{\"message\":\"context_length_exceeded\",\"code\":\"context_length_exceeded_extra\"}}",
+		"{\"error\":{\"message\":\"context_length_exceeded\"},\"code\":\"context_length_exceeded\"}",
+	].all(|body| OpenAI.decode_with_usage(400, body.to_utf8(), False) == Err(HttpError(400, "context_length_exceeded")))
+}
 
 expect OpenAI.decode(401, "{\"error\":{\"message\":\"Invalid API key\",\"type\":\"invalid_request_error\"}}".to_utf8()) == Err(HttpError(401, "Invalid API key"))
 
@@ -492,6 +559,7 @@ expect {
 	rejected = "{\"error\":{\"code\":\"invalid_encrypted_content\"}}".to_utf8()
 	without_replay = input_items([Reasoning("not JSON"), Message({ role: User, content: "Continue." })]) ?? []
 	other_errors = [
+		"{\"error\":{\"code\":\"context_length_exceeded\"}}",
 		"{\"error\":{\"message\":\"invalid_encrypted_content\",\"code\":\"other\"}}",
 		"{\"error\":{\"code\":\"invalid_encrypted_content_extra\"}}",
 		"{\"error\":{\"code\":null,\"message\":\"invalid_encrypted_content\"}}",

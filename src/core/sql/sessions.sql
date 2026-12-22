@@ -5,6 +5,9 @@ VALUES (sqlc.arg(id), sqlc.arg(kind), sqlc.narg(title), sqlc.arg(stamp), sqlc.ar
 -- name: session_info :one
 SELECT id, kind, title, auto_title, summary, created_at, updated_at, deleted_at FROM sessions WHERE id = sqlc.arg(id);
 
+-- name: require_live_session :one
+SELECT id FROM sessions WHERE id = sqlc.arg(id) AND deleted_at IS NULL;
+
 -- name: require_worker :one
 SELECT id FROM sessions WHERE id = sqlc.arg(id) AND kind = 'worker';
 

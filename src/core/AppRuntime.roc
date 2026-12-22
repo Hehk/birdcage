@@ -1,9 +1,9 @@
 import pf.Mailbox
 import pf.Task
 import pf.Stderr
-import AgentIO
 import AgentSession
 import App
+import Compaction
 import Conversation
 import Repl
 import RouterAgent
@@ -100,11 +100,9 @@ drain! = |inbox, storage, key, initial, effects| {
 
 load! : Storage, Str => Try(App.Opening, Str)
 load! = |storage, session| {
-	{ id, input_id, messages, first_turn_id, auto_title } = storage.open_turn!(session).map_err(Storage.error_message)?
-	{ opening, events } = conversation_input(input_id, messages)?
-	conversation = Conversation.init([]).apply(events)?
+	{ id, opening, conversation, first_turn_id, auto_title, input_tokens } = restore!(storage, session).map_err(Storage.error_message)?
 	if session == App.router_session_id {
-		return Ok({ id, conversation, follow_up: None })
+		return Ok({ id, conversation, input_tokens, follow_up: None })
 	}
 	Session.prepare_workspace!(storage, session).map_err(|error| workspace_error(session, error))?
 	follow_up = if first_turn_id == id and auto_title.is_empty() {
@@ -112,7 +110,14 @@ load! = |storage, session| {
 	} else {
 		None
 	}
-	Ok({ id, conversation, follow_up })
+	Ok({ id, conversation, input_tokens, follow_up })
+}
+
+restore! = |storage, session| {
+	{ id, input_id, messages, first_turn_id, auto_title, summary, initial_round, input_tokens } = Storage.open_turn!(storage, session)?
+	{ opening, events } = conversation_input(input_id, messages).map_err(|detail| DecodeFailed(detail))?
+	conversation = Conversation.restore(summary, initial_round, events).map_err(|detail| DecodeFailed(detail))?
+	Ok({ id, opening, conversation, first_turn_id, auto_title, input_tokens })
 }
 
 conversation_input : I64, List(Storage.SessionMessage) -> Try({ opening : Str, events : List(Conversation.Event) }, Str)
@@ -173,36 +178,45 @@ merge_initial_metadata = |metadata, info| {
 }
 
 commit! : Storage, Str, I64, AgentSession.Write => Try(AgentSession.Ack, Storage.Error)
-commit! = |storage, session, turn, write| {
-	changes = turn_changes(session, turn, write)
-	result = storage.append_events!(session, turn, changes)?
-	match (result, write) {
-		(Appended(events), Accept(_)) => Ok(BlockAccepted(events.keep_if(is_tool_call).map(|row| row.id)))
-		(Appended(_), Save(_, _)) => Ok(ResultSaved)
-		(_, Fail(_)) => Ok(FailureSaved)
-		(AlreadyClosed, Accept(items)) if Conversation.ends_turn(items) => Ok(BlockAccepted([]))
-		(AlreadyClosed, _) => Err(TurnNotFound(turn))
+commit! = |storage, session, turn, write| match write {
+	SaveContext({ through_id, summary }) => {
+		_ = storage.record!(ContextCompacted({ session_id: session, through_id, summary }))?
+		# The durable suffix includes receipts delivered while the summary was in flight.
+		restored = restore!(storage, session)?
+		Ok(ContextSaved(restored.conversation))
+	}
+	Accept({ replies: items, input_tokens, reasoning_omitted }) => {
+		replies = items.map(|item| Reply(item))
+		finished = Conversation.ends_turn(items)
+		changes = if finished {
+			replies.append(Succeeded)
+		} else {
+			replies
+		}
+		match storage.append_events!(session, turn, Response({ input_tokens, reasoning_omitted }, changes))? {
+			Appended(events) => Ok(BlockAccepted(events.keep_if(is_tool_call).map(|row| row.id)))
+			AlreadyClosed if finished => Ok(BlockAccepted([]))
+			AlreadyClosed => Err(TurnNotFound(turn))
+		}
+	}
+	Save(call, output) => match storage.append_events!(session, turn, Step(Result(call.event_id, output)))? {
+		Appended(_) => Ok(ResultSaved)
+		AlreadyClosed => Err(TurnNotFound(turn))
+	}
+	Fail(detail) => {
+		message = if session == App.router_session_id {
+			"Routing stopped for turn ${turn.to_str()}: ${detail}"
+		} else {
+			"Session ${session} failed: ${detail}"
+		}
+		_ = storage.append_events!(session, turn, Step(Failed(message)))?
+		Ok(FailureSaved)
 	}
 }
 
 is_tool_call = |row| match row.event {
 	ToolCalled(_) => True
 	_ => False
-}
-
-turn_changes : Str, I64, AgentSession.Write -> List(SessionEvent.Change)
-turn_changes = |session, turn, write| match write {
-	Accept(items) => {
-		replies = items.map(|item| Reply(item))
-		if Conversation.ends_turn(items) {
-			replies.append(Succeeded)
-		} else {
-			replies
-		}
-	}
-	Save(call, output) => [Result(call.event_id, output)]
-	Fail(detail) if session == App.router_session_id => [Failed("Routing stopped for turn ${turn.to_str()}: ${detail}")]
-	Fail(detail) => [Failed("Session ${session} failed: ${detail}")]
 }
 
 ask! = |inbox, build| {
@@ -222,6 +236,21 @@ perform! : AppRuntime.Inbox, Storage, Str, Str, AgentSession.Request, AgentSessi
 perform! = |inbox, storage, key, id, request, job| {
 	router = id == App.router_session_id
 	event = match job {
+		Compact(rejected_omitted) => {
+			format = if router {
+				Conversation.with_roles
+			} else {
+				|items| items
+			}
+			result = match compact!(storage, key, id, request.turn, format, rejected_omitted) {
+				Ok(value) => value
+				Err(detail) => {
+					Stderr.line!("Session ${id}: compaction skipped: ${detail}")
+					None
+				}
+			}
+			Compacted(request, result)
+		}
 		Model(conversation) => {
 			response = if router {
 				RouterAgent.model!(key, conversation)
@@ -249,6 +278,34 @@ perform! = |inbox, storage, key, id, request, job| {
 		Err(Closed) => Stderr.line!("Session ${id}: application stopped before job completion")
 	}
 }
+
+compact! : Storage, Str, Str, I64, (List(Conversation.Item) -> List(Conversation.Item)), [None, Some(Bool)] => Try([None, Some(AgentSession.Checkpoint)], Str)
+compact! = |storage, key, session, turn, format, rejected_omitted| {
+	input = match storage.compaction_input!(session, turn) {
+		Ok(value) => value
+		Err(CompactionUnavailable) => return Ok(None)
+		Err(error) => return Err(Storage.error_message(error))
+	}
+	reasoning_omitted = match compaction_reasoning(input.reasoning_omitted, rejected_omitted) {
+		Some(flag) => flag
+		None => return Ok(None)
+	}
+	prior = Conversation.restore(input.summary, 0, input.events)?
+	summary = Compaction.summarize!(key, format(prior.history), reasoning_omitted)?
+	Ok(Some({ through_id: input.through_id, summary }))
+}
+
+compaction_reasoning : [None, Some(Bool)], [None, Some(Bool)] -> [None, Some(Bool)]
+compaction_reasoning = |accepted, rejected| match rejected {
+	Some(_) => rejected
+	None => accepted
+}
+
+expect compaction_reasoning(Some(True), Some(False)) == Some(False)
+expect compaction_reasoning(Some(False), Some(True)) == Some(True)
+expect [False, True].all(|flag| compaction_reasoning(None, Some(flag)) == Some(flag))
+expect [False, True].all(|flag| compaction_reasoning(Some(flag), None) == Some(flag))
+expect compaction_reasoning(None, None) == None
 
 run_tool! : Repl, Conversation.PendingCall => Try(Str, Str)
 run_tool! = |runtime, { event_id, call }| {

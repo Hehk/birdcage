@@ -13,6 +13,7 @@ Conversation := {
 	# Reasoning is opaque replay data. Only the model provider interprets it.
 	Reply : [Assistant(Str, Phase), ToolCall(ToolCall), Reasoning(Str)]
 	Block : List(Reply)
+	Completion : { replies : Block, input_tokens : [None, Some(I64)], reasoning_omitted : Bool }
 	Event : [Message(Message), Assistant(Str, Phase), Reasoning(Str), Call(I64, ToolCall), ToolResult({ call_event_id : I64, output : Str }), Finished(Try({}, Str))]
 	Item : [Message(Message), Assistant(Str, Phase), Reasoning(Str), Call(ToolCall), ToolResult({ call_id : Str, output : Str }), Failure(Str)]
 
@@ -23,6 +24,14 @@ Conversation := {
 		Direct => "direct"
 		Developer => "developer"
 	}
+
+	with_roles : List(Item) -> List(Item)
+	with_roles = |history| history.map(
+		|item| match item {
+			Message({ role, content }) => Message({ role: User, content: Json.to_str({ message: { role: role_name(role), content } }) })
+			_ => item
+		},
+	)
 
 	parse_phase : [None, Some(Str)] -> Try(Phase, [InvalidPhase(Str)])
 	parse_phase = |name| match name {
@@ -45,6 +54,18 @@ Conversation := {
 	init : List(Message) -> Conversation
 	init = |messages| Conversation.{ history: messages.map(|message| Message(message)), inbox: [], calls: [], round: 0 }
 
+	summary_item : Str -> Item
+	summary_item = |text| Assistant("Earlier session summary (for context only):\n${text}", Unspecified)
+
+	restore : [None, Some(Str)], U64, List(Event) -> Try(Conversation, Str)
+	restore = |summary, round, events| {
+		history = match summary {
+			None => []
+			Some(text) => [summary_item(text)]
+		}
+		Conversation.{ history, inbox: [], calls: [], round }.apply(events)
+	}
+
 	receive : Conversation, Message -> Conversation
 	receive = |self, message| { ..self, inbox: self.inbox.append(message) }
 
@@ -56,9 +77,8 @@ Conversation := {
 		self
 	}
 
-	block : Try(Block, Str) -> Try(Block, Str)
-	block = |response| {
-		replies = response?
+	block : Block -> Try(Block, Str)
+	block = |replies| {
 		var $ids = []
 		for reply in replies {
 			match reply {

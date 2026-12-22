@@ -18,6 +18,8 @@ SessionEvent := [].{
 		ToolReturned({ session_id : Str, turn_id : I64, parent_id : I64, call_event_id : I64, output : Str }),
 		TurnSucceeded({ session_id : Str, turn_id : I64, parent_id : I64, input_id : I64 }),
 		TurnFailed({ session_id : Str, turn_id : I64, parent_id : I64, input_id : I64, detail : Str }),
+		ModelInputAccepted({ session_id : Str, turn_id : I64, through_id : I64, input_tokens : Option(I64), reasoning_omitted : Bool }),
+		ContextCompacted({ session_id : Str, through_id : I64, summary : Str }),
 	]
 
 	Change : [Reply(Conversation.Reply), Result(I64, Str), Succeeded, Failed(Str)]
@@ -52,6 +54,8 @@ SessionEvent := [].{
 		ToolReturned(payload) => envelope("ToolReturned", payload)
 		TurnSucceeded(payload) => envelope("TurnSucceeded", payload)
 		TurnFailed(payload) => envelope("TurnFailed", payload)
+		ModelInputAccepted(payload) => envelope("ModelInputAccepted", payload)
+		ContextCompacted(payload) => envelope("ContextCompacted", payload)
 	}
 
 	decode : I64, Str -> Try(Event, [Malformed, UnsupportedVersion(I64)])
@@ -101,6 +105,8 @@ decode_v1 = |data| {
 		"ToolReturned" => ToolReturned(read(payload)?)
 		"TurnSucceeded" => TurnSucceeded(read(payload)?)
 		"TurnFailed" => TurnFailed(read(payload)?)
+		"ModelInputAccepted" => ModelInputAccepted(read(payload)?)
+		"ContextCompacted" => ContextCompacted(read(payload)?)
 		_ => return Err(Malformed)
 	}
 	Ok(event)
@@ -136,6 +142,8 @@ expect {
 		DirectSubmitted({ session_id: "router", to: session_id, content: "hello" }),
 		InstructionReceived({ session_id, source: 9007199254740992, content: "hello" }),
 		TurnStarted({ session_id, input_id: 9007199254740992 }),
+		ModelInputAccepted({ session_id, turn_id, through_id: parent_id, input_tokens: Some(800000), reasoning_omitted: False }),
+		ModelInputAccepted({ session_id, turn_id, through_id: parent_id, input_tokens: None, reasoning_omitted: True }),
 		AssistantMessage({ session_id, turn_id, parent_id, content: "checking", phase: Commentary }),
 		AssistantMessage({ session_id, turn_id, parent_id, content: "done", phase: FinalAnswer }),
 		AssistantMessage({ session_id, turn_id, parent_id, content: "ok", phase: Unspecified }),
@@ -152,6 +160,12 @@ expect {
 	data =
 		\\{"payload":{"session_id":"worker","turn_id":9007199254740993,"parent_id":9223372036854775807,"content":"done \\uD83D\\uDCAC","phase":"FinalAnswer"},"kind":"AssistantMessage"}
 	SessionEvent.decode(1, data) == Ok(AssistantMessage({ session_id: "worker", turn_id: 9007199254740993, parent_id: 9223372036854775807, content: "done 💬", phase: FinalAnswer }))
+}
+
+expect {
+	data = \\{"kind":"ContextCompacted","payload":{"session_id":"worker","through_id":9007199254740993,"summary":"First line\\nSecond line 💬"}}
+	event = ContextCompacted({ session_id: "worker", through_id: 9007199254740993, summary: "First line\nSecond line 💬" })
+	SessionEvent.decode(1, data) == Ok(event) and SessionEvent.decode(1, SessionEvent.encode(event)) == Ok(event)
 }
 
 expect {
