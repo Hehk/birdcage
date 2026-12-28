@@ -1,1 +1,1 @@
-package [Conversation, SessionEvent] {}
+package [Conversation, SessionEvent, Sync, UuidFormat] {}

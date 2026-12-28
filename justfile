@@ -11,17 +11,13 @@ config *args: setup
 build: setup
     @.tools/roc/roc scripts/build.roc
 
-client-lib: setup
-    @bash scripts/build-client.sh
+client: setup
+    @rm -rf build/client/bundle
+    @mkdir -p build/client/bundle
+    @.tools/roc/roc bundle --output-dir build/client/bundle src/event-protocol/main.roc
 
-client: client-lib
-    @rm -rf build/BirdcageClient
-    @mkdir -p build/BirdcageClient
-    @cp -R client/Package.swift client/Sources client/Tests build/BirdcageClient/
-
-test-client: client
-    @.tools/roc/roc test src/client/main.roc
-    @swift test --package-path build/BirdcageClient --scratch-path build/swift
+test-client: setup
+    @.tools/roc/roc test tests/sync/main.roc
 
 webserver: build
     @build/birdcage-server
@@ -33,8 +29,8 @@ dev: build
 migration +args: setup
     @.tools/roc/roc scripts/migration.roc "$@"
 
-test: build
-    @.tools/roc/roc scripts/test.roc
+test: build test-client client
+    @.tools/roc/roc scripts/test.roc build/client/bundle/*.tar.zst
 
 fmt: setup
     @.tools/roc/roc scripts/fmt.roc
@@ -43,4 +39,4 @@ lint: setup
     @.tools/roc/roc scripts/lint.roc
 
 clean:
-    @rm -rf build client/Sources/CBirdcage/generated
+    @rm -rf build

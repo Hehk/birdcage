@@ -59,8 +59,8 @@ ci = {
 	#
 	# ZIG_DEBUG_CMD is meant for developers working on Zig itself. It skips
 	# optimizing those tools, trading larger binaries for a faster cold build.
-	# It doesn't change the optimization modes in build.zig for Birdcage or
-	# the Wasm bridge. Only the test job builds the server, so scope it here.
+	# It doesn't change the optimization modes in build.zig for Birdcage.
+	# Only the test job builds the server, so scope it here.
 	#
 	# This cut a local cold `zig build` from 86s to 7s. When upgrading Zig,
 	# time both modes with fresh global and local caches. Unset the variable
@@ -68,11 +68,11 @@ ci = {
 	# https://ziglang.org/download/0.17.0/release-notes.html#Package-Management
 	test = job("env ZIG_DEBUG_CMD=1 just test", "default", [("paths", Text("~/.cache/zig\nbuild/zig-cache"))])
 
-	client = job("just test-client", "client", [])
+	client = job("just test-client client", "tools", [("save", Flag(False))])
 	upload_client = Uses({
 		action: "actions/upload-artifact",
 		ref: "cf430e030ddbb5b0abf93d22962f4752f3646cd9", # v7.0.2
-		inputs: [("name", Text("BirdcageClient")), ("path", Text("build/BirdcageClient")), ("if-no-files-found", Text("error"))],
+		inputs: [("name", Text("birdcage-event-protocol")), ("path", Text("build/client/bundle/*.tar.zst")), ("if-no-files-found", Text("error"))],
 	})
 
 	Github.workflow({

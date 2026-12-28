@@ -48,17 +48,16 @@
         tools = pkgs.mkShell {
           packages = tools ++ [ pkgs.curl ];
         };
-        client = pkgs.mkShell {
-          WABT_ROOT = "${pkgs.wabt}";
-          packages = tools ++ (with pkgs; [ curl swift swiftpm swiftPackages.swift-testing wabt ]);
-        };
         default = pkgs.mkShell {
           WASMTIME_INCLUDE = "${pkgs.wasmtime.dev}/include";
           WASMTIME_LIB = "${pkgs.wasmtime.lib}/lib";
           packages = tools ++ (with pkgs; [
+            iproute2
             smolvm
             pkg-config
+            python3
             sqlite
+            zstd
             (curl.override { c-aresSupport = true; })
           ]);
         };

@@ -1,35 +1,12 @@
+import events.UuidFormat
 import pf.Random
 
 Uuid := [].{
 	canonical : Str -> Try(Str, [InvalidUuid])
-	canonical = |id| {
-		lower = id.with_ascii_lowercased()
-		if is_canonical(lower) {
-			Ok(lower)
-		} else {
-			Err(InvalidUuid)
-		}
-	}
+	canonical = UuidFormat.canonical
 
 	is_canonical : Str -> Bool
-	is_canonical = |id| {
-		bytes = id.to_utf8()
-		if bytes.len() != 36 {
-			return False
-		}
-		var $index = 0
-		for byte in bytes {
-			valid = match $index {
-				8 | 13 | 18 | 23 => byte == 45
-				_ => (byte >= 48 and byte <= 57) or (byte >= 97 and byte <= 102)
-			}
-			if !valid {
-				return False
-			}
-			$index = $index + 1
-		}
-		True
-	}
+	is_canonical = UuidFormat.is_canonical
 
 	v4! : () => Try(Str, [RandomFailure(Str)])
 	v4! = || {
