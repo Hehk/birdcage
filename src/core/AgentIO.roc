@@ -1,6 +1,5 @@
 import AgentSession
 import Conversation
-import Model
 import OpenAI
 
 AgentIO := [].{
@@ -10,7 +9,7 @@ AgentIO := [].{
 	request! = |key, tools, input| OpenAI.request_with_usage!(
 		key,
 		{
-			model: Model.active.id,
+			model: "gpt-6.2-sol",
 			input,
 			store: False,
 			text: { format: { type: "text" } },

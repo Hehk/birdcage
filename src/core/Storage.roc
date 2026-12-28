@@ -10,7 +10,7 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 	sessions_directory : Storage -> Str
 	sessions_directory = |Storage.{ directory, .. }| directory
 
-	Error : [DatabaseFailed(Sqlite.Failure), InvalidConnection, InvalidStatement, NotFound, InputUnavailable, UnexpectedRow, DecodeFailed(Str), UnknownEvent(Str), TurnNotFound(I64), MigrationFailed(Str), CompactionUnavailable, BlankCompactionSummary, InvalidCompactionBoundary(I64)]
+	Error : [DatabaseFailed(Sqlite.Failure), InvalidConnection, InvalidStatement, NotFound, InputUnavailable, UnexpectedRow, DecodeFailed(Str), UnknownEvent(Str), TurnNotFound(I64), MigrationFailed(Str), BlankCompactionSummary, InvalidCompactionBoundary(I64)]
 	Option(a) : Queries.Option(a)
 	SessionInfo : { id : Str, kind : Str, title : Option(Str), auto_title : Str, created_at : Str, updated_at : Str, deleted_at : Option(Str), summary : Str }
 	SessionCursor : { activity : I64, id : Str }
@@ -92,7 +92,7 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 
 	SessionMessage : { id : I64, item : Conversation.Event }
 
-	open_turn! : Storage, Str => Try({ id : I64, input_id : I64, messages : List(SessionMessage), first_turn_id : I64, auto_title : Str, summary : Option(Str), initial_round : U64, input_tokens : Option(I64) }, Error)
+	open_turn! : Storage, Str => Try({ id : I64, input_id : I64, first_turn_id : I64, auto_title : Str }, Error)
 	open_turn! = |Storage.{ db, .. }, session| transaction!(
 		db,
 		|| {
@@ -105,61 +105,56 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 				Some(turn) => turn
 				None => append!(db, TurnStarted({ session_id: session, input_id }))?
 			}
-			checkpoint = checkpoint!(db, session)?
-			messages = history!(db, session, checkpoint, None)?
-			initial_round = if checkpoint.turn_id == Some(id) {
-				{ rounds } = Database.one!(db, Queries.covered_tool_rounds({ turn: Some(id), through_id: checkpoint.after_id }))?
-				rounds.to_u64_try().map_err(|_| UnexpectedRow)?
-			} else {
-				0
-			}
 			first_turn_id = match work.first_turn_id {
 				Some(first) => first
 				None => id
 			}
-			input_tokens = match Database.optional!(db, Queries.model_input({ session: session }))? {
-				Some(input) => input.input_tokens
-				None => None
-			}
-			Ok({ id, input_id, messages, first_turn_id, auto_title: work.auto_title, summary: checkpoint.summary, initial_round, input_tokens })
+			Ok({ id, input_id, first_turn_id, auto_title: work.auto_title })
 		},
 	)
 
-	compaction_input! : Storage, Str, I64 => Try({ through_id : I64, summary : Option(Str), events : List(Conversation.Event), reasoning_omitted : Option(Bool) }, Error)
-	compaction_input! = |Storage.{ db, .. }, session, turn| transaction!(
-		db,
-		|| {
-			_ = Database.one!(db, Queries.require_live_session({ id: session }))?
-			state = turn_state!(db, session, turn)?
-			if state.end_id != None {
-				return Err(CompactionUnavailable)
-			}
-			checkpoint = checkpoint!(db, session)?
-			input = Database.optional!(db, Queries.model_input({ session: session }))?
-			cut = match compaction_cut!(db, session, checkpoint, input)? {
-				Some(row) => row
-				None => return Err(CompactionUnavailable)
-			}
-			messages = history!(db, session, checkpoint, Some(cut.through_id))?
-			# Defer direct deliveries to the next turn; keep active receipts verbatim too.
-			events = messages.keep_if(
-				|{ id, item }| match item {
-					Message({ role, .. }) => id < cut.input_id or (role != Direct and cut.keep_receipts == 0)
-					_ => True
-				},
-			).map(|row| row.item)
-			if events.is_empty() {
-				return Err(CompactionUnavailable)
-			}
-			reasoning_omitted = match input {
-				Some(row) => Some(row.reasoning_omitted == 1)
-				None => None
-			}
-			Ok({ through_id: cut.through_id, summary: checkpoint.summary, events, reasoning_omitted })
-		},
-	)
+	Checkpoint : { turn_id : I64, through_id : I64, summary : Str, preserve_from : I64, keep_receipts : Bool }
+	AcceptedInput : { turn_id : I64, input_id : I64, end_id : Option(I64), through_id : I64, input_tokens : Option(I64), reasoning_omitted : Bool, saw_tool_results : Bool }
+	ClosedTurn : { turn_id : I64, input_id : I64, end_id : I64 }
 
-	Batch : [Response({ input_tokens : Option(I64), reasoning_omitted : Bool }, List(SessionEvent.Change)), Step(SessionEvent.Change)]
+	checkpoint! : Storage, Str => Try(Option(Checkpoint), Error)
+	checkpoint! = |Storage.{ db, .. }, session| match Database.optional!(db, Queries.context_checkpoint({ session: session }))? {
+		Some({ through_id, summary, turn_id, preserve_from, keep_receipts }) => Ok(Some({ through_id, summary, turn_id, preserve_from, keep_receipts: keep_receipts == 1 }))
+		None => Ok(None)
+	}
+
+	accepted_input! : Storage, Str => Try(Option(AcceptedInput), Error)
+	accepted_input! = |Storage.{ db, .. }, session| match Database.optional!(db, Queries.model_input({ session: session }))? {
+		Some({ turn_id, input_id, end_id, through_id, input_tokens, reasoning_omitted, saw_tool_results }) =>
+			Ok(Some({ turn_id, input_id, end_id, through_id, input_tokens, reasoning_omitted: reasoning_omitted == 1, saw_tool_results: saw_tool_results == 1 }))
+		None => Ok(None)
+	}
+
+	live_turn! : Storage, Str, I64 => Try(Option({ input_id : I64, tail_id : I64, end_id : Option(I64) }), Error)
+	live_turn! = |Storage.{ db, .. }, session, turn| Database.optional!(db, Queries.live_turn({ session, turn }))
+
+	closed_turns! : Storage, Str, I64, I64, I64 => Try(List(ClosedTurn), Error)
+	closed_turns! = |Storage.{ db, .. }, session, after_id, through_id, page_size| Database.many!(db, Queries.closed_turns({ session, after_id, through_id, page_size }))
+
+	covered_tool_rounds! : Storage, I64, I64 => Try(U64, Error)
+	covered_tool_rounds! = |Storage.{ db, .. }, turn, through_id| {
+		{ rounds } = Database.one!(db, Queries.covered_tool_rounds({ turn: Some(turn), through_id }))?
+		Ok(rounds.to_u64_try().map_err(|_| UnexpectedRow)?)
+	}
+
+	history! : Storage, Str, I64, I64 => Try(List(SessionMessage), Error)
+	history! = |Storage.{ db, .. }, session, after_id, through_id| read_messages!(db, Queries.history({ session, after_id, through_id }))
+
+	receipts! : Storage, Str, I64, I64 => Try(List(SessionMessage), Error)
+	receipts! = |Storage.{ db, .. }, session, from_id, through_id| read_messages!(db, Queries.receipts({ session, from_id, through_id }))
+
+	last_non_direct_message! : Storage, Str => Try(I64, Error)
+	last_non_direct_message! = |Storage.{ db, .. }, session| {
+		{ event_id } = Database.one!(db, Queries.last_non_direct_message({ session: session }))?
+		Ok(event_id)
+	}
+
+	Batch : [Response({ through_id : I64, input_tokens : Option(I64), reasoning_omitted : Bool }, List(SessionEvent.Change)), Step(SessionEvent.Change)]
 
 	append_events! : Storage, Str, I64, Batch => Try([Appended(List({ id : I64, event : SessionEvent.Event })), AlreadyClosed], Error)
 	append_events! = |Storage.{ db, .. }, session, turn, batch| transaction!(
@@ -171,10 +166,8 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 			}
 			changes = match batch {
 				Step(change) => [change]
-				Response({ input_tokens, reasoning_omitted }, replies) => {
-					# The owner discards replies interrupted by a new receipt. Snapshot before appending any output.
-					last = Database.one!(db, Queries.last_visible_input({ session: session }))?
-					_ = append!(db, ModelInputAccepted({ session_id: session, turn_id: turn, through_id: last.event_id, input_tokens, reasoning_omitted }))?
+				Response({ through_id, input_tokens, reasoning_omitted }, replies) => {
+					_ = append!(db, ModelInputAccepted({ session_id: session, turn_id: turn, through_id, input_tokens, reasoning_omitted }))?
 					replies
 				}
 			}
@@ -295,7 +288,6 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 	error_message = |error| match error {
 		NotFound => "Session not found"
 		InputUnavailable => "No pending input"
-		CompactionUnavailable => "No accepted model input available for compaction"
 		BlankCompactionSummary => "Context compaction summary must not be blank"
 		InvalidCompactionBoundary(id) => "Context compaction boundary ${id.to_str()} must advance to a valid model input in this session"
 		UnexpectedRow => "Unexpected SQLite row"
@@ -366,9 +358,8 @@ apply_event! = |db, event_id, stamp, event| match event {
 	TurnFailed(p) => finish!(db, p, event_id, "failed", p.detail)
 	ModelInputAccepted({ session_id, turn_id, through_id, input_tokens, reasoning_omitted }) => {
 		state = turn_state!(db, session_id, turn_id)?
-		last = Database.one!(db, Queries.last_visible_input({ session: session_id }))?
-		if state.end_id != None or last.event_id != through_id or (state.tail_id != state.input_id and !completed_batch!(db, session_id, state.tail_id)?) {
-			return Err(InvalidCompactionBoundary(through_id))
+		if state.end_id != None {
+			return Err(TurnNotFound(turn_id))
 		}
 		omitted = if reasoning_omitted {
 			1.I64
@@ -377,54 +368,27 @@ apply_event! = |db, event_id, stamp, event| match event {
 		}
 		Database.execute!(db, Queries.save_model_input({ session: session_id, turn: turn_id, through_id, input_tokens, reasoning_omitted: omitted }))
 	}
-	ContextCompacted({ session_id, through_id, summary }) => {
+	ContextCompacted({ session_id, turn_id, through_id, summary, keep_receipts }) => {
 		_ = Database.one!(db, Queries.require_live_session({ id: session_id }))?
 		if summary.trim().is_empty() {
 			return Err(BlankCompactionSummary)
 		}
-		checkpoint = checkpoint!(db, session_id)?
-		input = Database.optional!(db, Queries.model_input({ session: session_id }))?
-		cut = match compaction_cut!(db, session_id, checkpoint, input)? {
-			Some(selected) if selected.through_id == through_id => selected
-			_ => return Err(InvalidCompactionBoundary(through_id))
+		keep = if keep_receipts {
+			1.I64
+		} else {
+			0.I64
 		}
-		Database.execute!(db, Queries.save_context_checkpoint({ session: session_id, through_id, summary, turn: cut.turn_id, keep_receipts: cut.keep_receipts }))?
+		saved = Database.optional!(db, Queries.save_context_checkpoint({ session: session_id, through_id, summary, turn: turn_id, keep_receipts: keep }))?
+		if saved == None {
+			return Err(InvalidCompactionBoundary(through_id))
+		}
 		Database.execute!(db, Queries.forget_model_input({ session: session_id }))
 	}
 }
 
-completed_batch! = |db, session, id| Ok(Database.optional!(db, Queries.completed_tool_batch({ session, through_id: id }))? != None)
-
-compaction_cut! = |db, session, { after_id, .. }, input| {
-	fit_through = match input {
-		Some(row) if row.through_id <= after_id => return Ok(None)
-		Some(row) if row.end_id == None and row.saw_tool_results == 1 => return Ok(Some({ turn_id: row.turn_id, input_id: row.input_id, through_id: row.through_id, keep_receipts: 1.I64 }))
-		Some(row) => row.through_id
-		# Before migration 0003, only the opening of a confirmed turn is known to have fit.
-		# Use that bound only on the first checkpoint; later cuts need a new accepted input.
-		None if after_id > 0 => return Ok(None)
-		None => match Database.optional!(db, Queries.confirmed_turn_opening({ session: session }))? {
-			Some(row) => row.input_id
-			None => return Ok(None)
-		}
-	}
-	match Database.optional!(db, Queries.earlier_turn_cut({ session, after_id, fit_through }))? {
-		Some({ turn_id, input_id, through_id }) => Ok(Some({ turn_id, input_id, through_id, keep_receipts: 0.I64 }))
-		None => match Database.optional!(db, Queries.only_closed_opening({ session: session }))? {
-			Some({ turn_id, input_id }) if input_id > after_id and input_id <= fit_through => Ok(Some({ turn_id, input_id, through_id: input_id, keep_receipts: 0.I64 }))
-			_ => Ok(None)
-		}
-	}
-}
-
-checkpoint! = |db, session| match Database.optional!(db, Queries.context_checkpoint({ session: session }))? {
-	Some({ through_id, summary, turn_id, preserve_from, keep_receipts }) => Ok({ after_id: through_id, summary: Some(summary), turn_id: Some(turn_id), preserve_from: Some(preserve_from), keep_receipts })
-	None => Ok({ after_id: 0.I64, summary: None, turn_id: None, preserve_from: None, keep_receipts: 0.I64 })
-}
-
-history! = |db, session, { after_id, preserve_from, keep_receipts, .. }, through_id| {
+read_messages! = |db, query| {
 	var $messages = []
-	for row in Database.many!(db, Queries.history({ session, after_id, through_id, preserve_from, keep_receipts }))? {
+	for row in Database.many!(db, query)? {
 		$messages = $messages.append({ id: row.event_id, item: conversation_item(row)? })
 	}
 	Ok($messages)

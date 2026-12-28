@@ -22,14 +22,27 @@ Queries := [].{
 		}
 	}
 
-	save_context_checkpoint : { session : Str, through_id : I64, summary : Str, turn : I64, keep_receipts : I64 } -> Command
+	save_context_checkpoint : { through_id : I64, summary : Str, turn : I64, keep_receipts : I64, session : Str } -> Query([One], { through_id : I64 })
 	save_context_checkpoint = |args| {
 		sql =
 			\\INSERT INTO context_checkpoints (session_id, through_id, summary, turn_id, keep_receipts)
-			\\VALUES (?1, ?2, ?3, ?4, ?5)
+			\\SELECT i.session_id, CAST(?1 AS INTEGER), CAST(?2 AS TEXT),
+			\\    CAST(?3 AS INTEGER), CAST(?4 AS INTEGER)
+			\\FROM model_inputs AS i
+			\\WHERE i.session_id = ?5 AND i.through_id >= CAST(?1 AS INTEGER)
 			\\ON CONFLICT (session_id) DO UPDATE SET through_id = excluded.through_id, summary = excluded.summary,
 			\\    turn_id = excluded.turn_id, keep_receipts = excluded.keep_receipts
-		{ sql, params: [Text(args.session), Integer(args.through_id), Text(args.summary), Integer(args.turn), Integer(args.keep_receipts)] }
+			\\WHERE excluded.through_id > context_checkpoints.through_id
+			\\RETURNING through_id
+		{
+			sql,
+			params: [Integer(args.through_id), Text(args.summary), Integer(args.turn), Integer(args.keep_receipts), Text(args.session)],
+			mode: One,
+			parse: |row| match row {
+				[Integer(v0)] => Ok({ through_id: v0 })
+				_ => Err(DecodeFailed("save_context_checkpoint"))
+			},
+		}
 	}
 
 	clear_context_checkpoints : () -> Command
@@ -76,8 +89,8 @@ Queries := [].{
 		}
 	}
 
-	last_visible_input : { session : Str } -> Query([One], { event_id : I64 })
-	last_visible_input = |args| {
+	last_non_direct_message : { session : Str } -> Query([One], { event_id : I64 })
+	last_non_direct_message = |args| {
 		sql =
 			\\SELECT event_id FROM session_messages
 			\\WHERE session_id = ?1 AND kind <> 'user'
@@ -88,7 +101,7 @@ Queries := [].{
 			mode: One,
 			parse: |row| match row {
 				[Integer(v0)] => Ok({ event_id: v0 })
-				_ => Err(DecodeFailed("last_visible_input"))
+				_ => Err(DecodeFailed("last_non_direct_message"))
 			},
 		}
 	}
@@ -129,100 +142,47 @@ Queries := [].{
 		{ sql, params: [] }
 	}
 
-	earlier_turn_cut : { session : Str, after_id : I64, fit_through : I64 } -> Query([One], { turn_id : I64, input_id : I64, through_id : I64 })
-	earlier_turn_cut = |args| {
+	live_turn : { session : Str, turn : I64 } -> Query([One], { input_id : I64, tail_id : I64, end_id : Option(I64) })
+	live_turn = |args| {
 		sql =
-			\\SELECT t.turn_id, t.input_id, CAST(t.end_id AS INTEGER) AS through_id
+			\\SELECT t.input_id, t.tail_id, t.end_id
+			\\FROM turns AS t JOIN sessions AS s ON s.id = t.session_id
+			\\WHERE t.session_id = ?1 AND t.turn_id = ?2 AND s.deleted_at IS NULL
+		{
+			sql,
+			params: [Text(args.session), Integer(args.turn)],
+			mode: One,
+			parse: |row| match row {
+				[Integer(v0), Integer(v1), v2] => Ok({
+					input_id: v0,
+					tail_id: v1,
+					end_id: match v2 {
+						Null => None
+						Integer(x) => Some(x)
+						_ => return Err(DecodeFailed("live_turn.end_id"))
+					},
+				})
+				_ => Err(DecodeFailed("live_turn"))
+			},
+		}
+	}
+
+	closed_turns : { session : Str, after_id : I64, through_id : I64, page_size : I64 } -> Query([Many], { turn_id : I64, input_id : I64, end_id : I64 })
+	closed_turns = |args| {
+		sql =
+			\\SELECT t.turn_id, t.input_id, CAST(t.end_id AS INTEGER) AS end_id
 			\\FROM turns AS t
-			\\WHERE t.session_id = ?1 AND t.end_id > CAST(?2 AS INTEGER)
-			\\  AND t.end_id <= CAST(?3 AS INTEGER)
-			\\  AND t.turn_id < (
-			\\    SELECT latest.turn_id FROM turns AS latest WHERE latest.session_id = ?1 AND latest.end_id IS NOT NULL
-			\\    ORDER BY latest.turn_id DESC LIMIT 1
-			\\  )
-			\\ORDER BY t.turn_id DESC LIMIT 1
-		{
-			sql,
-			params: [Text(args.session), Integer(args.after_id), Integer(args.fit_through)],
-			mode: One,
-			parse: |row| match row {
-				[Integer(v0), Integer(v1), Integer(v2)] => Ok({ turn_id: v0, input_id: v1, through_id: v2 })
-				_ => Err(DecodeFailed("earlier_turn_cut"))
-			},
-		}
-	}
-
-	only_closed_opening : { session : Str } -> Query([One], { turn_id : I64, input_id : I64 })
-	only_closed_opening = |args| {
-		sql =
-			\\SELECT t.turn_id, t.input_id FROM turns AS t
 			\\WHERE t.session_id = ?1 AND t.end_id IS NOT NULL
-			\\  AND NOT EXISTS (
-			\\    SELECT 1 FROM turns AS other WHERE other.session_id = ?1 AND other.end_id IS NOT NULL LIMIT 1 OFFSET 1
-			\\  )
-			\\LIMIT 1
+			\\  AND t.end_id > CAST(?2 AS INTEGER)
+			\\  AND t.end_id <= CAST(?3 AS INTEGER)
+			\\ORDER BY t.end_id DESC LIMIT ?4
 		{
 			sql,
-			params: [Text(args.session)],
-			mode: One,
+			params: [Text(args.session), Integer(args.after_id), Integer(args.through_id), Integer(args.page_size)],
+			mode: Many,
 			parse: |row| match row {
-				[Integer(v0), Integer(v1)] => Ok({ turn_id: v0, input_id: v1 })
-				_ => Err(DecodeFailed("only_closed_opening"))
-			},
-		}
-	}
-
-	confirmed_turn_opening : { session : Str } -> Query([One], { input_id : I64 })
-	confirmed_turn_opening = |args| {
-		sql =
-			\\SELECT t.input_id FROM turns AS t
-			\\JOIN sessions AS s ON s.id = t.session_id AND s.open_turn_id IS NOT NULL
-			\\WHERE t.session_id = ?1 AND (t.outcome = 'succeeded' OR EXISTS (
-			\\    SELECT 1 FROM session_messages AS m
-			\\    WHERE m.turn_id = t.turn_id AND m.kind IN ('assistant', 'reasoning', 'tool_call')
-			\\))
-			\\ORDER BY t.turn_id DESC LIMIT 1
-		{
-			sql,
-			params: [Text(args.session)],
-			mode: One,
-			parse: |row| match row {
-				[Integer(v0)] => Ok({ input_id: v0 })
-				_ => Err(DecodeFailed("confirmed_turn_opening"))
-			},
-		}
-	}
-
-	completed_tool_batch : { session : Str, through_id : I64 } -> Query([One], { through_id : I64 })
-	completed_tool_batch = |args| {
-		sql =
-			\\SELECT boundary.event_id AS through_id
-			\\FROM session_messages AS boundary
-			\\WHERE boundary.session_id = ?1 AND boundary.kind = 'tool_result'
-			\\  AND boundary.event_id = ?2
-			\\  AND NOT EXISTS (
-			\\      SELECT 1 FROM session_messages AS call
-			\\      WHERE call.turn_id = boundary.turn_id AND call.kind = 'tool_call'
-			\\        AND call.event_id < boundary.event_id
-			\\        AND (SELECT count(*) FROM session_messages AS result
-			\\             WHERE result.turn_id = call.turn_id AND result.kind = 'tool_result'
-			\\               AND result.call_event_id = call.event_id AND result.event_id > call.event_id
-			\\               AND result.event_id <= boundary.event_id) <> 1
-			\\  )
-			\\  AND NOT EXISTS (
-			\\      SELECT 1 FROM session_messages AS result
-			\\      LEFT JOIN session_messages AS call ON call.event_id = result.call_event_id
-			\\          AND call.turn_id = result.turn_id AND call.kind = 'tool_call' AND call.event_id < result.event_id
-			\\      WHERE result.turn_id = boundary.turn_id AND result.kind = 'tool_result'
-			\\        AND result.event_id <= boundary.event_id AND call.event_id IS NULL
-			\\  )
-		{
-			sql,
-			params: [Text(args.session), Integer(args.through_id)],
-			mode: One,
-			parse: |row| match row {
-				[Integer(v0)] => Ok({ through_id: v0 })
-				_ => Err(DecodeFailed("completed_tool_batch"))
+				[Integer(v0), Integer(v1), Integer(v2)] => Ok({ turn_id: v0, input_id: v1, end_id: v2 })
+				_ => Err(DecodeFailed("closed_turns"))
 			},
 		}
 	}
@@ -354,34 +314,17 @@ Queries := [].{
 		}
 	}
 
-	history : { session : Str, after_id : I64, through_id : Option(I64), preserve_from : Option(I64), keep_receipts : I64 } -> Query([Many], { event_id : I64, kind : Str, message_role : Option(Str), phase : Option(Str), content : Str, call_id : Option(Str), call_event_id : Option(I64) })
+	history : { session : Str, after_id : I64, through_id : I64 } -> Query([Many], { event_id : I64, kind : Str, message_role : Option(Str), phase : Option(Str), content : Str, call_id : Option(Str), call_event_id : Option(I64) })
 	history = |args| {
 		sql =
 			\\SELECT m.event_id, m.kind, m.message_role, m.phase, m.content, m.call_id, m.call_event_id
 			\\FROM session_messages AS m
 			\\WHERE m.session_id = ?1 AND m.event_id > ?2
-			\\  AND m.event_id <= coalesce(CAST(?3 AS INTEGER), 9223372036854775807)
-			\\UNION ALL
-			\\SELECT r.event_id, r.kind, r.message_role, r.phase, r.content, r.call_id, r.call_event_id
-			\\FROM session_messages AS r
-			\\WHERE r.session_id = ?1 AND r.event_id >= CAST(?4 AS INTEGER) AND r.event_id <= ?2
-			\\  AND r.kind IN ('message_received', 'user') AND (CAST(?5 AS INTEGER) = 1 OR r.kind = 'user')
-			\\ORDER BY event_id
+			\\  AND m.event_id <= CAST(?3 AS INTEGER)
+			\\ORDER BY m.event_id
 		{
 			sql,
-			params: [
-				Text(args.session),
-				Integer(args.after_id),
-				match args.through_id {
-					None => Null
-					Some(v) => Integer(v)
-				},
-				match args.preserve_from {
-					None => Null
-					Some(v) => Integer(v)
-				},
-				Integer(args.keep_receipts),
-			],
+			params: [Text(args.session), Integer(args.after_id), Integer(args.through_id)],
 			mode: Many,
 			parse: |row| match row {
 				[Integer(v0), Text(v1), v2, v3, Text(v4), v5, v6] => Ok({
@@ -410,6 +353,49 @@ Queries := [].{
 					},
 				})
 				_ => Err(DecodeFailed("history"))
+			},
+		}
+	}
+
+	receipts : { session : Str, from_id : I64, through_id : I64 } -> Query([Many], { event_id : I64, kind : Str, message_role : Option(Str), phase : Option(Str), content : Str, call_id : Option(Str), call_event_id : Option(I64) })
+	receipts = |args| {
+		sql =
+			\\SELECT r.event_id, r.kind, r.message_role, r.phase, r.content, r.call_id, r.call_event_id
+			\\FROM session_messages AS r
+			\\WHERE r.session_id = ?1 AND r.event_id >= CAST(?2 AS INTEGER)
+			\\  AND r.event_id <= CAST(?3 AS INTEGER) AND r.kind IN ('message_received', 'user')
+			\\ORDER BY r.event_id
+		{
+			sql,
+			params: [Text(args.session), Integer(args.from_id), Integer(args.through_id)],
+			mode: Many,
+			parse: |row| match row {
+				[Integer(v0), Text(v1), v2, v3, Text(v4), v5, v6] => Ok({
+					event_id: v0,
+					kind: v1,
+					message_role: match v2 {
+						Null => None
+						Text(x) => Some(x)
+						_ => return Err(DecodeFailed("receipts.message_role"))
+					},
+					phase: match v3 {
+						Null => None
+						Text(x) => Some(x)
+						_ => return Err(DecodeFailed("receipts.phase"))
+					},
+					content: v4,
+					call_id: match v5 {
+						Null => None
+						Text(x) => Some(x)
+						_ => return Err(DecodeFailed("receipts.call_id"))
+					},
+					call_event_id: match v6 {
+						Null => None
+						Integer(x) => Some(x)
+						_ => return Err(DecodeFailed("receipts.call_event_id"))
+					},
+				})
+				_ => Err(DecodeFailed("receipts"))
 			},
 		}
 	}

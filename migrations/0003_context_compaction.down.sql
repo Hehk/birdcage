@@ -9,5 +9,5 @@ INSERT INTO downgrade_guard SELECT EXISTS (
 DROP TABLE downgrade_guard;
 DROP TABLE model_inputs;
 DROP TABLE context_checkpoints;
-DROP INDEX tool_results_by_call;
 DROP INDEX compaction_receipts;
+DROP INDEX closed_turns_by_session;

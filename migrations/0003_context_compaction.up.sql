@@ -21,5 +21,5 @@ CREATE TABLE model_inputs (
 CREATE INDEX compaction_receipts ON session_messages(session_id, event_id)
 WHERE kind IN ('message_received', 'user');
 
-CREATE INDEX tool_results_by_call ON session_messages(turn_id, call_event_id, event_id)
-WHERE kind = 'tool_result';
+CREATE INDEX closed_turns_by_session ON turns(session_id, end_id)
+WHERE end_id IS NOT NULL;

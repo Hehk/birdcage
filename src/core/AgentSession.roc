@@ -1,5 +1,4 @@
 import Conversation
-import Model
 
 AgentSession := [].{
 	Request : { turn : I64, sequence : U64 }
@@ -7,7 +6,7 @@ AgentSession := [].{
 	ModelFailure : [ContextLengthExceeded(Str, Bool), ModelError(Str)]
 	Response : Try(Conversation.Completion, ModelFailure)
 	State : { request : Request, conversation : Conversation, input_tokens : Tokens, phase : Phase }
-	Checkpoint : { through_id : I64, summary : Str }
+	Checkpoint : { turn_id : I64, through_id : I64, summary : Str, keep_receipts : Bool }
 	Phase : [Compacting([Threshold, Overflow(Str)]), AwaitingModel([Initial, AfterCompaction]), RunningTool(Conversation.PendingCall), Committing(Write)]
 	Send : [Create({ to : Str, content : Str }), To({ to : Str, content : Str }), Summary(Str)]
 	Action : [
@@ -23,7 +22,7 @@ AgentSession := [].{
 	Cmd : [Keep, Launch(Job), Commit(Write), Stopped(Str), Closed]
 
 	input_token_threshold : I64
-	input_token_threshold = Model.safe_input_tokens(Model.active.context_tokens)
+	input_token_threshold = 1_050_000 * 75 / 100
 
 	round_limit : U64
 	round_limit = 64
@@ -101,6 +100,8 @@ ask_model = |request, conversation, attempt| ({ request: advance(request), conve
 
 commit = |{ request, conversation, input_tokens, .. }, write| ({ request, conversation, input_tokens, phase: Committing(write) }, Commit(write))
 
+expect AgentSession.input_token_threshold == 787_500
+
 expect {
 	history = Conversation.init([{ role: User, content: "next" }])
 	(_, below) = AgentSession.init(8, history, Some(AgentSession.input_token_threshold - 1))
@@ -133,7 +134,7 @@ expect {
 	(compacting, job) = AgentSession.update(ready, ModelReplied(ready.request, full))
 	(_, omitted_job) = AgentSession.update(ready, ModelReplied(ready.request, Err(ContextLengthExceeded("too full", True))))
 	(_, unavailable) = AgentSession.update(compacting, Compacted(compacting.request, None))
-	checkpoint = { through_id: 4, summary: "first four" }
+	checkpoint = { turn_id: 3, through_id: 4, summary: "first four", keep_receipts: False }
 	(saving, write) = AgentSession.update(compacting, Compacted(compacting.request, Some(checkpoint)))
 	shorter = Conversation.restore(Some(checkpoint.summary), 1, [Message({ role: User, content: "five" })]) ?? {
 		crash "invalid checkpoint"

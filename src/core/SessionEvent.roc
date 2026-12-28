@@ -19,7 +19,7 @@ SessionEvent := [].{
 		TurnSucceeded({ session_id : Str, turn_id : I64, parent_id : I64, input_id : I64 }),
 		TurnFailed({ session_id : Str, turn_id : I64, parent_id : I64, input_id : I64, detail : Str }),
 		ModelInputAccepted({ session_id : Str, turn_id : I64, through_id : I64, input_tokens : Option(I64), reasoning_omitted : Bool }),
-		ContextCompacted({ session_id : Str, through_id : I64, summary : Str }),
+		ContextCompacted({ session_id : Str, turn_id : I64, through_id : I64, summary : Str, keep_receipts : Bool }),
 	]
 
 	Change : [Reply(Conversation.Reply), Result(I64, Str), Succeeded, Failed(Str)]
@@ -163,8 +163,8 @@ expect {
 }
 
 expect {
-	data = \\{"kind":"ContextCompacted","payload":{"session_id":"worker","through_id":9007199254740993,"summary":"First line\\nSecond line 💬"}}
-	event = ContextCompacted({ session_id: "worker", through_id: 9007199254740993, summary: "First line\nSecond line 💬" })
+	data = \\{"kind":"ContextCompacted","payload":{"session_id":"worker","turn_id":9007199254740992,"through_id":9007199254740993,"summary":"First line\\nSecond line 💬","keep_receipts":true}}
+	event = ContextCompacted({ session_id: "worker", turn_id: 9007199254740992, through_id: 9007199254740993, summary: "First line\nSecond line 💬", keep_receipts: True })
 	SessionEvent.decode(1, data) == Ok(event) and SessionEvent.decode(1, SessionEvent.encode(event)) == Ok(event)
 }
 

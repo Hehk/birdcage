@@ -114,10 +114,55 @@ load! = |storage, session| {
 }
 
 restore! = |storage, session| {
-	{ id, input_id, messages, first_turn_id, auto_title, summary, initial_round, input_tokens } = Storage.open_turn!(storage, session)?
+	{ id, input_id, first_turn_id, auto_title } = storage.open_turn!(session)?
+	checkpoint = storage.checkpoint!(session)?
+	messages = history!(storage, session, checkpoint, last_event_id)?
+	round = match checkpoint {
+		Some(row) if row.turn_id == id => storage.covered_tool_rounds!(id, row.through_id)?
+		_ => 0
+	}
+	input_tokens = match storage.accepted_input!(session)? {
+		Some(input) => input.input_tokens
+		None => None
+	}
 	{ opening, events } = conversation_input(input_id, messages).map_err(|detail| DecodeFailed(detail))?
-	conversation = Conversation.restore(summary, initial_round, events).map_err(|detail| DecodeFailed(detail))?
+	conversation = Conversation.restore(checkpoint_summary(checkpoint), round, events).map_err(|detail| DecodeFailed(detail))?
 	Ok({ id, opening, conversation, first_turn_id, auto_title, input_tokens })
+}
+
+last_event_id : I64
+last_event_id = 9223372036854775807
+
+checkpoint_end = |checkpoint| match checkpoint {
+	Some(row) => row.through_id
+	None => 0
+}
+
+checkpoint_summary = |checkpoint| match checkpoint {
+	Some(row) => Some(row.summary)
+	None => None
+}
+
+history! = |storage, session, checkpoint, through_id| {
+	suffix = storage.history!(session, checkpoint_end(checkpoint), through_id)?
+	match checkpoint {
+		None => Ok(suffix)
+		Some(row) => {
+			receipts = storage.receipts!(session, row.preserve_from, row.through_id)?
+			Ok(retained_receipts(row.keep_receipts, receipts).concat(suffix))
+		}
+	}
+}
+
+retained_receipts = |keep_receipts, receipts| if keep_receipts {
+	receipts
+} else {
+	receipts.keep_if(
+		|{ item, .. }| match item {
+			Message({ role: Direct, .. }) => True
+			_ => False
+		},
+	)
 }
 
 conversation_input : I64, List(Storage.SessionMessage) -> Try({ opening : Str, events : List(Conversation.Event) }, Str)
@@ -179,8 +224,8 @@ merge_initial_metadata = |metadata, info| {
 
 commit! : Storage, Str, I64, AgentSession.Write => Try(AgentSession.Ack, Storage.Error)
 commit! = |storage, session, turn, write| match write {
-	SaveContext({ through_id, summary }) => {
-		_ = storage.record!(ContextCompacted({ session_id: session, through_id, summary }))?
+	SaveContext({ turn_id, through_id, summary, keep_receipts }) => {
+		_ = storage.record!(ContextCompacted({ session_id: session, turn_id, through_id, summary, keep_receipts }))?
 		# The durable suffix includes receipts delivered while the summary was in flight.
 		restored = restore!(storage, session)?
 		Ok(ContextSaved(restored.conversation))
@@ -193,7 +238,9 @@ commit! = |storage, session, turn, write| match write {
 		} else {
 			replies
 		}
-		match storage.append_events!(session, turn, Response({ input_tokens, reasoning_omitted }, changes))? {
+		# The owner discards replies interrupted by a new receipt before accepting them.
+		through_id = storage.last_non_direct_message!(session)?
+		match storage.append_events!(session, turn, Response({ through_id, input_tokens, reasoning_omitted }, changes))? {
 			Appended(events) => Ok(BlockAccepted(events.keep_if(is_tool_call).map(|row| row.id)))
 			AlreadyClosed if finished => Ok(BlockAccepted([]))
 			AlreadyClosed => Err(TurnNotFound(turn))
@@ -281,31 +328,124 @@ perform! = |inbox, storage, key, id, request, job| {
 
 compact! : Storage, Str, Str, I64, (List(Conversation.Item) -> List(Conversation.Item)), [None, Some(Bool)] => Try([None, Some(AgentSession.Checkpoint)], Str)
 compact! = |storage, key, session, turn, format, rejected_omitted| {
-	input = match storage.compaction_input!(session, turn) {
-		Ok(value) => value
-		Err(CompactionUnavailable) => return Ok(None)
-		Err(error) => return Err(Storage.error_message(error))
-	}
-	reasoning_omitted = match compaction_reasoning(input.reasoning_omitted, rejected_omitted) {
-		Some(flag) => flag
+	input = match compaction_source!(storage, session, turn).map_err(Storage.error_message)? {
+		Some(value) => value
 		None => return Ok(None)
 	}
-	prior = Conversation.restore(input.summary, 0, input.events)?
-	summary = Compaction.summarize!(key, format(prior.history), reasoning_omitted)?
-	Ok(Some({ through_id: input.through_id, summary }))
+	history = summary_history(input.summary, input.events)?
+	summary = Compaction.summarize!(key, format(history), compaction_reasoning(input.reasoning_omitted, rejected_omitted))?
+	{ turn_id, through_id, keep_receipts, .. } = input.cut
+	Ok(Some({ turn_id, through_id, summary, keep_receipts }))
 }
 
-compaction_reasoning : [None, Some(Bool)], [None, Some(Bool)] -> [None, Some(Bool)]
+Cut : { turn_id : I64, input_id : I64, through_id : I64, keep_receipts : Bool }
+
+compaction_source! = |storage, session, turn| {
+	match storage.live_turn!(session, turn)? {
+		Some({ end_id: None, .. }) => {}
+		_ => return Ok(None)
+	}
+	checkpoint = storage.checkpoint!(session)?
+	after_id = checkpoint_end(checkpoint)
+	input = match storage.accepted_input!(session)? {
+		Some(row) if row.through_id > after_id => row
+		_ => return Ok(None)
+	}
+	cut = if input.end_id == None and input.saw_tool_results {
+		{ turn_id: input.turn_id, input_id: input.input_id, through_id: input.through_id, keep_receipts: True }
+	} else {
+		match closed_cut!(storage, session, after_id, input.through_id)? {
+			Some(row) => row
+			None => return Ok(None)
+		}
+	}
+	messages = history!(storage, session, checkpoint, cut.through_id)?
+	events = summary_events(cut, messages)
+	if events.is_empty() {
+		return Ok(None)
+	}
+	Ok(Some({ cut, summary: checkpoint_summary(checkpoint), events, reasoning_omitted: input.reasoning_omitted }))
+}
+
+closed_cut! = |storage, session, after_id, fit_through| {
+	recent = storage.closed_turns!(session, 0, last_event_id, 2)?
+	match closed_boundary(recent, after_id, fit_through) {
+		Opening(cut) => Ok(Some(cut))
+		Before(through_id) => match storage.closed_turns!(session, after_id, through_id, 1)? {
+			[{ turn_id, input_id, end_id }] => Ok(Some({ turn_id, input_id, through_id: end_id, keep_receipts: False }))
+			_ => Ok(None)
+		}
+		None => Ok(None)
+	}
+}
+
+closed_boundary : List(Storage.ClosedTurn), I64, I64 -> [None, Opening(Cut), Before(I64)]
+closed_boundary = |recent, after_id, fit_through| match recent {
+	[{ turn_id, input_id, .. }] if input_id > after_id and input_id <= fit_through =>
+		Opening({ turn_id, input_id, through_id: input_id, keep_receipts: False })
+	[{ end_id, .. }, _, ..] => {
+		through_id = if fit_through < end_id {
+			fit_through
+		} else {
+			end_id - 1
+		}
+		Before(through_id)
+	}
+	_ => None
+}
+
+# Receipts that survive the new cut must not also appear in the summary.
+summary_events : Cut, List(Storage.SessionMessage) -> List(Conversation.Event)
+summary_events = |cut, messages| messages.keep_if(
+	|{ id, item }| match item {
+		Message({ role, .. }) => id < cut.input_id or (role != Direct and !cut.keep_receipts)
+		_ => True
+	},
+).map(|row| row.item)
+
+summary_history : [None, Some(Str)], List(Conversation.Event) -> Try(List(Conversation.Item), Str)
+summary_history = |summary, events| {
+	prior = Conversation.restore(summary, 0, events)?
+	if !prior.calls.is_empty() {
+		return Err("Compaction cut has pending tool calls")
+	}
+	Ok(prior.history)
+}
+
+expect {
+	a = { call_id: "a", tool: Repl({ source: "1" }) }
+	b = { ..a, call_id: "b" }
+	prefix = [Call(1, a), Call(2, b), ToolResult({ call_event_id: 1, output: "one" })]
+	complete = prefix.append(ToolResult({ call_event_id: 2, output: "two" }))
+	summary_history(None, prefix).is_err() and summary_history(None, complete).is_ok()
+}
+
+compaction_reasoning : Bool, [None, Some(Bool)] -> Bool
 compaction_reasoning = |accepted, rejected| match rejected {
-	Some(_) => rejected
+	Some(flag) => flag
 	None => accepted
 }
 
-expect compaction_reasoning(Some(True), Some(False)) == Some(False)
-expect compaction_reasoning(Some(False), Some(True)) == Some(True)
-expect [False, True].all(|flag| compaction_reasoning(None, Some(flag)) == Some(flag))
-expect [False, True].all(|flag| compaction_reasoning(Some(flag), None) == Some(flag))
-expect compaction_reasoning(None, None) == None
+expect [False, True].all(|flag| compaction_reasoning(!flag, Some(flag)) == flag and compaction_reasoning(flag, None) == flag)
+
+expect {
+	latest = { turn_id: 7, input_id: 6, end_id: 12 }
+	older = { turn_id: 2, input_id: 1, end_id: 5 }
+	closed_boundary([latest], 0, 6) == Opening({ turn_id: 7, input_id: 6, through_id: 6, keep_receipts: False }) and
+		closed_boundary([latest], 6, 20) == None and closed_boundary([latest], 0, 5) == None and
+			closed_boundary([latest, older], 0, 20) == Before(11) and closed_boundary([latest, older], 0, 5) == Before(5)
+}
+
+expect {
+	prior = Message({ role: User, content: "previous turn" })
+	opening = Message({ role: User, content: "opening" })
+	direct = Message({ role: Direct, content: "next turn" })
+	result = ToolResult({ call_event_id: 4, output: "result" })
+	rows = [{ id: 1, item: prior }, { id: 2, item: opening }, { id: 5, item: direct }, { id: 6, item: result }]
+	cut = { turn_id: 3, input_id: 2, through_id: 6, keep_receipts: True }
+	summary_events(cut, rows) == [prior, result] and summary_events({ ..cut, keep_receipts: False }, rows) == [prior, opening, result] and
+		retained_receipts(False, [{ id: 2, item: opening }, { id: 5, item: direct }]).map(|row| row.item) == [direct]
+}
 
 run_tool! : Repl, Conversation.PendingCall => Try(Str, Str)
 run_tool! = |runtime, { event_id, call }| {

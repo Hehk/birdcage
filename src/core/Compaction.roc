@@ -1,5 +1,4 @@
 import Conversation
-import Model
 import OpenAI
 
 Compaction := [].{
@@ -28,7 +27,7 @@ prepare_summary : List(Conversation.Item), Bool -> Try({ original_bytes : U64, r
 prepare_summary = |items, reasoning_omitted| {
 	original_bytes = encoded_bytes(items, reasoning_omitted)?
 	request = {
-		model: Model.active.id,
+		model: "gpt-6.2-sol",
 		store: False,
 		input: visible_items(items).prepend(Message({ role: Developer, content: instructions })),
 	}
