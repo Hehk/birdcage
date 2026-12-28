@@ -13,7 +13,7 @@ pub fn build(b: *std.Build) void {
     native.addCFlags(pkgFlags(b, pkg_config, "--cflags"));
 
     const abi = b.createModule(.{
-        .root_source_file = b.path("build/roc_platform_abi.zig"),
+        .root_source_file = rocBindings(b, "platform/webserver"),
     });
     const wasm_bridge = wasmBridge(b);
     b.getInstallStep().dependOn(&b.addInstallFileWithDir(wasm_bridge, .prefix, "repl/wasm-host.o").step);
@@ -77,25 +77,22 @@ fn addWasmTests(b: *std.Build, api: *std.Build.Module, libs: []const u8) void {
     step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = tests })).step);
 }
 
-fn rocBindings(b: *std.Build, platform: std.Build.LazyPath, inputs: []const std.Build.LazyPath) std.Build.LazyPath {
+fn rocBindings(b: *std.Build, platform_dir: []const u8) std.Build.LazyPath {
+    const sources = b.addWriteFiles().addCopyDirectory(b.path(platform_dir), "platform", .{
+        .include_extensions = &.{ ".roc", ".sql" },
+    });
     const roc = ".tools/roc/roc";
     const glue = b.addSystemCommand(&.{ roc, "glue" });
     glue.addFileInput(b.path(roc));
     glue.addFileArg(b.path(".tools/roc/ZigGlue.roc"));
     const bindings = glue.addOutputDirectoryArg("glue").path(b, "roc_platform_abi.zig");
-    glue.addFileArg(platform);
-    for (inputs) |input| glue.addFileInput(input);
+    glue.addFileArg(sources.path(b, "main.roc"));
     return bindings;
 }
 
 fn wasmBridge(b: *std.Build) std.Build.LazyPath {
     // Both platforms have the same entrypoint and wire ABI; one bridge serves both.
-    const platform = b.path("platform/repl/worker/main.roc");
-    const inputs = [_]std.Build.LazyPath{
-        platform,
-        b.path("platform/repl/worker/Tools.roc"),
-    };
-    const bindings = rocBindings(b, platform, &inputs);
+    const bindings = rocBindings(b, "platform/repl/worker");
 
     const bridge = b.addObject(.{
         .name = "repl-wasm-bridge",

@@ -7,14 +7,6 @@ import pf.Stdout
 main! = |_args| {
 	Path.create_all!("build")?
 	common = [Path.utf8("scripts/build.roc"), ".tools/roc/roc", ".tools/roc/pins"]
-	webserver_platform = sources!("platform/webserver")?
-
-	if stale!("build/roc_platform_abi.zig", common.concat(webserver_platform).append(".tools/roc/ZigGlue.roc"))? {
-		Stdout.line!("Generating Zig bindings")?
-		Cmd.call!(".tools/roc/roc", ["glue", ".tools/roc/ZigGlue.roc", "build/glue", "platform/webserver/main.roc"])?
-		Path.rename!("build/glue/roc_platform_abi.zig", "build/roc_platform_abi.zig")?
-	}
-
 	Cmd.call!(".tools/roc/roc", ["scripts/migration.roc", "generate"])?
 
 	if stale!("build/sqlc-gen-roc", common.append("scripts/sqlc_gen_roc.roc"))? {
@@ -27,7 +19,7 @@ main! = |_args| {
 		Path.write_utf8!("src/core/Queries.roc", formatted)?
 	}
 
-	inputs = common.concat(webserver_platform).concat(sources!("platform/repl")?).concat(sources!("src")?).concat(sources!("migrations")?)
+	inputs = common.concat(sources!("platform/webserver")?).concat(sources!("platform/repl")?).concat(sources!("src")?).concat(sources!("migrations")?)
 	if stale!("build/libserver.a", inputs)? {
 		Stdout.line!("Compiling webserver")?
 		Cmd.call!(".tools/roc/roc", ["build", "--opt=dev", "--target=x64glibc", "--output=build/libserver.next.a", "src/webserver/main.roc"])?
