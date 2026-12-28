@@ -36,7 +36,7 @@ pub fn build(b: *std.Build) void {
     host.bundle_compiler_rt = true;
 
     const name = "birdcage-server";
-    const server = linkWithHost(b, pkg_config, wasm_lib, host, b.path("build/libserver.a"), name);
+    const server = linkWithHost(b, pkg_config, wasm_lib, host, rocServerArchive(b), name);
     const install = b.addInstallFileWithDir(server, .prefix, name);
     b.getInstallStep().dependOn(&install.step);
     addWasmTests(b, wasm_api, wasm_lib);
@@ -77,13 +77,31 @@ fn addWasmTests(b: *std.Build, api: *std.Build.Module, libs: []const u8) void {
     step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = tests })).step);
 }
 
+fn rocServerArchive(b: *std.Build) std.Build.LazyPath {
+    const sources = b.addWriteFiles();
+    for ([_][]const u8{ "src", "platform", "migrations" }) |dir| {
+        _ = sources.addCopyDirectory(b.path(dir), dir, .{ .include_extensions = &.{ ".roc", ".sql" } });
+    }
+
+    const compile = rocCommand(b, "build");
+    compile.addArgs(&.{ "--opt=dev", "--target=x64glibc" });
+    const archive = compile.addPrefixedOutputFileArg("--output=", "libserver.a");
+    compile.addFileArg(sources.getDirectory().path(b, "src/webserver/main.roc"));
+    return archive;
+}
+
+fn rocCommand(b: *std.Build, command: []const u8) *std.Build.Step.Run {
+    const roc = ".tools/roc/roc";
+    const run = b.addSystemCommand(&.{ roc, command });
+    run.addFileInput(b.path(roc));
+    return run;
+}
+
 fn rocBindings(b: *std.Build, platform_dir: []const u8) std.Build.LazyPath {
     const sources = b.addWriteFiles().addCopyDirectory(b.path(platform_dir), "platform", .{
         .include_extensions = &.{ ".roc", ".sql" },
     });
-    const roc = ".tools/roc/roc";
-    const glue = b.addSystemCommand(&.{ roc, "glue" });
-    glue.addFileInput(b.path(roc));
+    const glue = rocCommand(b, "glue");
     glue.addFileArg(b.path(".tools/roc/ZigGlue.roc"));
     const bindings = glue.addOutputDirectoryArg("glue").path(b, "roc_platform_abi.zig");
     glue.addFileArg(sources.path(b, "main.roc"));

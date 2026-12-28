@@ -2,7 +2,6 @@ app [main!] { pf: platform "https://github.com/roc-lang/basic-cli/releases/downl
 
 import pf.Cmd
 import pf.Path
-import pf.Stdout
 
 main! = |_args| {
 	Path.create_all!("build")?
@@ -19,12 +18,6 @@ main! = |_args| {
 		Path.write_utf8!("src/core/Queries.roc", formatted)?
 	}
 
-	inputs = common.concat(sources!("platform/webserver")?).concat(sources!("platform/repl")?).concat(sources!("src")?).concat(sources!("migrations")?)
-	if stale!("build/libserver.a", inputs)? {
-		Stdout.line!("Compiling webserver")?
-		Cmd.call!(".tools/roc/roc", ["build", "--opt=dev", "--target=x64glibc", "--output=build/libserver.next.a", "src/webserver/main.roc"])?
-		Path.rename!("build/libserver.next.a", "build/libserver.a")?
-	}
 	Cmd.call!("zig", ["build", "--prefix", "build", "--cache-dir", "build/zig-cache"])
 }
 
@@ -39,19 +32,4 @@ stale! = |output, inputs| {
 		}
 	}
 	Ok(False)
-}
-
-sources! = |directory| {
-	var $sources = [directory]
-	for path in Path.list!(directory)? {
-		name = Path.filename(path)?.display()
-		if !name.starts_with(".") {
-			if Path.is_dir!(path)? {
-				$sources = $sources.concat(sources!(path)?)
-			} else if name.ends_with(".roc") or name.ends_with(".sql") {
-				$sources = $sources.append(path)
-			}
-		}
-	}
-	Ok($sources)
 }
