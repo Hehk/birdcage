@@ -82,12 +82,8 @@ fn rocServerArchive(b: *std.Build) std.Build.LazyPath {
     migrations.addFileArg(b.path("scripts/migration.roc"));
     migrations.addArg("generate");
 
-    const queries = rocCommand(b, "run");
-    queries.addFileArg(b.path("scripts/queries.roc"));
-    queries.step.dependOn(&migrations.step);
-
     const sources = b.addWriteFiles();
-    sources.step.dependOn(&queries.step);
+    sources.step.dependOn(generateQueries(b, &migrations.step));
     for ([_][]const u8{ "src", "platform", "migrations" }) |dir| {
         _ = sources.addCopyDirectory(b.path(dir), dir, .{ .include_extensions = &.{ ".roc", ".sql" } });
     }
@@ -99,9 +95,33 @@ fn rocServerArchive(b: *std.Build) std.Build.LazyPath {
     return archive;
 }
 
+fn generateQueries(b: *std.Build, migrations: *std.Build.Step) *std.Build.Step {
+    const compile = rocCommand(b, "build");
+    compile.addFileInput(b.path(".tools/roc/pins"));
+    const plugin = compile.addPrefixedOutputFileArg("--output=", "sqlc-gen-roc");
+    compile.addFileArg(b.path("scripts/sqlc_gen_roc.roc"));
+
+    // sqlc.yaml uses a fixed plugin path, independent of Zig's install prefix.
+    const stage = b.addSystemCommand(&.{ "install", "-DC", "-m755" });
+    stage.setCwd(b.path("."));
+    stage.addFileArg(plugin);
+    stage.addArg("build/sqlc-gen-roc");
+
+    const sqlc = b.addSystemCommand(&.{ ".tools/sqlc", "generate" });
+    sqlc.setCwd(b.path("."));
+    sqlc.step.dependOn(migrations);
+    sqlc.step.dependOn(&stage.step);
+
+    const format = rocCommand(b, "run");
+    format.addFileArg(b.path("scripts/queries.roc"));
+    format.step.dependOn(&sqlc.step);
+    return &format.step;
+}
+
 fn rocCommand(b: *std.Build, command: []const u8) *std.Build.Step.Run {
     const roc = ".tools/roc/roc";
     const run = b.addSystemCommand(&.{ roc, command });
+    run.setCwd(b.path("."));
     run.addFileInput(b.path(roc));
     return run;
 }
