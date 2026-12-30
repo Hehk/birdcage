@@ -29,8 +29,13 @@ dev: build
 migration +args: setup
     @.tools/roc/roc scripts/migration.roc "$@"
 
-test: build test-client client
-    @.tools/roc/roc scripts/test.roc build/client/bundle/*.tar.zst
+test: build test-client
+    @.tools/roc/roc scripts/test.roc
+
+# Release smoke for a trusted archive (use nix develop .#sync-live).
+[positional-arguments]
+test-sync-live archive: build
+    @python3 tests/sync/live/run.py -- "$1"
 
 fmt: setup
     @.tools/roc/roc scripts/fmt.roc

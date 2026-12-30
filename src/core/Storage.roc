@@ -1,11 +1,13 @@
 import pf.Sqlite
+import server.Feed
+import server.StoredEvent
+import server.Submit
 import events.Conversation
 import Database
 import Queries
 import Migrations
 import MigrationRegistry
 import events.SessionEvent
-import Uuid
 
 Storage := { db : Sqlite.Connection, directory : Str }.{
 	sessions_directory : Storage -> Str
@@ -31,8 +33,7 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 		}
 	}
 
-	EventRow : { event_id : I64, created_at : Str, version : I64, data : Str }
-	replay_page! : Storage, I64, I64 => Try(List(EventRow), Error)
+	replay_page! : Storage, I64, I64 => Try(List(Feed.EventRow), Error)
 	replay_page! = |Storage.{ db, .. }, after_id, page_size| Database.many!(db, Queries.replay_page({ after_id, page_size }))
 
 	rebuild! : Storage => Try({}, Error)
@@ -53,7 +54,7 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 				page = Database.many!(db, Queries.replay_page({ after_id: $after_id, page_size: 256 }))?
 				$more = !page.is_empty()
 				for { event_id, created_at, version, data } in page {
-					apply_event!(db, event_id, created_at, decode_event(event_id, version, data)?)?
+					apply_event!(db, event_id, created_at, StoredEvent.decode(event_id, version, data)?)?
 					$after_id = event_id
 				}
 			}
@@ -77,29 +78,19 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 	record_pair! : Storage, SessionEvent.Event, (I64 -> SessionEvent.Event) => Try(I64, Error)
 	record_pair! = |Storage.{ db, .. }, first, second| transaction!(db, || append_pair!(db, first, second))
 
-	Submission : { content : Str, to : Option(Str), client_message_id : SessionEvent.Option(Str) }
-	record_submission! : Storage, Str, Submission => Try([Recorded(Str), Duplicate(Str), Conflict], Error)
+	record_submission! : Storage, Str, Submit.Submission => Try(Submit.RecordResult, Error)
 	record_submission! = |Storage.{ db, .. }, router, submission| transaction!(
 		db,
 		|| {
-			{ content, to, client_message_id } = submission
-			previous = match client_message_id {
-				Some(id) => Database.optional!(db, Queries.find_submission({ client_message_id: id }))?
-				None => None
+			previous = match Submit.delivery(submission) {
+				Await(id) => Database.optional!(db, Queries.find_submission({ client_message_id: id }))?
+				Enqueue => None
 			}
-			event = match classify_submission(router, submission, previous)? {
-				New(value) => value
-				Duplicate(session) => return Ok(Duplicate(session))
-				Conflict => return Ok(Conflict)
-			}
-			match to {
-				None => append!(db, event).map_ok(|_| Recorded(router))
-				Some(session) => {
-					if !Uuid.is_canonical(session) {
-						return Err(NotFound)
-					}
-					append_pair!(db, event, |source| InstructionReceived({ session_id: session, source, content, client_message_id })).map_ok(|_| Recorded(session))
-				}
+			match Submit.plan(router, submission, previous)? {
+				Routed(session, event) => append!(db, event).map_ok(|_| Recorded(session))
+				Direct(session, event, instruction) => append_pair!(db, event, instruction).map_ok(|_| Recorded(session))
+				Duplicate(session) => Ok(Duplicate(session))
+				Conflict => Ok(Conflict)
 			}
 		},
 	)
@@ -280,43 +271,6 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 	}
 }
 
-classify_submission : Str, Storage.Submission, Storage.Option({ event_id : I64, version : I64, data : Str }) -> Try([New(SessionEvent.Event), Duplicate(Str), Conflict], Storage.Error)
-classify_submission = |router, { to, content, client_message_id }, previous| {
-	event : SessionEvent.Event
-	event = match to {
-		None => UserReceived({ session_id: router, content, client_message_id })
-		Some(session) => DirectSubmitted({ session_id: router, to: session, content, client_message_id })
-	}
-	match previous {
-		None => Ok(New(event))
-		Some(row) if decode_event(row.event_id, row.version, row.data)? == event => match to {
-			None => Ok(Duplicate(router))
-			Some(session) => Ok(Duplicate(session))
-		}
-		Some(_) => Ok(Conflict)
-	}
-}
-
-expect {
-	direct = { content: "hello", to: Some("worker"), client_message_id: Some("01234567-89ab-4cde-8f01-23456789abcd") }
-	match classify_submission("router", direct, None) {
-		Ok(New(event)) => {
-			stored = Some({ event_id: 3, version: SessionEvent.version, data: SessionEvent.encode(event) })
-			retry = |submission| classify_submission("router", submission, stored)
-			retry(direct) == Ok(Duplicate("worker")) and
-				[{ ..direct, content: "changed" }, { ..direct, to: None }, { ..direct, to: Some("other") }].all(|changed| retry(changed) == Ok(Conflict))
-		}
-		_ => False
-	}
-}
-
-expect {
-	routed = { content: "hello", to: None, client_message_id: Some("01234567-89ab-4cde-8f01-23456789abcd") }
-	event = UserReceived({ session_id: "router", content: routed.content, client_message_id: routed.client_message_id })
-	stored = Some({ event_id: 3, version: SessionEvent.version, data: SessionEvent.encode(event) })
-	classify_submission("router", routed, stored) == Ok(Duplicate("router"))
-}
-
 append_pair! = |db, first, second| {
 	id = append!(db, first)?
 	append!(db, second(id))
@@ -324,11 +278,13 @@ append_pair! = |db, first, second| {
 
 append! : Sqlite.Connection, SessionEvent.Event => Try(I64, Storage.Error)
 append! = |db, event| {
-	match event {
-		InstructionReceived({ content, .. }) | ReportReceived({ summary: content, .. }) if content.trim().is_empty() => return Err(EmptyInstruction)
-		InstructionReceived({ session_id, .. }) => {
-			_ = Database.one!(db, Queries.require_live_worker({ id: session_id }))?
+	match StoredEvent.worker_for(event)? {
+		Some(id) => {
+			_ = Database.one!(db, Queries.require_live_worker({ id: id }))?
 		}
+		None => {}
+	}
+	match event {
 		SessionCreated({ session_id, .. }) => {
 			if Database.optional!(db, Queries.session_info({ id: session_id }))? != None {
 				return Err(NotFound)
@@ -438,16 +394,6 @@ conversation_item = |{ event_id, kind, message_role, phase, content, call_id, ca
 	("turn_failed", _, _, _) => Ok(Finished(Err(content)))
 	_ => Err(DecodeFailed("session message ${event_id.to_str()}"))
 }
-
-decode_event : I64, I64, Str -> Try(SessionEvent.Event, [DecodeFailed(Str), UnknownEvent(Str)])
-decode_event = |id, stored_version, data| SessionEvent.decode(stored_version, data).map_err(
-	|error| match error {
-		Malformed => DecodeFailed("event ${id.to_str()} payload")
-		UnsupportedVersion(version) => UnknownEvent("event ${id.to_str()} version ${version.to_str()}")
-	},
-)
-
-expect decode_event(262, 2, "not JSON") == Err(UnknownEvent("event 262 version 2"))
 
 initialize! : Sqlite.Connection, Migrations.Target => Try({}, Storage.Error)
 initialize! = |db, target| {

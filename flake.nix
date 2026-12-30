@@ -44,23 +44,24 @@
           '';
         };
         tools = with pkgs; [ zig just gnutar gzip coreutils util-linux.bin diffutils ];
+        server = {
+          WASMTIME_INCLUDE = "${pkgs.wasmtime.dev}/include";
+          WASMTIME_LIB = "${pkgs.wasmtime.lib}/lib";
+          packages = tools ++ (with pkgs; [
+            smolvm
+            pkg-config
+            sqlite
+            (curl.override { c-aresSupport = true; })
+          ]);
+        };
       in {
         tools = pkgs.mkShell {
           packages = tools ++ [ pkgs.curl ];
         };
-        default = pkgs.mkShell {
-          WASMTIME_INCLUDE = "${pkgs.wasmtime.dev}/include";
-          WASMTIME_LIB = "${pkgs.wasmtime.lib}/lib";
-          packages = tools ++ (with pkgs; [
-            iproute2
-            smolvm
-            pkg-config
-            python3
-            sqlite
-            zstd
-            (curl.override { c-aresSupport = true; })
-          ]);
-        };
+        default = pkgs.mkShell server;
+        sync-live = pkgs.mkShell (server // {
+          packages = server.packages ++ (with pkgs; [ iproute2 python3 zstd ]);
+        });
       };
   };
 }

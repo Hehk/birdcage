@@ -11,17 +11,17 @@ import Session
 import events.SessionEvent
 import Storage
 import WorkerAgent
+import server.Submit
 
 AppRuntime := [].{
 	Receipt : Try(Str, Str)
 	DeleteResult : Try({}, Storage.Error)
-	SubmitResult : Try({}, [Closed, Conflict, UnknownSession, EmptyInstruction, SubmissionFailed(Str)])
-	Inbox : Mailbox([Action(App.Action(Mailbox(Receipt))), Submit(Storage.Submission, Storage.Option(Mailbox(SubmitResult))), Delete(Str, Mailbox(DeleteResult))])
+	Inbox : Mailbox([Action(App.Action(Mailbox(Receipt))), Submit(Submit.Submission, Storage.Option(Mailbox(Submit.Result))), Delete(Str, Mailbox(DeleteResult))])
 
-	submit! : Inbox, Storage.Submission => SubmitResult
-	submit! = |inbox, submission| match submission.client_message_id {
-		None => inbox.send!(Submit(submission, None)).map_err(|Closed| Closed)
-		Some(_) => ask!(inbox, |reply| Submit(submission, Some(reply))) ?? Err(Closed)
+	submit! : Inbox, Submit.Submission => Submit.Result
+	submit! = |inbox, submission| match Submit.delivery(submission) {
+		Enqueue => inbox.send!(Submit(submission, None)).map_err(|Closed| Closed)
+		Await(_) => ask!(inbox, |reply| Submit(submission, Some(reply))) ?? Err(Closed)
 	}
 
 	delete_session! : Inbox, Str => Try(DeleteResult, [Closed])
@@ -67,14 +67,7 @@ AppRuntime := [].{
 
 acknowledge! = |submission, reply, result| match reply {
 	Some(mailbox) => {
-		receipt = match result {
-			Ok(Conflict) => Err(Conflict)
-			Ok(_) => Ok({})
-			Err(NotFound) => Err(UnknownSession)
-			Err(EmptyInstruction) => Err(EmptyInstruction)
-			Err(error) => Err(SubmissionFailed(Storage.error_message(error)))
-		}
-		_ = mailbox.send!(receipt)
+		_ = mailbox.send!(Submit.receipt(result, Storage.error_message))
 		{}
 	}
 	None => match result {

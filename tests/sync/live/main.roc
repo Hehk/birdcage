@@ -158,10 +158,16 @@ confirm_sends! = |host, cursor| {
 	}
 
 	submission = { message: direct_text, session_id: Some(worker), client_message_id: Some(direct_id) }
-	(sending, id, _, result) = post!(host, Sync.init(after_routed), submission)?
-	match Sync.update(sending, HttpResult(id, Response(result))) {
-		(_, Some(Sent)) => {}
+	(sending, id, body, result) = post!(host, Sync.init(after_routed), submission)?
+	sent = match Sync.update(sending, HttpResult(id, Response(result))) {
+		(state, Some(Sent)) => state
 		_ => return Err(CheckFailed("direct send was not accepted"))
+	}
+	(retrying, retry_id, retry_body, retry_result) = post!(host, sent, submission)?
+	check(retry_id != id and retry_body == body, "direct retry changed the submission or reused the request ID")?
+	match Sync.update(retrying, HttpResult(retry_id, Response(retry_result))) {
+		(_, Some(Sent)) if retry_result.status == 200 => {}
+		_ => return Err(CheckFailed("same-key direct retry did not return 200"))
 	}
 	(_, direct) = pull!(host, Sync.init(after_routed))?
 	match submissions(direct) {
@@ -172,7 +178,7 @@ confirm_sends! = |host, cursor| {
 			check(user.content == direct_text and user.client_message_id == Some(direct_id) and user.destination_session_id == Some(worker), "direct User changed text, UUID or destination")?
 			check(session_id == worker and instruction.content == direct_text and instruction.client_message_id == Some(direct_id) and instruction.source_event_id == event_id, "Instruction did not mirror and link to the direct User")
 		}
-		_ => Err(CheckFailed("expected one direct User and one worker Instruction"))
+		_ => Err(CheckFailed("expected one direct User and one worker Instruction after retry"))
 	}
 }
 
@@ -197,5 +203,5 @@ main! = |_args| {
 	(resumed, tail) = pull!(host, Sync.init(cursor))?
 	check(resumed == cursor and tail.is_empty(), "saved cursor did not resume at the end")?
 	confirm_sends!(host, cursor)?
-	Stdout.line!("PASS: live pages, apply ACK, routed retry/conflict replay and linked direct replay")
+	Stdout.line!("PASS: live pages, apply ACK, routed retry/conflict replay and linked direct retry replay")
 }
