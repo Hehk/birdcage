@@ -32,6 +32,7 @@ UPDATE events_with_keys
 SET event_key = (SELECT event_key FROM valid WHERE valid.event_id = events_with_keys.event_id)
 WHERE event_id IN (SELECT event_id FROM valid);
 
+-- The UNIQUE event_key index replaces 0003's JSON lookup index, which drops with the old table.
 DROP TABLE events;
 ALTER TABLE events_with_keys RENAME TO events;
 
