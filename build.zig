@@ -5,6 +5,23 @@ pub fn build(b: *std.Build) void {
     requirePkg(b, pkg_config, "libcurl", "7.85");
     requirePkg(b, pkg_config, "sqlite3", "3.53.0");
 
+    const wasm_lib = requiredEnv(b, "WASMTIME_LIB");
+    const wasm_api = wasmtimeApi(b);
+    const install = b.getInstallStep();
+
+    const archive = rocServerArchive(b);
+    const host = nativeHost(b, pkg_config, wasm_api);
+    const name = "birdcage-server";
+    const server = linkWithHost(b, pkg_config, wasm_lib, host, archive, name);
+    install.dependOn(&b.addInstallFileWithDir(server, .prefix, name).step);
+
+    const bridge = wasmBridge(b);
+    install.dependOn(&b.addInstallFileWithDir(bridge, .prefix, "repl/wasm-host.o").step);
+
+    addWasmTests(b, wasm_api, wasm_lib);
+}
+
+fn nativeHost(b: *std.Build, pkg_config: []const u8, wasm_api: *std.Build.Module) *std.Build.Step.Compile {
     const native = b.addTranslateC(.{
         .root_source_file = b.path("platform/webserver/native.h"),
         .target = b.graph.host,
@@ -15,10 +32,6 @@ pub fn build(b: *std.Build) void {
     const abi = b.createModule(.{
         .root_source_file = rocBindings(b, "platform/webserver"),
     });
-    const wasm_bridge = wasmBridge(b);
-    b.getInstallStep().dependOn(&b.addInstallFileWithDir(wasm_bridge, .prefix, "repl/wasm-host.o").step);
-    const wasm_lib = requiredEnv(b, "WASMTIME_LIB");
-    const wasm_api = wasmtimeApi(b);
     const host = b.addObject(.{
         .name = "birdcage-host",
         .root_module = b.createModule(.{
@@ -34,12 +47,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     host.bundle_compiler_rt = true;
-
-    const name = "birdcage-server";
-    const server = linkWithHost(b, pkg_config, wasm_lib, host, rocServerArchive(b), name);
-    const install = b.addInstallFileWithDir(server, .prefix, name);
-    b.getInstallStep().dependOn(&install.step);
-    addWasmTests(b, wasm_api, wasm_lib);
+    return host;
 }
 
 fn linkWithHost(b: *std.Build, pkg_config: []const u8, wasm_lib: []const u8, host: *std.Build.Step.Compile, app: std.Build.LazyPath, name: []const u8) std.Build.LazyPath {
@@ -82,16 +90,17 @@ fn rocServerArchive(b: *std.Build) std.Build.LazyPath {
     migrations.addFileArg(b.path("scripts/migration.roc"));
     migrations.addArg("generate");
 
-    const sources = b.addWriteFiles();
-    sources.step.dependOn(generateQueries(b, &migrations.step));
+    const queries = generateQueries(b, &migrations.step);
+    const snapshot = b.addWriteFiles();
+    snapshot.step.dependOn(queries);
     for ([_][]const u8{ "src", "platform", "migrations" }) |dir| {
-        _ = sources.addCopyDirectory(b.path(dir), dir, .{ .include_extensions = &.{ ".roc", ".sql" } });
+        _ = snapshot.addCopyDirectory(b.path(dir), dir, .{ .include_extensions = &.{ ".roc", ".sql" } });
     }
 
     const compile = rocCommand(b, "build");
     compile.addArgs(&.{ "--opt=dev", "--target=x64glibc" });
     const archive = compile.addPrefixedOutputFileArg("--output=", "libserver.a");
-    compile.addFileArg(sources.getDirectory().path(b, "src/webserver/main.roc"));
+    compile.addFileArg(snapshot.getDirectory().path(b, "src/webserver/main.roc"));
     return archive;
 }
 
