@@ -22,10 +22,17 @@ SessionEvent := [].{
 		ContextCompacted({ session_id : Str, turn_id : I64, through_id : I64, summary : Str, keep_receipts : Bool }),
 	]
 
-	Change : [Reply(Conversation.Reply), Result(I64, Str), Succeeded, Failed(Str)]
+	Change : [InputAccepted({ through_id : I64, input_tokens : Option(I64), reasoning_omitted : Bool }), Reply(Conversation.Reply), Result(I64, Str), Succeeded, Failed(Str)]
+
+	advances_turn : Change -> Bool
+	advances_turn = |change| match change {
+		InputAccepted(_) => False
+		_ => True
+	}
 
 	turn_event : Str, I64, I64, I64, Change -> Event
 	turn_event = |session_id, turn_id, input_id, parent_id, change| match change {
+		InputAccepted({ through_id, input_tokens, reasoning_omitted }) => ModelInputAccepted({ session_id, turn_id, through_id, input_tokens, reasoning_omitted })
 		Reply(Assistant(content, phase)) => AssistantMessage({ session_id, turn_id, parent_id, content, phase })
 		Reply(Reasoning(content)) => ReasoningReceived({ session_id, turn_id, parent_id, content })
 		Reply(ToolCall({ call_id, tool })) => ToolCalled({ session_id, turn_id, parent_id, call_id, tool })
@@ -117,6 +124,14 @@ read = |JsonValue.{ encoding, cursor }| {
 	Shape : a
 	parse = Shape.parser_for(encoding)
 	Ok(parse(cursor).map_err(|_| Malformed)?.value)
+}
+
+expect {
+	accepted = InputAccepted({ through_id: 6, input_tokens: None, reasoning_omitted: False })
+	reply = Reply(Assistant("done", FinalAnswer))
+	!SessionEvent.advances_turn(accepted) and SessionEvent.advances_turn(reply) and
+		SessionEvent.turn_event("session", 4, 3, 5, accepted) == ModelInputAccepted({ session_id: "session", turn_id: 4, through_id: 6, input_tokens: None, reasoning_omitted: False }) and
+			SessionEvent.turn_event("session", 4, 3, 5, reply) == AssistantMessage({ session_id: "session", turn_id: 4, parent_id: 5, content: "done", phase: FinalAnswer })
 }
 
 expect {

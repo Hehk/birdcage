@@ -23,8 +23,11 @@ SELECT i.turn_id, t.input_id, t.end_id, i.through_id, i.input_tokens, i.reasonin
         SELECT 1 FROM session_messages AS m
         WHERE m.turn_id = i.turn_id AND m.kind = 'tool_result' AND m.event_id <= i.through_id
     ) AS INTEGER) AS saw_tool_results
-FROM model_inputs AS i JOIN turns AS t ON t.turn_id = i.turn_id
-WHERE i.session_id = sqlc.arg(session);
+FROM model_inputs AS i
+JOIN turns AS t ON t.turn_id = i.turn_id
+JOIN sessions AS s ON s.id = i.session_id
+WHERE s.id = sqlc.arg(session) AND s.deleted_at IS NULL
+  AND s.open_turn_id = CAST(sqlc.arg(turn) AS INTEGER);
 
 -- name: last_non_direct_message :one
 SELECT event_id FROM session_messages
@@ -42,11 +45,6 @@ DELETE FROM model_inputs WHERE session_id = sqlc.arg(session);
 
 -- name: clear_model_inputs :exec
 DELETE FROM model_inputs;
-
--- name: live_turn :one
-SELECT t.input_id, t.tail_id, t.end_id
-FROM turns AS t JOIN sessions AS s ON s.id = t.session_id
-WHERE t.session_id = sqlc.arg(session) AND t.turn_id = sqlc.arg(turn) AND s.deleted_at IS NULL;
 
 -- name: closed_turns :many
 SELECT t.turn_id, t.input_id, CAST(t.end_id AS INTEGER) AS end_id

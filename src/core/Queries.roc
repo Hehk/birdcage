@@ -52,7 +52,7 @@ Queries := [].{
 		{ sql, params: [] }
 	}
 
-	model_input : { session : Str } -> Query([One], { turn_id : I64, input_id : I64, end_id : Option(I64), through_id : I64, input_tokens : Option(I64), reasoning_omitted : I64, saw_tool_results : I64 })
+	model_input : { session : Str, turn : I64 } -> Query([One], { turn_id : I64, input_id : I64, end_id : Option(I64), through_id : I64, input_tokens : Option(I64), reasoning_omitted : I64, saw_tool_results : I64 })
 	model_input = |args| {
 		sql =
 			\\SELECT i.turn_id, t.input_id, t.end_id, i.through_id, i.input_tokens, i.reasoning_omitted,
@@ -60,11 +60,14 @@ Queries := [].{
 			\\        SELECT 1 FROM session_messages AS m
 			\\        WHERE m.turn_id = i.turn_id AND m.kind = 'tool_result' AND m.event_id <= i.through_id
 			\\    ) AS INTEGER) AS saw_tool_results
-			\\FROM model_inputs AS i JOIN turns AS t ON t.turn_id = i.turn_id
-			\\WHERE i.session_id = ?1
+			\\FROM model_inputs AS i
+			\\JOIN turns AS t ON t.turn_id = i.turn_id
+			\\JOIN sessions AS s ON s.id = i.session_id
+			\\WHERE s.id = ?1 AND s.deleted_at IS NULL
+			\\  AND s.open_turn_id = CAST(?2 AS INTEGER)
 		{
 			sql,
-			params: [Text(args.session)],
+			params: [Text(args.session), Integer(args.turn)],
 			mode: One,
 			parse: |row| match row {
 				[Integer(v0), Integer(v1), v2, Integer(v3), v4, Integer(v5), Integer(v6)] => Ok({
@@ -140,31 +143,6 @@ Queries := [].{
 		sql =
 			\\DELETE FROM model_inputs
 		{ sql, params: [] }
-	}
-
-	live_turn : { session : Str, turn : I64 } -> Query([One], { input_id : I64, tail_id : I64, end_id : Option(I64) })
-	live_turn = |args| {
-		sql =
-			\\SELECT t.input_id, t.tail_id, t.end_id
-			\\FROM turns AS t JOIN sessions AS s ON s.id = t.session_id
-			\\WHERE t.session_id = ?1 AND t.turn_id = ?2 AND s.deleted_at IS NULL
-		{
-			sql,
-			params: [Text(args.session), Integer(args.turn)],
-			mode: One,
-			parse: |row| match row {
-				[Integer(v0), Integer(v1), v2] => Ok({
-					input_id: v0,
-					tail_id: v1,
-					end_id: match v2 {
-						Null => None
-						Integer(x) => Some(x)
-						_ => return Err(DecodeFailed("live_turn.end_id"))
-					},
-				})
-				_ => Err(DecodeFailed("live_turn"))
-			},
-		}
 	}
 
 	closed_turns : { session : Str, after_id : I64, through_id : I64, page_size : I64 } -> Query([Many], { turn_id : I64, input_id : I64, end_id : I64 })

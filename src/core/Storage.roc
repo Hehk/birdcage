@@ -123,15 +123,12 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 		None => Ok(None)
 	}
 
-	accepted_input! : Storage, Str => Try(Option(AcceptedInput), Error)
-	accepted_input! = |Storage.{ db, .. }, session| match Database.optional!(db, Queries.model_input({ session: session }))? {
+	accepted_input! : Storage, Str, I64 => Try(Option(AcceptedInput), Error)
+	accepted_input! = |Storage.{ db, .. }, session, turn| match Database.optional!(db, Queries.model_input({ session, turn }))? {
 		Some({ turn_id, input_id, end_id, through_id, input_tokens, reasoning_omitted, saw_tool_results }) =>
 			Ok(Some({ turn_id, input_id, end_id, through_id, input_tokens, reasoning_omitted: reasoning_omitted == 1, saw_tool_results: saw_tool_results == 1 }))
 		None => Ok(None)
 	}
-
-	live_turn! : Storage, Str, I64 => Try(Option({ input_id : I64, tail_id : I64, end_id : Option(I64) }), Error)
-	live_turn! = |Storage.{ db, .. }, session, turn| Database.optional!(db, Queries.live_turn({ session, turn }))
 
 	closed_turns! : Storage, Str, I64, I64, I64 => Try(List(ClosedTurn), Error)
 	closed_turns! = |Storage.{ db, .. }, session, after_id, through_id, page_size| Database.many!(db, Queries.closed_turns({ session, after_id, through_id, page_size }))
@@ -154,29 +151,23 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 		Ok(event_id)
 	}
 
-	Batch : [Response({ through_id : I64, input_tokens : Option(I64), reasoning_omitted : Bool }, List(SessionEvent.Change)), Step(SessionEvent.Change)]
-
-	append_events! : Storage, Str, I64, Batch => Try([Appended(List({ id : I64, event : SessionEvent.Event })), AlreadyClosed], Error)
-	append_events! = |Storage.{ db, .. }, session, turn, batch| transaction!(
+	append_events! : Storage, Str, I64, List(SessionEvent.Change) => Try([Appended(List({ id : I64, event : SessionEvent.Event })), AlreadyClosed], Error)
+	append_events! = |Storage.{ db, .. }, session, turn, changes| transaction!(
 		db,
 		|| {
 			state = turn_state!(db, session, turn)?
 			if state.end_id != None {
 				return Ok(AlreadyClosed)
 			}
-			changes = match batch {
-				Step(change) => [change]
-				Response({ through_id, input_tokens, reasoning_omitted }, replies) => {
-					_ = append!(db, ModelInputAccepted({ session_id: session, turn_id: turn, through_id, input_tokens, reasoning_omitted }))?
-					replies
-				}
-			}
 			var $parent = state.tail_id
 			var $appended = []
 			for change in changes {
 				event = SessionEvent.turn_event(session, turn, state.input_id, $parent, change)
-				$parent = append!(db, event)?
-				$appended = $appended.append({ id: $parent, event })
+				id = append!(db, event)?
+				if SessionEvent.advances_turn(change) {
+					$parent = id
+				}
+				$appended = $appended.append({ id, event })
 			}
 			Ok(Appended($appended))
 		},

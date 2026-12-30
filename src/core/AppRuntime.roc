@@ -121,7 +121,7 @@ restore! = |storage, session| {
 		Some(row) if row.turn_id == id => storage.covered_tool_rounds!(id, row.through_id)?
 		_ => 0
 	}
-	input_tokens = match storage.accepted_input!(session)? {
+	input_tokens = match storage.accepted_input!(session, id)? {
 		Some(input) => input.input_tokens
 		None => None
 	}
@@ -149,20 +149,17 @@ history! = |storage, session, checkpoint, through_id| {
 		None => Ok(suffix)
 		Some(row) => {
 			receipts = storage.receipts!(session, row.preserve_from, row.through_id)?
-			Ok(retained_receipts(row.keep_receipts, receipts).concat(suffix))
+			retained = receipts.keep_if(|message| retain_receipt(row.keep_receipts, message.item))
+			Ok(retained.concat(suffix))
 		}
 	}
 }
 
-retained_receipts = |keep_receipts, receipts| if keep_receipts {
-	receipts
-} else {
-	receipts.keep_if(
-		|{ item, .. }| match item {
-			Message({ role: Direct, .. }) => True
-			_ => False
-		},
-	)
+retain_receipt : Bool, Conversation.Event -> Bool
+retain_receipt = |keep_receipts, item| match item {
+	Message({ role: Direct, .. }) => True
+	Message({ role: User, .. }) | Message({ role: Worker, .. }) => keep_receipts
+	_ => False
 }
 
 conversation_input : I64, List(Storage.SessionMessage) -> Try({ opening : Str, events : List(Conversation.Event) }, Str)
@@ -240,13 +237,14 @@ commit! = |storage, session, turn, write| match write {
 		}
 		# The owner discards replies interrupted by a new receipt before accepting them.
 		through_id = storage.last_non_direct_message!(session)?
-		match storage.append_events!(session, turn, Response({ through_id, input_tokens, reasoning_omitted }, changes))? {
+		accepted = InputAccepted({ through_id, input_tokens, reasoning_omitted })
+		match storage.append_events!(session, turn, changes.prepend(accepted))? {
 			Appended(events) => Ok(BlockAccepted(events.keep_if(is_tool_call).map(|row| row.id)))
 			AlreadyClosed if finished => Ok(BlockAccepted([]))
 			AlreadyClosed => Err(TurnNotFound(turn))
 		}
 	}
-	Save(call, output) => match storage.append_events!(session, turn, Step(Result(call.event_id, output)))? {
+	Save(call, output) => match storage.append_events!(session, turn, [Result(call.event_id, output)])? {
 		Appended(_) => Ok(ResultSaved)
 		AlreadyClosed => Err(TurnNotFound(turn))
 	}
@@ -256,7 +254,7 @@ commit! = |storage, session, turn, write| match write {
 		} else {
 			"Session ${session} failed: ${detail}"
 		}
-		_ = storage.append_events!(session, turn, Step(Failed(message)))?
+		_ = storage.append_events!(session, turn, [Failed(message)])?
 		Ok(FailureSaved)
 	}
 }
@@ -341,15 +339,14 @@ compact! = |storage, key, session, turn, format, rejected_omitted| {
 Cut : { turn_id : I64, input_id : I64, through_id : I64, keep_receipts : Bool }
 
 compaction_source! = |storage, session, turn| {
-	match storage.live_turn!(session, turn)? {
-		Some({ end_id: None, .. }) => {}
-		_ => return Ok(None)
+	input = match storage.accepted_input!(session, turn)? {
+		Some(row) => row
+		None => return Ok(None)
 	}
 	checkpoint = storage.checkpoint!(session)?
 	after_id = checkpoint_end(checkpoint)
-	input = match storage.accepted_input!(session)? {
-		Some(row) if row.through_id > after_id => row
-		_ => return Ok(None)
+	if input.through_id <= after_id {
+		return Ok(None)
 	}
 	cut = if input.end_id == None and input.saw_tool_results {
 		{ turn_id: input.turn_id, input_id: input.input_id, through_id: input.through_id, keep_receipts: True }
@@ -397,10 +394,7 @@ closed_boundary = |recent, after_id, fit_through| match recent {
 # Receipts that survive the new cut must not also appear in the summary.
 summary_events : Cut, List(Storage.SessionMessage) -> List(Conversation.Event)
 summary_events = |cut, messages| messages.keep_if(
-	|{ id, item }| match item {
-		Message({ role, .. }) => id < cut.input_id or (role != Direct and !cut.keep_receipts)
-		_ => True
-	},
+	|{ id, item }| id < cut.input_id or !retain_receipt(cut.keep_receipts, item),
 ).map(|row| row.item)
 
 summary_history : [None, Some(Str)], List(Conversation.Event) -> Try(List(Conversation.Item), Str)
@@ -439,12 +433,14 @@ expect {
 expect {
 	prior = Message({ role: User, content: "previous turn" })
 	opening = Message({ role: User, content: "opening" })
+	report = Message({ role: Worker, content: "report" })
 	direct = Message({ role: Direct, content: "next turn" })
 	result = ToolResult({ call_event_id: 4, output: "result" })
-	rows = [{ id: 1, item: prior }, { id: 2, item: opening }, { id: 5, item: direct }, { id: 6, item: result }]
-	cut = { turn_id: 3, input_id: 2, through_id: 6, keep_receipts: True }
-	summary_events(cut, rows) == [prior, result] and summary_events({ ..cut, keep_receipts: False }, rows) == [prior, opening, result] and
-		retained_receipts(False, [{ id: 2, item: opening }, { id: 5, item: direct }]).map(|row| row.item) == [direct]
+	rows = [{ id: 1, item: prior }, { id: 2, item: opening }, { id: 5, item: report }, { id: 6, item: direct }, { id: 7, item: result }]
+	cut = { turn_id: 3, input_id: 2, through_id: 7, keep_receipts: True }
+	with_retention = summary_events(cut, rows)
+	without_retention = summary_events({ ..cut, keep_receipts: False }, rows)
+	with_retention == [prior, result] and without_retention == [prior, opening, report, result]
 }
 
 run_tool! : Repl, Conversation.PendingCall => Try(Str, Str)
