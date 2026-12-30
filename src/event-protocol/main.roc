@@ -1,1 +1,1 @@
-package [Conversation, SessionEvent, Sync] { uuid: "../../lib/uuid/main.roc" }
+package [Conversation, SessionEvent, Sync] {}

@@ -1,14 +1,14 @@
-import events.Sync
+import http.HttpClient
 import server.Feed
 
 Replay := [].{
-	Exchange : { id : U64, after : I64, limit : U8, fetched : U64, body : Str, action : Sync.Action }
+	Exchange : { id : U64, after : I64, limit : U8, fetched : U64, body : Str, action : HttpClient.Action }
 
 	# Stand-in for the listener and SQL only. Both sides of the wire are production code.
-	get : List(Feed.EventRow), Sync.Optional(Sync.Effect) -> Try(Exchange, [ExpectedGet, InvalidTarget, InvalidPage])
+	get : List(Feed.EventRow), HttpClient.Effect -> Try(Exchange, [ExpectedGet, InvalidTarget, InvalidPage])
 	get = |rows, effect| {
 		(id, target) = match effect {
-			Some(Get(request_id, path)) => (request_id, path)
+			Get(request_id, path) => (request_id, path)
 			_ => return Err(ExpectedGet)
 		}
 		query = match target.split_on("?") {
@@ -31,48 +31,55 @@ worker = "91929394-9596-4fab-bfcd-aabbccddeeff"
 row : I64, Str, Str -> Feed.EventRow
 row = |event_id, kind, payload| { event_id, created_at: "stamp", version: 1, data: "{\"kind\":\"${kind}\",\"payload\":${payload}}" }
 
-fixture : I64 -> List(Feed.EventRow)
+Fixture : { rows : List(Feed.EventRow), entries : List(HttpClient.Entry) }
+
+fixture : I64 -> Fixture
 fixture = |length| {
 	var $index = 1.I64
 	var $rows = []
+	var $entries = []
 	while $index <= length {
 		id = 9007199254740990 + $index * 3
-		event = match $index {
-			1 => row(id, "SessionCreated", "{\"session_id\":\"${worker}\",\"kind\":\"Worker\",\"title\":{\"Some\":\"Inbox\"}}")
-			50 => row(id, "UserReceived", "{\"session_id\":\"router\",\"content\":\"hello\"}")
-			101 => row(id, "SessionDeleted", "{\"session_id\":\"${worker}\"}")
-			_ => row(id, "TurnStarted", "{\"session_id\":\"${worker}\",\"input_id\":9007199254740993}")
+		stamp = "stamp-${$index.to_str()}"
+		(kind, payload, event) = match $index {
+			1 => ("SessionCreated", "{\"session_id\":\"${worker}\",\"kind\":\"Worker\",\"title\":{\"Some\":\"Inbox\"}}", SessionCreated({ session_id: worker, kind: Worker, title: Some("Inbox") }))
+			50 => ("UserReceived", "{\"session_id\":\"router\",\"content\":\"hello\"}", UserReceived({ session_id: "router", content: "hello", client_message_id: None }))
+			101 => ("SessionDeleted", "{\"session_id\":\"${worker}\"}", SessionDeleted({ session_id: worker }))
+			_ => ("TurnStarted", "{\"session_id\":\"${worker}\",\"input_id\":9007199254740993}", TurnStarted({ session_id: worker, input_id: 9007199254740993 }))
 		}
-		$rows = $rows.append(event)
+		$rows = $rows.append({ ..row(id, kind, payload), created_at: stamp })
+		$entries = $entries.append({ event_id: id, created_at: Some(stamp), version: 1, event })
 		$index = $index + 1
 	}
-	$rows
+	{ rows: $rows, entries: $entries }
 }
 
-Offer : { fetched : U64, cursor : I64, has_more : Bool, changes : List(Sync.Change) }
+Offer : { fetched : U64, cursor : I64, has_more : Bool, changes : List(HttpClient.Change) }
 
-Trace : { cursor : I64, changes : List(Sync.Change) }
+Trace : { cursor : I64, changes : List(HttpClient.Change) }
 
-fetch : List(Feed.EventRow), (Sync, Sync.Optional(Sync.Effect)), I64, U64 -> Try((Sync, Replay.Exchange, Sync.Optional(Sync.Effect)), Str)
+fetch : List(Feed.EventRow), (HttpClient, HttpClient.Effect), I64, U64 -> Try((HttpClient, Replay.Exchange, HttpClient.Effect), Str)
 fetch = |rows, (fetching, get), after, fetched| {
 	exchange = Replay.get(rows, get).map_err(|err| "GET after ${after.to_str()}: ${Str.inspect(err)} (${Str.inspect(get)})")?
 	actual = (exchange.after, exchange.limit, exchange.fetched)
 	if actual != (after, 50, fetched) {
 		return Err("GET after ${after.to_str()} expected default limit 50 and ${fetched.to_str()} rows, got ${Str.inspect(actual)}")
 	}
-	(state, effect) = Sync.update(fetching, exchange.action)
+	(state, effect) = HttpClient.update(fetching, exchange.action)
 	Ok((state, exchange, effect))
 }
 
-replay : List(Feed.EventRow), List(Offer), Sync.Optional(U64), List(U64) -> Try(Trace, Str)
-replay = |rows, offers, restart_after, fail_at| {
-	var $step = Sync.update(Sync.init(0), Sync)
+replay : Fixture, List(Offer), HttpClient.Optional(U64), List(U64) -> Try(Trace, Str)
+replay = |{ rows, entries }, offers, restart_after, fail_at| {
+	var $step = HttpClient.update(HttpClient.init(0), Sync)
 	var $after = 0.I64
 	var $page_number = 1.U64
 	var $trace = []
 	for offer in offers {
-		items = rows.sublist({ start: ($page_number - 1) * 50, len: 50 }).map(|entry| { event_id: entry.event_id.to_str() })
+		page_entries = entries.sublist({ start: ($page_number - 1) * 50, len: 50 })
+		items = page_entries.map(|entry| { event_id: entry.event_id.to_str() })
 		expected_wire = { has_more: offer.has_more, items }
+		expected_page = { cursor: offer.cursor, has_more: offer.has_more, changes: offer.changes, events: page_entries }
 		var $failed_id = None
 		attempts = if fail_at.contains($page_number) {
 			[False, True]
@@ -87,51 +94,51 @@ replay = |rows, offers, restart_after, fail_at| {
 				return Err("Wire page ${$page_number.to_str()} after ${$after.to_str()}: ${Str.inspect(wire)}, expected ${Str.inspect(expected_wire)}")
 			}
 			page = match effect {
-				Some(Apply(id, actual)) if id == exchange.id and actual == { cursor: offer.cursor, has_more: offer.has_more, changes: offer.changes } => actual
+				Apply(id, actual) if id == exchange.id and actual == expected_page => actual
 				_ => return Err("Apply after ${$after.to_str()}: ${Str.inspect(effect)}")
 			}
-			if Sync.cursor(applying) != $after or $failed_id == Some(exchange.id) {
+			if HttpClient.cursor(applying) != $after or $failed_id == Some(exchange.id) {
 				return Err("Apply after ${$after.to_str()} advanced before ACK or reused a failed ID")
 			}
-			(committed, ack) = Sync.update(applying, ApplyResult(exchange.id, success))
+			(committed, ack) = HttpClient.update(applying, ApplyResult(exchange.id, success))
 			if !success {
-				if ack != Some(Failed(ApplyFailure)) or Sync.cursor(committed) != $after {
-					return Err("Failed ACK after ${$after.to_str()}: ${Str.inspect(ack)}, cursor ${Sync.cursor(committed).to_str()}")
+				if ack != Failed(ApplyFailure) or HttpClient.cursor(committed) != $after {
+					return Err("Failed ACK after ${$after.to_str()}: ${Str.inspect(ack)}, cursor ${HttpClient.cursor(committed).to_str()}")
 				}
 				$failed_id = Some(exchange.id)
-				$step = Sync.update(committed, Sync)
+				$step = HttpClient.update(committed, Sync)
 			} else {
-				if Sync.cursor(committed) != offer.cursor {
-					return Err("ACK after ${$after.to_str()} saved ${Sync.cursor(committed).to_str()}, expected ${offer.cursor.to_str()}")
+				if HttpClient.cursor(committed) != offer.cursor {
+					return Err("ACK after ${$after.to_str()} saved ${HttpClient.cursor(committed).to_str()}, expected ${offer.cursor.to_str()}")
 				}
 				$trace = $trace.concat(page.changes)
 				$after = offer.cursor
 				$step = match ack {
-					Some(Get(id, path)) if offer.has_more and id != exchange.id and path == "/events?after=${offer.cursor.to_str()}" => (committed, ack)
-					Some(Synced(cursor)) if !offer.has_more and cursor == offer.cursor => Sync.update(committed, Sync)
+					Get(id, path) if offer.has_more and id != exchange.id and path == "/events?after=${offer.cursor.to_str()}" => (committed, ack)
+					Synced(cursor) if !offer.has_more and cursor == offer.cursor => HttpClient.update(committed, Sync)
 					_ => return Err("ACK at ${offer.cursor.to_str()}: ${Str.inspect(ack)}")
 				}
 				if restart_after == Some($page_number) {
-					$step = Sync.update(Sync.init(Sync.cursor(committed)), Sync)
+					$step = HttpClient.update(HttpClient.init(HttpClient.cursor(committed)), Sync)
 				}
 			}
 		}
 		$page_number = $page_number + 1
 	}
 	(done, tail, effect) = fetch(rows, $step, $after, 0)?
-	if effect != Some(Synced($after)) or Sync.cursor(done) != $after or tail.body != "{\"items\":[],\"has_more\":false}" {
+	if effect != Synced($after) or HttpClient.cursor(done) != $after or tail.body != "{\"items\":[],\"has_more\":false}" {
 		return Err("Empty tail after ${$after.to_str()}: ${Str.inspect(effect)}, body ${tail.body}")
 	}
-	Ok({ cursor: Sync.cursor(done), changes: $trace })
+	Ok({ cursor: HttpClient.cursor(done), changes: $trace })
 }
 
 run_cases : {} -> Try({}, Str)
 run_cases = |_| {
-	created : Sync.Change
+	created : HttpClient.Change
 	created = { event_id: 9007199254740993, session_id: worker, kind: Worker(Some("Inbox")) }
-	message : Sync.Change
+	message : HttpClient.Change
 	message = { event_id: 9007199254741140, session_id: "router", kind: User({ content: "hello", client_message_id: None, destination_session_id: None }) }
-	deleted : Sync.Change
+	deleted : HttpClient.Change
 	deleted = { event_id: 9007199254741293, session_id: worker, kind: Delete }
 	first = { fetched: 51, cursor: 9007199254741140, has_more: True, changes: [created, message] }
 	cases = [
@@ -143,9 +150,9 @@ run_cases = |_| {
 		(101, [first, { fetched: 51, cursor: 9007199254741290, has_more: True, changes: [] }, { fetched: 1, cursor: 9007199254741293, has_more: False, changes: [deleted] }], Some(2), [2, 3], { cursor: 9007199254741293, changes: [created, message, deleted] }),
 	]
 	for (length, offers, cut, failures, expected) in cases {
-		rows = fixture(length)
-		fresh = replay(rows, offers, None, []).map_err(|err| "${length.to_str()} rows, fresh: ${err}")?
-		resumed = replay(rows, offers, cut, failures).map_err(|err| "${length.to_str()} rows, restarted: ${err}")?
+		seeded = fixture(length)
+		fresh = replay(seeded, offers, None, []).map_err(|err| "${length.to_str()} rows, fresh: ${err}")?
+		resumed = replay(seeded, offers, cut, failures).map_err(|err| "${length.to_str()} rows, restarted: ${err}")?
 		if fresh != expected or resumed != expected {
 			return Err("${length.to_str()} rows: expected ${Str.inspect(expected)}, fresh ${Str.inspect(fresh)}, restarted ${Str.inspect(resumed)}")
 		}
@@ -171,53 +178,62 @@ wire_round_trip = {
 		version: 1.I64,
 		data: "{\"kind\":\"InstructionReceived\",\"payload\":{\"session_id\":\"91929394-9596-4fab-bfcd-aabbccddeeff\",\"source\":9007199254740993,\"content\":\"go\"}}",
 	}
-	(fetching, get) = Sync.update(Sync.init(9007199254740993), Sync)
+	(fetching, get) = HttpClient.update(HttpClient.init(9007199254740993), Sync)
 	Replay.get([instruction], get).map_ok(
 		|exchange| {
-			(applying, effect) = Sync.update(fetching, exchange.action)
-			page = { cursor: 9007199254740999, has_more: False, changes: [{ event_id: 9007199254740999, session_id: worker, kind: Instruction({ content: "go", source_event_id: 9007199254740993, client_message_id: None }) }] }
-			(still_applying, duplicate) = Sync.update(applying, exchange.action)
-			(committed, ack) = Sync.update(still_applying, ApplyResult(exchange.id, True))
-			(next, next_get) = Sync.update(committed, Sync)
-			(still_fetching, stale) = Sync.update(next, exchange.action)
+			(applying, effect) = HttpClient.update(fetching, exchange.action)
+			page = {
+				cursor: 9007199254740999,
+				has_more: False,
+				events: [{ event_id: 9007199254740999, created_at: Some("stamp\"\\\n"), version: 1, event: InstructionReceived({ session_id: worker, source: 9007199254740993, content: "go", client_message_id: None }) }],
+				changes: [{ event_id: 9007199254740999, session_id: worker, kind: Instruction({ content: "go", source_event_id: 9007199254740993, client_message_id: None }) }],
+			}
+			(still_applying, duplicate) = HttpClient.update(applying, exchange.action)
+			(committed, ack) = HttpClient.update(still_applying, ApplyResult(exchange.id, True))
+			(next, next_get) = HttpClient.update(committed, Sync)
+			(still_fetching, stale) = HttpClient.update(next, exchange.action)
 			tail = Replay.get([instruction], next_get).map_ok(
 				|empty| {
-					(_, tail_effect) = Sync.update(still_fetching, empty.action)
+					(_, tail_effect) = HttpClient.update(still_fetching, empty.action)
 					tail_effect
 				},
 			)
-			(exchange.body, effect == Some(Apply(exchange.id, page)), duplicate, ack, stale, tail)
+			(exchange.body, effect == Apply(exchange.id, page), duplicate, ack, stale, tail)
 		},
 	)
 }
 
-expect wire_round_trip == Ok((wire_golden, True, None, Some(Synced(9007199254740999)), None, Ok(Some(Synced(9007199254740999)))))
+expect wire_round_trip == Ok((wire_golden, True, None, Synced(9007199254740999), None, Ok(Synced(9007199254740999))))
 
 # A valid preceding row does not make an invalid stored row partially applicable.
 bad_page_recovery = {
 	good = row(9007199254740999, "SessionDeleted", "{\"session_id\":\"${worker}\"}")
 	bad = row(9007199254741002, "UserReceived", "{\"session_id\":\"router\"}")
 	unsupported = { ..row(9007199254741002, "SessionDeleted", "{\"session_id\":\"${worker}\"}"), version: 2 }
-	(fetching, get) = Sync.update(Sync.init(9007199254740993), Sync)
+	(fetching, get) = HttpClient.update(HttpClient.init(9007199254740993), Sync)
 	[bad, unsupported].map(
 		|invalid| {
 			Replay.get([good, invalid], get).map_ok(
 				|exchange| {
-					(failed, effect) = Sync.update(fetching, exchange.action)
-					(retry, retry_get) = Sync.update(failed, Sync)
+					(failed, effect) = HttpClient.update(fetching, exchange.action)
+					(retry, retry_get) = HttpClient.update(failed, Sync)
 					recovered = Replay.get([good], retry_get).map_ok(
 						|next| {
-							(_, apply) = Sync.update(retry, next.action)
-							expected = Some(Apply(next.id, { cursor: 9007199254740999, has_more: False, changes: [{ event_id: 9007199254740999, session_id: worker, kind: Delete }] }))
-							(next.after, next.id != exchange.id, apply == expected)
+							(_, apply) = HttpClient.update(retry, next.action)
+							recovered_page = match apply {
+								Apply(id, { cursor: 9007199254740999, has_more: False, changes, .. }) =>
+									id == next.id and changes == [{ event_id: 9007199254740999, session_id: worker, kind: Delete }]
+								_ => False
+							}
+							(next.after, next.id != exchange.id, recovered_page)
 						},
 					)
-					(effect, Sync.cursor(failed), recovered)
+					(effect, HttpClient.cursor(failed), recovered)
 				},
 			)
 		},
 	)
 }
 
-bad_page_expected = Ok((Some(Failed(InvalidPage)), 9007199254740993, Ok((9007199254740993, True, True))))
+bad_page_expected = Ok((Failed(InvalidPage), 9007199254740993, Ok((9007199254740993, True, True))))
 expect bad_page_recovery == [bad_page_expected, bad_page_expected]
