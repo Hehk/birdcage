@@ -2,7 +2,7 @@
 import pf.File
 import Storage
 import Migrations
-import Uuid
+import uuid.Uuid
 
 Session := [].{
 

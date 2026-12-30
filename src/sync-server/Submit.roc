@@ -1,5 +1,5 @@
 import events.SessionEvent
-import events.UuidFormat
+import uuid.Uuid
 import StoredEvent
 
 Submit := [].{
@@ -20,7 +20,7 @@ Submit := [].{
 			Err(_) => None
 		}
 		client_message_id = match request.?client_message_id {
-			Ok(id) => Some(UuidFormat.canonical(id).map_err(|_| InvalidMessage)?)
+			Ok(id) => Some(Uuid.canonical(id).map_err(|_| InvalidMessage)?)
 			Err(_) => None
 		}
 		Ok({ content: request.message, to, client_message_id })
@@ -48,7 +48,7 @@ Submit := [].{
 			Some(_) => Ok(Conflict)
 			None => match to {
 				None => Ok(Routed(router, event))
-				Some(id) if UuidFormat.is_canonical(id) =>
+				Some(id) if Uuid.is_canonical(id) =>
 					Ok(Direct(id, event, |source| InstructionReceived({ session_id: id, source, content, client_message_id })))
 				Some(_) => Err(NotFound)
 			}

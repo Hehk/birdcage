@@ -1,6 +1,6 @@
 import Conversation
 import SessionEvent
-import UuidFormat
+import uuid.Uuid
 
 Sync := {
 	committed_cursor : I64,
@@ -137,7 +137,7 @@ message_body = |{ message, session_id, client_message_id }| {
 	match client_message_id {
 		None => Ok(Json.to_str(body))
 		Some(id) => {
-			canonical = UuidFormat.canonical(id).map_err(|_| InvalidSubmission)?
+			canonical = Uuid.canonical(id).map_err(|_| InvalidSubmission)?
 			Ok(Json.to_str({ ..body, client_message_id: canonical }))
 		}
 	}
@@ -206,7 +206,7 @@ change = |event_id, event| {
 message_id : Sync.Optional(Str) -> Try(Sync.Optional(Str), [InvalidPage])
 message_id = |id| match id {
 	None => Ok(None)
-	Some(text) => UuidFormat.canonical(text).map_ok(|canonical| Some(canonical)).map_err(|_| InvalidPage)
+	Some(text) => Uuid.canonical(text).map_ok(|canonical| Some(canonical)).map_err(|_| InvalidPage)
 }
 
 expect {
