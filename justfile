@@ -9,7 +9,7 @@ config *args: setup
     @build/roc-config "$@"
 
 build: setup
-    @.tools/roc/roc scripts/build.roc
+    @zig build --prefix build --cache-dir build/zig-cache
 
 webserver: build
     @build/birdcage-server

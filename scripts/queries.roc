@@ -5,8 +5,7 @@ import pf.Path
 
 main! = |_args| {
 	Path.create_all!("build")?
-	common = [Path.utf8("scripts/build.roc"), ".tools/roc/roc", ".tools/roc/pins"]
-	Cmd.call!(".tools/roc/roc", ["scripts/migration.roc", "generate"])?
+	common = [Path.utf8("scripts/queries.roc"), ".tools/roc/roc", ".tools/roc/pins"]
 
 	if stale!("build/sqlc-gen-roc", common.append("scripts/sqlc_gen_roc.roc"))? {
 		Cmd.call!(".tools/roc/roc", ["build", "--output=build/sqlc-gen-roc", "scripts/sqlc_gen_roc.roc"])?
@@ -18,7 +17,7 @@ main! = |_args| {
 		Path.write_utf8!("src/core/Queries.roc", formatted)?
 	}
 
-	Cmd.call!("zig", ["build", "--prefix", "build", "--cache-dir", "build/zig-cache"])
+	Ok({})
 }
 
 stale! = |output, inputs| {

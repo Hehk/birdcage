@@ -78,7 +78,16 @@ fn addWasmTests(b: *std.Build, api: *std.Build.Module, libs: []const u8) void {
 }
 
 fn rocServerArchive(b: *std.Build) std.Build.LazyPath {
+    const migrations = rocCommand(b, "run");
+    migrations.addFileArg(b.path("scripts/migration.roc"));
+    migrations.addArg("generate");
+
+    const queries = rocCommand(b, "run");
+    queries.addFileArg(b.path("scripts/queries.roc"));
+    queries.step.dependOn(&migrations.step);
+
     const sources = b.addWriteFiles();
+    sources.step.dependOn(&queries.step);
     for ([_][]const u8{ "src", "platform", "migrations" }) |dir| {
         _ = sources.addCopyDirectory(b.path(dir), dir, .{ .include_extensions = &.{ ".roc", ".sql" } });
     }
