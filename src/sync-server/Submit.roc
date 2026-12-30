@@ -97,8 +97,10 @@ expect Submit.decode_message("{\"message\":\"hello\",\"session_id\":42}") == Err
 
 expect {
 	id = "01234567-89ab-cdef-0123-456789abcdef"
-	Submit.decode_message("{\"message\":\"hello\",\"client_message_id\":\"${id}\"}") == Ok({ content: "hello", to: None, client_message_id: Some(id) }) and
-		Submit.decode_message("{\"message\":\"hello\",\"session_id\":\"abc\",\"client_message_id\":\"01234567-89AB-cDeF-0123-456789ABCDEF\"}") == Ok({ content: "hello", to: Some("abc"), client_message_id: Some(id) })
+	[
+		Submit.decode_message("{\"message\":\"hello\",\"client_message_id\":\"${id}\"}") == Ok({ content: "hello", to: None, client_message_id: Some(id) }),
+		Submit.decode_message("{\"message\":\"hello\",\"session_id\":\"abc\",\"client_message_id\":\"01234567-89AB-cDeF-0123-456789ABCDEF\"}") == Ok({ content: "hello", to: Some("abc"), client_message_id: Some(id) }),
+	].all(|check| check)
 }
 
 expect {
@@ -119,25 +121,21 @@ expect {
 	direct = { content: "hello", to: Some(worker), client_message_id: Some(id) }
 	match Submit.plan("router", direct, None) {
 		Ok(Direct(session, event, instruction)) => {
-			stored = Some({ event_id: 3, version: SessionEvent.version, data: SessionEvent.encode(event) })
-			retry = |submission| Submit.plan("router", submission, stored)
+			stored = stored_row(event)
 			linked = instruction(3)
-			session == worker and
-				event == DirectSubmitted({ session_id: "router", to: worker, content: "hello", client_message_id: Some(id) }) and
-					linked == InstructionReceived({ session_id: worker, source: 3, content: "hello", client_message_id: Some(id) }) and
-						StoredEvent.worker_for(linked) == Ok(Some(worker)) and
-							(
-								match retry(direct) {
-									Ok(Duplicate(target)) => target == worker
-									_ => False
-								}
-							) and
-								[{ ..direct, content: "changed" }, { ..direct, to: None }, { ..direct, to: Some("other") }].all(
-									|changed| match retry(changed) {
-										Ok(Conflict) => True
-										_ => False
-									},
-								)
+			duplicate = match Submit.plan("router", direct, Some(stored)) {
+				Ok(Duplicate(target)) => target == worker
+				_ => False
+			}
+			mismatches = [{ ..direct, content: "changed" }, { ..direct, to: None }, { ..direct, to: Some("other") }]
+			[
+				session == worker,
+				event == DirectSubmitted({ session_id: "router", to: worker, content: "hello", client_message_id: Some(id) }),
+				linked == InstructionReceived({ session_id: worker, source: 3, content: "hello", client_message_id: Some(id) }),
+				StoredEvent.worker_for(linked) == Ok(Some(worker)),
+				duplicate,
+				mismatches.all(|changed| conflicts("router", changed, stored)),
+			].all(|check| check)
 		}
 		_ => False
 	}
@@ -166,11 +164,15 @@ expect {
 		Ok(Duplicate(target)) => target == session
 		_ => False
 	}
-	duplicate(routed, user, "router") and duplicate(direct, sent, worker) and
-		conflicts("router", direct, user) and conflicts("router", routed, sent) and
-			conflicts("router", { ..direct, content: "Hello" }, sent) and
-				conflicts("router", { ..direct, to: Some("00000000-0000-4000-8000-000000000002") }, sent) and
-					conflicts("Router", direct, sent)
+	[
+		duplicate(routed, user, "router"),
+		duplicate(direct, sent, worker),
+		conflicts("router", direct, user),
+		conflicts("router", routed, sent),
+		conflicts("router", { ..direct, content: "Hello" }, sent),
+		conflicts("router", { ..direct, to: Some("00000000-0000-4000-8000-000000000002") }, sent),
+		conflicts("Router", direct, sent),
+	].all(|check| check)
 }
 
 expect {
@@ -182,8 +184,12 @@ expect {
 	unkeyed_direct = stored_row(DirectSubmitted({ session_id: "router", to: worker, content: "hello", client_message_id: None }))
 	instruction = stored_row(InstructionReceived({ session_id: worker, source: 2, content: "hello", client_message_id: Some(key) }))
 	unrelated = stored_row(ReportReceived({ session_id: "router", worker_id: worker, summary: "hello" }))
-	conflicts("router", routed, unkeyed) and conflicts("router", direct, unkeyed_direct) and
-		conflicts("router", direct, instruction) and conflicts("router", routed, unrelated)
+	[
+		conflicts("router", routed, unkeyed),
+		conflicts("router", direct, unkeyed_direct),
+		conflicts("router", direct, instruction),
+		conflicts("router", routed, unrelated),
+	].all(|check| check)
 }
 
 stored_row : SessionEvent.Event -> Submit.PriorRow
@@ -217,7 +223,7 @@ expect {
 		Err(DecodeFailed("event 262 payload")) => True
 		_ => False
 	}
-	missing and bad_prior and corrupt
+	[missing, bad_prior, corrupt].all(|check| check)
 }
 
 expect {
@@ -229,7 +235,10 @@ expect {
 			_ => "unexpected error"
 		},
 	)
-	lookup_error == Err(UnknownSession) and storage_error == Err(SubmissionFailed("event 262 version 2")) and
-		Submit.response(lookup_error) == { status: 404, body: "Session not found", content_type: "text/plain; charset=utf-8" } and
-			Submit.response(storage_error) == { status: 500, body: "Could not record submission", content_type: "text/plain; charset=utf-8" }
+	[
+		lookup_error == Err(UnknownSession),
+		storage_error == Err(SubmissionFailed("event 262 version 2")),
+		Submit.response(lookup_error) == { status: 404, body: "Session not found", content_type: "text/plain; charset=utf-8" },
+		Submit.response(storage_error) == { status: 500, body: "Could not record submission", content_type: "text/plain; charset=utf-8" },
+	].all(|check| check)
 }

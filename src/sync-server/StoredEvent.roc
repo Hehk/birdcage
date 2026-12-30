@@ -28,11 +28,13 @@ expect {
 	routed = |client_message_id| UserReceived({ session_id: "router", content: "go", client_message_id })
 	direct = |client_message_id| DirectSubmitted({ session_id: "router", to: "worker", content: "go", client_message_id })
 	instruction = InstructionReceived({ session_id: "worker", source: 3, content: "go", client_message_id: Some(key) })
-	StoredEvent.supplied_key(routed(Some(key))) == Some(key) and
-		StoredEvent.supplied_key(direct(Some(key))) == Some(key) and
-			StoredEvent.supplied_key(routed(None)) == None and
-				StoredEvent.supplied_key(direct(None)) == None and
-					StoredEvent.supplied_key(instruction) == None
+	[
+		StoredEvent.supplied_key(routed(Some(key))) == Some(key),
+		StoredEvent.supplied_key(direct(Some(key))) == Some(key),
+		StoredEvent.supplied_key(routed(None)) == None,
+		StoredEvent.supplied_key(direct(None)) == None,
+		StoredEvent.supplied_key(instruction) == None,
+	].all(|check| check)
 }
 
 expect StoredEvent.decode(262, 2, "not JSON") == Err(UnknownEvent("event 262 version 2"))
