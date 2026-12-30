@@ -9,7 +9,7 @@ App := [].{
 	State : { sessions : Dict(Str, AgentSession.State) }
 	Submission : [Route(Str), Direct({ to : Str, content : Str })]
 	Delivery(mailbox) : { to : Str, content : Str, via : [Chat, Direct, Create(I64, mailbox), To(I64, mailbox), Summary(Str, mailbox)] }
-	Opening : { id : I64, conversation : Conversation, follow_up : [None, InitialMetadata(Str)] }
+	Opening : { id : I64, conversation : Conversation, input_tokens : AgentSession.Tokens, follow_up : [None, InitialMetadata(Str)] }
 	Action(mailbox) : [
 		Submit(Submission),
 		SendRequested(Str, AgentSession.Request, AgentSession.Send, mailbox),
@@ -62,7 +62,7 @@ App := [].{
 			}
 		}
 		Loaded(id, opening) => {
-			(next, effects) = apply(state, id, AgentSession.init(opening.id, opening.conversation))
+			(next, effects) = apply(state, id, AgentSession.init(opening.id, opening.conversation, opening.input_tokens))
 			match opening.follow_up {
 				None => (next, effects)
 				InitialMetadata(text) => (next, effects.append(GenerateMetadata(id, text)))
@@ -98,8 +98,8 @@ expect {
 	}
 	worker = Conversation.init([{ role: User, content: "review everything" }])
 	(initial, _) = App.init([])
-	(routing, _) = App.update(initial, Loaded("router", { id: 7, conversation: router, follow_up: None }))
-	(both, work) = App.update(routing, Loaded("w", { id: 8, conversation: worker, follow_up: None }))
+	(routing, _) = App.update(initial, Loaded("router", { id: 7, conversation: router, input_tokens: None, follow_up: None }))
+	(both, work) = App.update(routing, Loaded("w", { id: 8, conversation: worker, input_tokens: None, follow_up: None }))
 
 	match (routing.sessions.get("router"), work) {
 		(Ok(sender), [Launch("w", request, Model(_))]) => {
@@ -109,7 +109,7 @@ expect {
 			message = { id: 12, message: { role: User, content: "only the parser" } }
 			(unchanged, failed) = App.update(sending, DeliveryFinished(delivery, Err("queue full")))
 			(delivered, immediate) = App.update(sending, DeliveryFinished(delivery, Ok(message)))
-			reply = SessionAction("w", ModelReplied(request, Ok([ToolCall(call)])))
+			reply = SessionAction("w", ModelReplied(request, Ok({ replies: [ToolCall(call)], input_tokens: None, reasoning_omitted: False })))
 			(retrying, retry) = App.update(delivered, reply)
 			(late, duplicate) = App.update(retrying, reply)
 
@@ -131,7 +131,7 @@ expect {
 		crash "invalid worker history"
 	}
 	(initial, loads) = App.init(["w"])
-	(running, jobs) = App.update(initial, Loaded("w", { id: 20, conversation, follow_up: None }))
+	(running, jobs) = App.update(initial, Loaded("w", { id: 20, conversation, input_tokens: None, follow_up: None }))
 	match jobs {
 		[Launch("w", request, Tool(_))] => {
 			(_, summary) = App.update(running, SendRequested("w", request, Summary("tested"), "worker tool"))
@@ -151,7 +151,7 @@ expect {
 		crash "invalid worker history"
 	}
 	(initial, _) = App.init([])
-	(running, jobs) = App.update(initial, Loaded("w", { id: 20, conversation, follow_up: None }))
+	(running, jobs) = App.update(initial, Loaded("w", { id: 20, conversation, input_tokens: None, follow_up: None }))
 	match jobs {
 		[Launch("w", request, Tool(_))] => {
 			send = SendRequested("w", request, Summary("late"), "old tool")
@@ -171,7 +171,7 @@ expect {
 	message = { id: 1, message: { role: User, content: "review" } }
 	(delivered, receipt) = App.update(initial, DeliveryFinished(delivery, Ok(message)))
 	conversation = Conversation.init([{ role: User, content: "review" }])
-	(opened, jobs) = App.update(delivered, Loaded("w", { id: 2, conversation, follow_up: InitialMetadata("review") }))
+	(opened, jobs) = App.update(delivered, Loaded("w", { id: 2, conversation, input_tokens: None, follow_up: InitialMetadata("review") }))
 	(interrupted, reports) = App.update(opened, Interrupted("w", "QueueFull"))
 	(_, retry) = App.update(interrupted, DeliveryFinished({ ..delivery, via: Direct }, Ok({ ..message, id: 3 })))
 	match (opened.sessions.get("w"), jobs) {
@@ -186,16 +186,17 @@ expect {
 expect {
 	(initial, _) = App.init([])
 	conversation = Conversation.init([])
-	(running, _) = App.update(initial, Loaded("router", { id: 7, conversation, follow_up: None }))
+	(running, _) = App.update(initial, Loaded("router", { id: 7, conversation, input_tokens: None, follow_up: None }))
 	router = running.sessions.get("router") ?? {
 		crash "missing router"
 	}
-	(opened, finish) = App.update(running, SessionAction("router", ModelReplied(router.request, Ok([Assistant("done", Unspecified)]))))
+	completion = { replies: [Assistant("done", Unspecified)], input_tokens: None, reasoning_omitted: True }
+	(opened, finish) = App.update(running, SessionAction("router", ModelReplied(router.request, Ok(completion))))
 	(closed, next) = App.update(opened, SessionAction("router", Committed(BlockAccepted([]))))
 	(stopped, errors) = App.update(opened, Interrupted("router", "disk full"))
 	chat = { to: "router", content: "again", via: Chat }
 	(_, retry) = App.update(stopped, DeliveryFinished(chat, Ok({ id: 8, message: { role: User, content: "again" } })))
 	(_, rejected) = App.update(stopped, DeliveryFinished(chat, Err("busy")))
-	finish == [Commit("router", 7, Accept([Assistant("done", Unspecified)]))] and closed == initial and next == [] and
+	finish == [Commit("router", 7, Accept(completion))] and closed == initial and next == [] and
 		stopped == initial and errors == [Report("router", "disk full")] and retry == [Load("router")] and rejected == [Report("router", "busy")]
 }

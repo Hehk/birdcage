@@ -5,7 +5,7 @@ import "../../platform/repl/worker/Tools.roc" as worker_tools : Str
 
 WorkerAgent := [].{
 	Metadata : { title : Str, summary : Str }
-	model! : Str, Conversation => Try(Conversation.Block, Str)
+	model! : Str, Conversation => AgentIO.Response
 	model! = |key, conversation| AgentIO.request!(key, worker_tools, conversation.history)
 
 	request_metadata! : Str, Str => Try(Metadata, Str)
