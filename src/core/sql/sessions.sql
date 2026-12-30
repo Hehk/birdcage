@@ -5,9 +5,6 @@ VALUES (sqlc.arg(id), sqlc.arg(kind), sqlc.narg(title), sqlc.arg(stamp), sqlc.ar
 -- name: session_info :one
 SELECT id, kind, title, auto_title, summary, created_at, updated_at, deleted_at FROM sessions WHERE id = sqlc.arg(id);
 
--- name: require_live_session :one
-SELECT id FROM sessions WHERE id = sqlc.arg(id) AND deleted_at IS NULL;
-
 -- name: require_worker :one
 SELECT id FROM sessions WHERE id = sqlc.arg(id) AND kind = 'worker';
 
@@ -27,7 +24,7 @@ UPDATE sessions SET deleted_at = CAST(sqlc.arg(stamp) AS TEXT), updated_at = sql
 WHERE id = sqlc.arg(id) RETURNING id;
 
 -- name: session_work :one
-SELECT s.pending_input_id, s.open_turn_id, s.auto_title, first.turn_id AS first_turn_id
+SELECT s.pending_input_id, s.open_turn_id, s.auto_title, first.turn_id AS first_turn_id, s.accepted_input_tokens
 FROM sessions AS s
 LEFT JOIN turns AS first ON first.turn_id = (
     SELECT min(turn_id) FROM turns WHERE session_id = s.id

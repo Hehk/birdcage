@@ -2,6 +2,7 @@ import Conversation
 
 SessionEvent := [].{
 	Option(a) : [None, Some(a)]
+	AcceptedInput : { through_id : I64, input_tokens : Option(I64), reasoning_omitted : Bool }
 	Event : [
 		SessionCreated({ session_id : Str, kind : [Router, Worker], title : Option(Str) }),
 		InitialMetadata({ session_id : Str, title : Str, summary : Str }),
@@ -12,30 +13,22 @@ SessionEvent := [].{
 		DirectSubmitted({ session_id : Str, to : Str, content : Str }),
 		InstructionReceived({ session_id : Str, source : I64, content : Str }),
 		TurnStarted({ session_id : Str, input_id : I64 }),
-		AssistantMessage({ session_id : Str, turn_id : I64, parent_id : I64, content : Str, phase : Conversation.Phase }),
-		ReasoningReceived({ session_id : Str, turn_id : I64, parent_id : I64, content : Str }),
-		ToolCalled({ session_id : Str, turn_id : I64, parent_id : I64, call_id : Str, tool : Conversation.Tool }),
+		AssistantMessage({ session_id : Str, turn_id : I64, parent_id : I64, content : Str, phase : Conversation.Phase, accepted ?: AcceptedInput }),
+		ReasoningReceived({ session_id : Str, turn_id : I64, parent_id : I64, content : Str, accepted ?: AcceptedInput }),
+		ToolCalled({ session_id : Str, turn_id : I64, parent_id : I64, call_id : Str, tool : Conversation.Tool, accepted ?: AcceptedInput }),
 		ToolReturned({ session_id : Str, turn_id : I64, parent_id : I64, call_event_id : I64, output : Str }),
 		TurnSucceeded({ session_id : Str, turn_id : I64, parent_id : I64, input_id : I64 }),
 		TurnFailed({ session_id : Str, turn_id : I64, parent_id : I64, input_id : I64, detail : Str }),
-		ModelInputAccepted({ session_id : Str, turn_id : I64, through_id : I64, input_tokens : Option(I64), reasoning_omitted : Bool }),
-		ContextCompacted({ session_id : Str, turn_id : I64, through_id : I64, summary : Str, keep_receipts : Bool }),
+		ContextCompacted({ session_id : Str, turn_id : I64, through_id : I64, summary : Str, rounds : U64 }),
 	]
 
-	Change : [InputAccepted({ through_id : I64, input_tokens : Option(I64), reasoning_omitted : Bool }), Reply(Conversation.Reply), Result(I64, Str), Succeeded, Failed(Str)]
-
-	advances_turn : Change -> Bool
-	advances_turn = |change| match change {
-		InputAccepted(_) => False
-		_ => True
-	}
+	Change : [Reply(Conversation.Reply, Option(AcceptedInput)), Result(I64, Str), Succeeded, Failed(Str)]
 
 	turn_event : Str, I64, I64, I64, Change -> Event
 	turn_event = |session_id, turn_id, input_id, parent_id, change| match change {
-		InputAccepted({ through_id, input_tokens, reasoning_omitted }) => ModelInputAccepted({ session_id, turn_id, through_id, input_tokens, reasoning_omitted })
-		Reply(Assistant(content, phase)) => AssistantMessage({ session_id, turn_id, parent_id, content, phase })
-		Reply(Reasoning(content)) => ReasoningReceived({ session_id, turn_id, parent_id, content })
-		Reply(ToolCall({ call_id, tool })) => ToolCalled({ session_id, turn_id, parent_id, call_id, tool })
+		Reply(Assistant(content, phase), metadata) => AssistantMessage(with_accepted({ session_id, turn_id, parent_id, content, phase }, metadata))
+		Reply(Reasoning(content), metadata) => ReasoningReceived(with_accepted({ session_id, turn_id, parent_id, content }, metadata))
+		Reply(ToolCall({ call_id, tool }), metadata) => ToolCalled(with_accepted({ session_id, turn_id, parent_id, call_id, tool }, metadata))
 		Result(call_event_id, output) => ToolReturned({ session_id, turn_id, parent_id, call_event_id, output })
 		Succeeded => TurnSucceeded({ session_id, turn_id, parent_id, input_id })
 		Failed(detail) => TurnFailed({ session_id, turn_id, parent_id, input_id, detail })
@@ -61,7 +54,6 @@ SessionEvent := [].{
 		ToolReturned(payload) => envelope("ToolReturned", payload)
 		TurnSucceeded(payload) => envelope("TurnSucceeded", payload)
 		TurnFailed(payload) => envelope("TurnFailed", payload)
-		ModelInputAccepted(payload) => envelope("ModelInputAccepted", payload)
 		ContextCompacted(payload) => envelope("ContextCompacted", payload)
 	}
 
@@ -73,6 +65,12 @@ SessionEvent := [].{
 
 	report_text : { session_id : Str, worker_id : Str, summary : Str } -> Str
 	report_text = |{ worker_id, summary, .. }| Json.to_str({ session_id: worker_id, summary })
+}
+
+with_accepted : { accepted ?: SessionEvent.AcceptedInput, ..rest }, SessionEvent.Option(SessionEvent.AcceptedInput) -> { accepted ?: SessionEvent.AcceptedInput, ..rest }
+with_accepted = |payload, metadata| match metadata {
+	None => payload
+	Some(accepted) => { ..payload, accepted }
 }
 
 envelope = |kind, payload| Json.to_str({ kind, payload })
@@ -112,7 +110,6 @@ decode_v1 = |data| {
 		"ToolReturned" => ToolReturned(read(payload)?)
 		"TurnSucceeded" => TurnSucceeded(read(payload)?)
 		"TurnFailed" => TurnFailed(read(payload)?)
-		"ModelInputAccepted" => ModelInputAccepted(read(payload)?)
 		"ContextCompacted" => ContextCompacted(read(payload)?)
 		_ => return Err(Malformed)
 	}
@@ -127,11 +124,13 @@ read = |JsonValue.{ encoding, cursor }| {
 }
 
 expect {
-	accepted = InputAccepted({ through_id: 6, input_tokens: None, reasoning_omitted: False })
-	reply = Reply(Assistant("done", FinalAnswer))
-	!SessionEvent.advances_turn(accepted) and SessionEvent.advances_turn(reply) and
-		SessionEvent.turn_event("session", 4, 3, 5, accepted) == ModelInputAccepted({ session_id: "session", turn_id: 4, through_id: 6, input_tokens: None, reasoning_omitted: False }) and
-			SessionEvent.turn_event("session", 4, 3, 5, reply) == AssistantMessage({ session_id: "session", turn_id: 4, parent_id: 5, content: "done", phase: FinalAnswer })
+	accepted = { through_id: 6, input_tokens: None, reasoning_omitted: True }
+	item = Assistant("done", FinalAnswer)
+	with_input = SessionEvent.turn_event("session", 4, 3, 5, Reply(item, Some(accepted)))
+	without_input = SessionEvent.turn_event("session", 4, 3, 5, Reply(item, None))
+	with_input == AssistantMessage({ session_id: "session", turn_id: 4, parent_id: 5, content: "done", phase: FinalAnswer, accepted }) and
+		without_input == AssistantMessage({ session_id: "session", turn_id: 4, parent_id: 5, content: "done", phase: FinalAnswer }) and
+			with_input != without_input
 }
 
 expect {
@@ -157,13 +156,11 @@ expect {
 		DirectSubmitted({ session_id: "router", to: session_id, content: "hello" }),
 		InstructionReceived({ session_id, source: 9007199254740992, content: "hello" }),
 		TurnStarted({ session_id, input_id: 9007199254740992 }),
-		ModelInputAccepted({ session_id, turn_id, through_id: parent_id, input_tokens: Some(800000), reasoning_omitted: False }),
-		ModelInputAccepted({ session_id, turn_id, through_id: parent_id, input_tokens: None, reasoning_omitted: True }),
-		AssistantMessage({ session_id, turn_id, parent_id, content: "checking", phase: Commentary }),
+		AssistantMessage({ session_id, turn_id, parent_id, content: "checking", phase: Commentary, accepted: { through_id: parent_id, input_tokens: Some(800000), reasoning_omitted: False } }),
 		AssistantMessage({ session_id, turn_id, parent_id, content: "done", phase: FinalAnswer }),
 		AssistantMessage({ session_id, turn_id, parent_id, content: "ok", phase: Unspecified }),
-		ReasoningReceived({ session_id, turn_id, parent_id, content: "{opaque}" }),
-		ToolCalled({ session_id, turn_id, parent_id, call_id: "abc", tool: Repl({ source: "💬\n\"abc\"" }) }),
+		ReasoningReceived({ session_id, turn_id, parent_id, content: "{opaque}", accepted: { through_id: parent_id, input_tokens: None, reasoning_omitted: True } }),
+		ToolCalled({ session_id, turn_id, parent_id, call_id: "abc", tool: Repl({ source: "💬\n\"abc\"" }), accepted: { through_id: parent_id, input_tokens: Some(42), reasoning_omitted: True } }),
 		ToolReturned({ session_id, turn_id, parent_id, call_event_id: parent_id, output: "" }),
 		TurnSucceeded({ session_id, turn_id, parent_id, input_id: 9007199254740992 }),
 		TurnFailed({ session_id, turn_id, parent_id, input_id: 9007199254740992, detail: "offline" }),
@@ -178,8 +175,8 @@ expect {
 }
 
 expect {
-	data = \\{"kind":"ContextCompacted","payload":{"session_id":"worker","turn_id":9007199254740992,"through_id":9007199254740993,"summary":"First line\\nSecond line 💬","keep_receipts":true}}
-	event = ContextCompacted({ session_id: "worker", turn_id: 9007199254740992, through_id: 9007199254740993, summary: "First line\nSecond line 💬", keep_receipts: True })
+	data = \\{"kind":"ContextCompacted","payload":{"session_id":"worker","turn_id":9007199254740992,"through_id":9007199254740993,"summary":"First line\\nSecond line 💬","rounds":2}}
+	event = ContextCompacted({ session_id: "worker", turn_id: 9007199254740992, through_id: 9007199254740993, summary: "First line\nSecond line 💬", rounds: 2 })
 	SessionEvent.decode(1, data) == Ok(event) and SessionEvent.decode(1, SessionEvent.encode(event)) == Ok(event)
 }
 

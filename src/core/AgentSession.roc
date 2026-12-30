@@ -6,7 +6,7 @@ AgentSession := [].{
 	ModelFailure : [ContextLengthExceeded(Str, Bool), ModelError(Str)]
 	Response : Try(Conversation.Completion, ModelFailure)
 	State : { request : Request, conversation : Conversation, input_tokens : Tokens, phase : Phase }
-	Checkpoint : { turn_id : I64, through_id : I64, summary : Str, keep_receipts : Bool }
+	Checkpoint : { turn_id : I64, through_id : I64, summary : Str, rounds : U64 }
 	Phase : [Compacting([Threshold, Overflow(Str)]), AwaitingModel([Initial, AfterCompaction]), RunningTool(Conversation.PendingCall), Committing(Write)]
 	Send : [Create({ to : Str, content : Str }), To({ to : Str, content : Str }), Summary(Str)]
 	Action : [
@@ -41,7 +41,7 @@ AgentSession := [].{
 		(_, Received(message)) => ({ ..state, conversation: state.conversation.receive(message) }, Keep)
 		(Compacting(reason), Compacted(request, result)) if request == state.request => match (reason, result) {
 			(_, Some(checkpoint)) => commit(state, SaveContext(checkpoint))
-			(Threshold, None) => ask_model(request, state.conversation.drain(), AfterCompaction)
+			(Threshold, None) => ask_model(request, state.conversation.drain(), Initial)
 			(Overflow(detail), None) => commit(state, Fail(detail))
 		}
 		(AwaitingModel(attempt), ModelReplied(request, response)) if request == state.request => {
@@ -108,8 +108,11 @@ expect {
 	(compacting, at_limit) = AgentSession.init(8, history, Some(AgentSession.input_token_threshold))
 	correction = { role: User, content: "stop" }
 	(waiting, _) = AgentSession.update(compacting, Received(correction))
-	(_, fallback) = AgentSession.update(waiting, Compacted(compacting.request, None))
-	below == Launch(Model(history)) and at_limit == Launch(Compact(None)) and fallback == Launch(Model(history.receive(correction).drain()))
+	(ready, fallback) = AgentSession.update(waiting, Compacted(compacting.request, None))
+	(recovering, recovery) = AgentSession.update(ready, ModelReplied(ready.request, Err(ContextLengthExceeded("too full", False))))
+	(_, failed) = AgentSession.update(recovering, Compacted(recovering.request, None))
+	below == Launch(Model(history)) and at_limit == Launch(Compact(None)) and fallback == Launch(Model(history.receive(correction).drain())) and
+		recovery == Launch(Compact(Some(False))) and failed == Commit(Fail("too full"))
 }
 
 expect {
@@ -134,7 +137,7 @@ expect {
 	(compacting, job) = AgentSession.update(ready, ModelReplied(ready.request, full))
 	(_, omitted_job) = AgentSession.update(ready, ModelReplied(ready.request, Err(ContextLengthExceeded("too full", True))))
 	(_, unavailable) = AgentSession.update(compacting, Compacted(compacting.request, None))
-	checkpoint = { turn_id: 3, through_id: 4, summary: "first four", keep_receipts: False }
+	checkpoint = { turn_id: 3, through_id: 4, summary: "first four", rounds: 0 }
 	(saving, write) = AgentSession.update(compacting, Compacted(compacting.request, Some(checkpoint)))
 	shorter = Conversation.restore(Some(checkpoint.summary), 1, [Message({ role: User, content: "five" })]) ?? {
 		crash "invalid checkpoint"
