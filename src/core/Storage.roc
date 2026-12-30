@@ -53,7 +53,7 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 			while $more {
 				page = Database.many!(db, Queries.replay_page({ after_id: $after_id, page_size: 256 }))?
 				$more = !page.is_empty()
-				for { event_id, created_at, version, data } in page {
+				for { event_id, created_at, version, data, .. } in page {
 					apply_event!(db, event_id, created_at, StoredEvent.decode(event_id, version, data)?)?
 					$after_id = event_id
 				}
@@ -83,7 +83,7 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 		db,
 		|| {
 			previous = match Submit.delivery(submission) {
-				Await(id) => Database.optional!(db, Queries.find_submission({ client_message_id: id }))?
+				Await(id) => Database.optional!(db, Queries.event_by_key({ event_key: id }))?
 				Enqueue => None
 			}
 			match Submit.plan(router, submission, previous)? {
@@ -292,7 +292,13 @@ append! = |db, event| {
 		}
 		_ => {}
 	}
-	{ event_id, created_at } = Database.one!(db, Queries.append_event({ version: SessionEvent.version, data: SessionEvent.encode(event) }))?
+	version = SessionEvent.version
+	data = SessionEvent.encode(event)
+	query = match StoredEvent.supplied_key(event) {
+		Some(event_key) => Queries.append_keyed_event({ event_key, version, data })
+		None => Queries.append_event({ version, data })
+	}
+	{ event_id, created_at } = Database.one!(db, query)?
 	apply_event!(db, event_id, created_at, event)?
 	Ok(event_id)
 }

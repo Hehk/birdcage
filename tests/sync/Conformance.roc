@@ -142,7 +142,7 @@ expect {
 	final_id = request_id(final_get)
 	(done, empty) = HttpClient.update(caught_up, page(final_id, [], False))
 	internal_page : HttpClient.Page
-	internal_page = { cursor: max, has_more: True, events: [{ event_id: max, created_at: Some("stamp"), version: 1, event: TurnStarted({ session_id: "router", input_id: 2 }) }], changes: [] }
+	internal_page = { cursor: max, has_more: True, events: [{ event_id: max, event_key: None, created_at: Some("stamp"), version: 1, event: TurnStarted({ session_id: "router", input_id: 2 }) }], changes: [] }
 
 	[
 		get == Get(id, "/events?after=0"),
@@ -186,6 +186,29 @@ expect {
 		},
 	)
 	first == Get(id, "/events?after=2") and recovered
+}
+
+# A legacy row's payload UUID is not a substitute for a missing event key.
+expect {
+	(fetching, get) = HttpClient.update(HttpClient.init(0), Sync)
+	id = request_id(get)
+	legacy = event(1, "UserReceived", "{\"session_id\":\"router\",\"content\":\"legacy\",\"client_message_id\":\"01234567-89ab-4cde-8f01-23456789abcd\"}")
+	(_, legacy_apply) = HttpClient.update(fetching, page(id, [legacy], False))
+	entries = [{ event_id: 1, event_key: None, created_at: Some("stamp"), version: 1, event: UserReceived({ session_id: "router", content: "legacy", client_message_id: Some(uuid) }) }]
+	changes = [{ event_id: 1, session_id: "router", kind: User({ content: "legacy", client_message_id: Some(uuid), destination_session_id: None }) }]
+	legacy_apply == Apply(id, { cursor: 1, has_more: False, events: entries, changes })
+}
+
+expect {
+	(fetching, get) = HttpClient.update(HttpClient.init(0), Sync)
+	id = request_id(get)
+	["null", "42", "false", "[]", "{}", "\"\"", "\"not-a-uuid\"", "\"01234567-89AB-4CDE-8F01-23456789ABCD\""].all(
+		|key| {
+			row = "{\"event_id\":\"1\",\"event_key\":${key},\"version\":1,\"data\":{\"kind\":\"SessionDeleted\",\"payload\":{\"session_id\":\"router\"}}}"
+			(state, effect) = HttpClient.update(fetching, page(id, [row], False))
+			effect == Failed(InvalidPage) and HttpClient.cursor(state) == 0
+		},
+	)
 }
 
 # Ambiguous delivery is not retried automatically, but its echo still reconciles.

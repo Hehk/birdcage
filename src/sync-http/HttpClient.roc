@@ -129,7 +129,7 @@ decode_response = |result| {
 
 decode_page : Str -> Try((Sync.Batch, List(HttpClient.Change)), [InvalidPage])
 decode_page = |raw| {
-	parsed : Try({ items : List({ event_id : Str, created_at ?: Str, version : I64, data : SessionEvent.Encoded(_, _) }), has_more : Bool }, _)
+	parsed : Try({ items : List({ event_id : Str, event_key ?: Str, created_at ?: Str, version : I64, data : SessionEvent.Encoded(_, _) }), has_more : Bool }, _)
 	parsed = Json.parse(raw)
 	{ items, has_more } = parsed.map_err(|_| InvalidPage)?
 	var $events = []
@@ -140,12 +140,17 @@ decode_page = |raw| {
 			return Err(InvalidPage)
 		}
 		event_id = I64.from_str(id).map_err(|_| InvalidPage)?
+		event_key = match item.?event_key {
+			Ok(key) if Uuid.is_canonical(key) => Some(key)
+			Ok(_) => return Err(InvalidPage)
+			Err(MissingField) => None
+		}
 		event = SessionEvent.decode_nested(item.version, item.data).map_err(|_| InvalidPage)?
 		created_at = match item.?created_at {
 			Ok(stamp) => Some(stamp)
 			Err(_) => None
 		}
-		$events = $events.append({ event_id, created_at, version: item.version, event })
+		$events = $events.append({ event_id, event_key, created_at, version: item.version, event })
 		match change(event_id, event)? {
 			Some(projected) => {
 				$changes = $changes.append(projected)
@@ -401,8 +406,8 @@ expect {
 	(done, failed) = HttpClient.update(next_state, HttpResult(request_id(next), Response({ status: 503, body: [255] })))
 	entries : List(HttpClient.Entry)
 	entries = [
-		{ event_id: large, version: 1, created_at: Some("stamp"), event: TurnStarted({ session_id: "worker", input_id: large - 1 }) },
-		{ event_id: large + 2, version: 1, created_at: None, event: ReportReceived({ session_id: "router", worker_id: "worker", summary: "done" }) },
+		{ event_id: large, event_key: None, version: 1, created_at: Some("stamp"), event: TurnStarted({ session_id: "worker", input_id: large - 1 }) },
+		{ event_id: large + 2, event_key: None, version: 1, created_at: None, event: ReportReceived({ session_id: "router", worker_id: "worker", summary: "done" }) },
 	]
 	get == Get(get_id, "/events?after=7") and get_id != post_id and
 		effect == Apply(get_id, { cursor: large + 2, events: entries, has_more: True, changes: [] }) and

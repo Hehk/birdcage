@@ -44,7 +44,7 @@ Submit := [].{
 			Some(id) => id
 		}
 		match previous {
-			Some(row) if StoredEvent.decode(row.event_id, row.version, row.data)? == event => Ok(Duplicate(session))
+			Some(row) if matches_prior(StoredEvent.decode(row.event_id, row.version, row.data)?, event) => Ok(Duplicate(session))
 			Some(_) => Ok(Conflict)
 			None => match to {
 				None => Ok(Routed(router, event))
@@ -76,6 +76,16 @@ Submit := [].{
 		Err(EmptyInstruction) => plain(400, "Expected a nonempty instruction")
 		Err(SubmissionFailed(_)) => plain(500, "Could not record submission")
 	}
+}
+
+# Legacy rows can carry uppercase UUIDs even when the lookup key is canonical.
+matches_prior : SessionEvent.Event, SessionEvent.Event -> Bool
+matches_prior = |prior, event| match prior {
+	UserReceived({ session_id, content, client_message_id: Some(id) }) =>
+		event == UserReceived({ session_id, content, client_message_id: Some(id.with_ascii_lowercased()) })
+	DirectSubmitted({ session_id, to, content, client_message_id: Some(id) }) =>
+		event == DirectSubmitted({ session_id, to, content, client_message_id: Some(id.with_ascii_lowercased()) })
+	_ => False
 }
 
 plain : U16, Str -> Submit.Response
@@ -145,6 +155,47 @@ expect {
 }
 
 expect {
+	key = "01234567-89ab-4cde-8f01-23456789abcd"
+	worker = "00000000-0000-4000-8000-000000000001"
+	routed = { content: "hello", to: None, client_message_id: Some(key) }
+	direct = { ..routed, to: Some(worker) }
+	legacy = Some(key.with_ascii_uppercased())
+	user = stored_row(UserReceived({ session_id: "router", content: "hello", client_message_id: legacy }))
+	sent = stored_row(DirectSubmitted({ session_id: "router", to: worker, content: "hello", client_message_id: legacy }))
+	duplicate = |submission, prior, session| match Submit.plan("router", submission, Some(prior)) {
+		Ok(Duplicate(target)) => target == session
+		_ => False
+	}
+	duplicate(routed, user, "router") and duplicate(direct, sent, worker) and
+		conflicts("router", direct, user) and conflicts("router", routed, sent) and
+			conflicts("router", { ..direct, content: "Hello" }, sent) and
+				conflicts("router", { ..direct, to: Some("00000000-0000-4000-8000-000000000002") }, sent) and
+					conflicts("Router", direct, sent)
+}
+
+expect {
+	key = "01234567-89ab-4cde-8f01-23456789abcd"
+	worker = "00000000-0000-4000-8000-000000000001"
+	routed = { content: "hello", to: None, client_message_id: Some(key) }
+	direct = { ..routed, to: Some(worker) }
+	unkeyed = stored_row(UserReceived({ session_id: "router", content: "hello", client_message_id: None }))
+	unkeyed_direct = stored_row(DirectSubmitted({ session_id: "router", to: worker, content: "hello", client_message_id: None }))
+	instruction = stored_row(InstructionReceived({ session_id: worker, source: 2, content: "hello", client_message_id: Some(key) }))
+	unrelated = stored_row(ReportReceived({ session_id: "router", worker_id: worker, summary: "hello" }))
+	conflicts("router", routed, unkeyed) and conflicts("router", direct, unkeyed_direct) and
+		conflicts("router", direct, instruction) and conflicts("router", routed, unrelated)
+}
+
+stored_row : SessionEvent.Event -> Submit.PriorRow
+stored_row = |event| { event_id: 3, version: SessionEvent.version, data: SessionEvent.encode(event) }
+
+conflicts : Str, Submit.Submission, Submit.PriorRow -> Bool
+conflicts = |router, submission, row| match Submit.plan(router, submission, Some(row)) {
+	Ok(Conflict) => True
+	_ => False
+}
+
+expect {
 	message = { content: "hello", to: None, client_message_id: None }
 	id = "01234567-89ab-4cde-8f01-23456789abcd"
 	Submit.delivery(message) == Enqueue and Submit.delivery({ ..message, client_message_id: Some(id) }) == Await(id)
@@ -162,7 +213,11 @@ expect {
 		Err(UnknownEvent("event 262 version 2")) => True
 		_ => False
 	}
-	missing and bad_prior
+	corrupt = match Submit.plan("router", direct, Some({ ..prior, version: 1, data: "{}" })) {
+		Err(DecodeFailed("event 262 payload")) => True
+		_ => False
+	}
+	missing and bad_prior and corrupt
 }
 
 expect {

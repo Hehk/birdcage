@@ -6,6 +6,8 @@ import "../../migrations/0002_repl_programs.up.sql" as m2_up : Str
 import "../../migrations/0002_repl_programs.down.sql" as m2_down : Str
 import "../../migrations/0003_client_message_ids.up.sql" as m3_up : Str
 import "../../migrations/0003_client_message_ids.down.sql" as m3_down : Str
+import "../../migrations/0004_event_keys.up.sql" as m4_up : Str
+import "../../migrations/0004_event_keys.down.sql" as m4_down : Str
 
 MigrationRegistry := [].{
 	entries : List(Migrations.Entry)
@@ -13,5 +15,6 @@ MigrationRegistry := [].{
 		{ number: 1, name: "session_messages", up: Sql(m1_up), down: Irreversible(m1_down.trim().drop_prefix("-- irreversible:").trim()) },
 		{ number: 2, name: "repl_programs", up: Sql(m2_up), down: Irreversible(m2_down.trim().drop_prefix("-- irreversible:").trim()) },
 		{ number: 3, name: "client_message_ids", up: Sql(m3_up), down: Sql(m3_down) },
+		{ number: 4, name: "event_keys", up: Rebuild(m4_up), down: Irreversible(m4_down.trim().drop_prefix("-- irreversible:").trim()) },
 	]
 }

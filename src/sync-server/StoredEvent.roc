@@ -9,12 +9,30 @@ StoredEvent := [].{
 		},
 	)
 
+	supplied_key : SessionEvent.Event -> SessionEvent.Option(Str)
+	supplied_key = |event| match event {
+		UserReceived({ client_message_id, .. }) | DirectSubmitted({ client_message_id, .. }) => client_message_id
+		_ => None
+	}
+
 	worker_for : SessionEvent.Event -> Try(SessionEvent.Option(Str), [EmptyInstruction])
 	worker_for = |event| match event {
 		InstructionReceived({ content, .. }) | ReportReceived({ summary: content, .. }) if content.trim().is_empty() => Err(EmptyInstruction)
 		InstructionReceived({ session_id, .. }) => Ok(Some(session_id))
 		_ => Ok(None)
 	}
+}
+
+expect {
+	key = "01234567-89ab-4cde-8f01-23456789abcd"
+	routed = |client_message_id| UserReceived({ session_id: "router", content: "go", client_message_id })
+	direct = |client_message_id| DirectSubmitted({ session_id: "router", to: "worker", content: "go", client_message_id })
+	instruction = InstructionReceived({ session_id: "worker", source: 3, content: "go", client_message_id: Some(key) })
+	StoredEvent.supplied_key(routed(Some(key))) == Some(key) and
+		StoredEvent.supplied_key(direct(Some(key))) == Some(key) and
+			StoredEvent.supplied_key(routed(None)) == None and
+				StoredEvent.supplied_key(direct(None)) == None and
+					StoredEvent.supplied_key(instruction) == None
 }
 
 expect StoredEvent.decode(262, 2, "not JSON") == Err(UnknownEvent("event 262 version 2"))

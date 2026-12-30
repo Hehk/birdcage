@@ -22,35 +22,50 @@ Queries := [].{
 		}
 	}
 
-	replay_page : { after_id : I64, page_size : I64 } -> Query([Many], { event_id : I64, created_at : Str, version : I64, data : Str })
+	append_keyed_event : { event_key : Str, version : I64, data : Str } -> Query([One], { event_id : I64, created_at : Str })
+	append_keyed_event = |args| {
+		sql =
+			\\INSERT INTO events (event_key, version, data, created_at)
+			\\VALUES (?1, ?2, ?3, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+			\\RETURNING event_id, created_at
+		{
+			sql,
+			params: [Text(args.event_key), Integer(args.version), Text(args.data)],
+			mode: One,
+			parse: |row| match row {
+				[Integer(v0), Text(v1)] => Ok({ event_id: v0, created_at: v1 })
+				_ => Err(DecodeFailed("append_keyed_event"))
+			},
+		}
+	}
+
+	replay_page : { after_id : I64, page_size : I64 } -> Query([Many], { event_id : I64, event_key : Str, created_at : Str, version : I64, data : Str })
 	replay_page = |args| {
 		sql =
-			\\SELECT event_id, created_at, version, data FROM events
+			\\SELECT event_id, event_key, created_at, version, data FROM events
 			\\WHERE event_id > ?1 ORDER BY event_id LIMIT ?2
 		{
 			sql,
 			params: [Integer(args.after_id), Integer(args.page_size)],
 			mode: Many,
 			parse: |row| match row {
-				[Integer(v0), Text(v1), Integer(v2), Text(v3)] => Ok({ event_id: v0, created_at: v1, version: v2, data: v3 })
+				[Integer(v0), Text(v1), Text(v2), Integer(v3), Text(v4)] => Ok({ event_id: v0, event_key: v1, created_at: v2, version: v3, data: v4 })
 				_ => Err(DecodeFailed("replay_page"))
 			},
 		}
 	}
 
-	find_submission : { client_message_id : Str } -> Query([One], { event_id : I64, version : I64, data : Str })
-	find_submission = |args| {
+	event_by_key : { event_key : Str } -> Query([One], { event_id : I64, version : I64, data : Str })
+	event_by_key = |args| {
 		sql =
-			\\SELECT event_id, version, data FROM events
-			\\WHERE json_extract(data, '\$.kind') IN ('UserReceived', 'DirectSubmitted')
-			\\  AND json_extract(data, '\$.payload.client_message_id') = ?1
+			\\SELECT event_id, version, data FROM events WHERE event_key = ?1
 		{
 			sql,
-			params: [Text(args.client_message_id)],
+			params: [Text(args.event_key)],
 			mode: One,
 			parse: |row| match row {
 				[Integer(v0), Integer(v1), Text(v2)] => Ok({ event_id: v0, version: v1, data: v2 })
-				_ => Err(DecodeFailed("find_submission"))
+				_ => Err(DecodeFailed("event_by_key"))
 			},
 		}
 	}

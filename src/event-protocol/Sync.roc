@@ -6,8 +6,8 @@ Sync := {
 	phase : [Idle, Fetching(U64), Applying(U64, I64, Bool)],
 }.{
 
-	## Entries contain already-decoded events. A source may omit the timestamp.
-	Entry : { event_id : I64, created_at : SessionEvent.Option(Str), version : I64, event : SessionEvent.Event }
+	## Entries contain already-decoded events. A source may lack an event key or timestamp.
+	Entry : { event_id : I64, event_key : SessionEvent.Option(Str), created_at : SessionEvent.Option(Str), version : I64, event : SessionEvent.Event }
 	Batch : { events : List(Entry), has_more : Bool }
 	Page : { cursor : I64, events : List(Entry), has_more : Bool }
 	BatchResult : Try(Batch, [FetchFailure, InvalidBatch])
@@ -97,8 +97,8 @@ fetch_info = |effect| match effect {
 
 expect {
 	large = 9007199254740993.I64
-	report = { event_id: 4, version: 1, created_at: Some("stamp"), event: ReportReceived({ session_id: "router", worker_id: "worker", summary: "summary" }) }
-	started = { event_id: large, version: 1, created_at: None, event: TurnStarted({ session_id: "worker", input_id: 2 }) }
+	report = { event_id: 4, event_key: Some("00000000-0000-4000-8000-000000000004"), version: 1, created_at: Some("stamp"), event: ReportReceived({ session_id: "router", worker_id: "worker", summary: "summary" }) }
+	started = { event_id: large, event_key: None, version: 1, created_at: None, event: TurnStarted({ session_id: "worker", input_id: 2 }) }
 	batch : Sync.Batch
 	batch = { events: [report, started], has_more: True }
 	(fetching, first) = Sync.update(Sync.init(2), Sync)
@@ -120,7 +120,7 @@ expect {
 }
 
 expect {
-	entry = { event_id: 9, created_at: None, version: 1, event: SessionDeleted({ session_id: "worker" }) }
+	entry = { event_id: 9, event_key: Some("00000000-0000-4000-8000-000000000009"), created_at: None, version: 1, event: SessionDeleted({ session_id: "worker" }) }
 	batch = { events: [entry], has_more: False }
 	(fetching, first) = Sync.update(Sync.init(3), Sync)
 	(id, _) = fetch_info(first)
@@ -136,7 +136,7 @@ expect {
 }
 
 expect {
-	entry = { event_id: 9, created_at: None, version: 1, event: SessionDeleted({ session_id: "worker" }) }
+	entry = { event_id: 9, event_key: None, created_at: None, version: 1, event: SessionDeleted({ session_id: "worker" }) }
 	(fetching, first) = Sync.update(Sync.init(3), Sync)
 	(id, _) = fetch_info(first)
 	[Ok({ events: [], has_more: True }), Ok({ events: [entry, entry], has_more: False }), Ok({ events: [entry, { ..entry, event_id: 8 }], has_more: False }), Ok({ events: [{ ..entry, event_id: 3 }], has_more: False }), Ok({ events: [{ ..entry, version: 0 }], has_more: False }), Err(InvalidBatch), Err(FetchFailure)].all(

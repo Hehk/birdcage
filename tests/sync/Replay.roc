@@ -28,8 +28,8 @@ Replay := [].{
 
 worker = "91929394-9596-4fab-bfcd-aabbccddeeff"
 
-row : I64, Str, Str -> Feed.EventRow
-row = |event_id, kind, payload| { event_id, created_at: "stamp", version: 1, data: "{\"kind\":\"${kind}\",\"payload\":${payload}}" }
+row : I64, Str, Str, Str -> Feed.EventRow
+row = |event_id, event_key, kind, payload| { event_id, event_key, created_at: "stamp", version: 1, data: "{\"kind\":\"${kind}\",\"payload\":${payload}}" }
 
 Fixture : { rows : List(Feed.EventRow), entries : List(HttpClient.Entry) }
 
@@ -41,14 +41,15 @@ fixture = |length| {
 	while $index <= length {
 		id = 9007199254740990 + $index * 3
 		stamp = "stamp-${$index.to_str()}"
+		key = "00000000-0000-4000-8000-00000000${(1000 + $index).to_str()}"
 		(kind, payload, event) = match $index {
 			1 => ("SessionCreated", "{\"session_id\":\"${worker}\",\"kind\":\"Worker\",\"title\":{\"Some\":\"Inbox\"}}", SessionCreated({ session_id: worker, kind: Worker, title: Some("Inbox") }))
 			50 => ("UserReceived", "{\"session_id\":\"router\",\"content\":\"hello\"}", UserReceived({ session_id: "router", content: "hello", client_message_id: None }))
 			101 => ("SessionDeleted", "{\"session_id\":\"${worker}\"}", SessionDeleted({ session_id: worker }))
 			_ => ("TurnStarted", "{\"session_id\":\"${worker}\",\"input_id\":9007199254740993}", TurnStarted({ session_id: worker, input_id: 9007199254740993 }))
 		}
-		$rows = $rows.append({ ..row(id, kind, payload), created_at: stamp })
-		$entries = $entries.append({ event_id: id, created_at: Some(stamp), version: 1, event })
+		$rows = $rows.append({ ..row(id, key, kind, payload), created_at: stamp })
+		$entries = $entries.append({ event_id: id, event_key: Some(key), created_at: Some(stamp), version: 1, event })
 		$index = $index + 1
 	}
 	{ rows: $rows, entries: $entries }
@@ -169,11 +170,12 @@ expect match run_cases({}) {
 }
 
 # Independent wire golden: event_id is a string, but the large nested source is a number.
-wire_golden = "{\"items\":[{\"event_id\":\"9007199254740999\",\"created_at\":\"stamp\\\"\\\\\\n\",\"version\":1,\"data\":{\"kind\":\"InstructionReceived\",\"payload\":{\"session_id\":\"91929394-9596-4fab-bfcd-aabbccddeeff\",\"source\":9007199254740993,\"content\":\"go\"}}}],\"has_more\":false}"
+wire_golden = "{\"items\":[{\"event_id\":\"9007199254740999\",\"event_key\":\"00000000-0000-4000-8000-000000000099\",\"created_at\":\"stamp\\\"\\\\\\n\",\"version\":1,\"data\":{\"kind\":\"InstructionReceived\",\"payload\":{\"session_id\":\"91929394-9596-4fab-bfcd-aabbccddeeff\",\"source\":9007199254740993,\"content\":\"go\"}}}],\"has_more\":false}"
 
 wire_round_trip = {
 	instruction = {
 		event_id: 9007199254740999.I64,
+		event_key: "00000000-0000-4000-8000-000000000099",
 		created_at: "stamp\"\\\n",
 		version: 1.I64,
 		data: "{\"kind\":\"InstructionReceived\",\"payload\":{\"session_id\":\"91929394-9596-4fab-bfcd-aabbccddeeff\",\"source\":9007199254740993,\"content\":\"go\"}}",
@@ -185,7 +187,7 @@ wire_round_trip = {
 			page = {
 				cursor: 9007199254740999,
 				has_more: False,
-				events: [{ event_id: 9007199254740999, created_at: Some("stamp\"\\\n"), version: 1, event: InstructionReceived({ session_id: worker, source: 9007199254740993, content: "go", client_message_id: None }) }],
+				events: [{ event_id: 9007199254740999, event_key: Some("00000000-0000-4000-8000-000000000099"), created_at: Some("stamp\"\\\n"), version: 1, event: InstructionReceived({ session_id: worker, source: 9007199254740993, content: "go", client_message_id: None }) }],
 				changes: [{ event_id: 9007199254740999, session_id: worker, kind: Instruction({ content: "go", source_event_id: 9007199254740993, client_message_id: None }) }],
 			}
 			(still_applying, duplicate) = HttpClient.update(applying, exchange.action)
@@ -207,9 +209,9 @@ expect wire_round_trip == Ok((wire_golden, True, None, Synced(9007199254740999),
 
 # A valid preceding row does not make an invalid stored row partially applicable.
 bad_page_recovery = {
-	good = row(9007199254740999, "SessionDeleted", "{\"session_id\":\"${worker}\"}")
-	bad = row(9007199254741002, "UserReceived", "{\"session_id\":\"router\"}")
-	unsupported = { ..row(9007199254741002, "SessionDeleted", "{\"session_id\":\"${worker}\"}"), version: 2 }
+	good = row(9007199254740999, "00000000-0000-4000-8000-000000000099", "SessionDeleted", "{\"session_id\":\"${worker}\"}")
+	bad = row(9007199254741002, "00000000-0000-4000-8000-000000000102", "UserReceived", "{\"session_id\":\"router\"}")
+	unsupported = { ..row(9007199254741002, bad.event_key, "SessionDeleted", "{\"session_id\":\"${worker}\"}"), version: 2 }
 	(fetching, get) = HttpClient.update(HttpClient.init(9007199254740993), Sync)
 	[bad, unsupported].map(
 		|invalid| {

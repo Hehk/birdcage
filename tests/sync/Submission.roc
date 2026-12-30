@@ -15,6 +15,8 @@ routed_key = "01234567-89ab-4cde-8f01-23456789abcd"
 
 direct_key = "01234567-89ab-4cde-8f01-23456789abce"
 
+default_key = "00000000-0000-4000-8000-000000000099"
+
 direct = { message: "hello worker", session_id: Some(worker), client_message_id: Some(direct_key) }
 
 Request : { id : U64, path : Str, body : Str }
@@ -30,10 +32,17 @@ Fixture : { first_id : I64, live_worker : HttpClient.Optional(Str), prior : Dict
 Exchange : { response : Submit.Response, append_attempts : List(Feed.EventRow) }
 
 row : I64, SessionEvent.Event -> Feed.EventRow
-row = |event_id, event| { event_id, created_at: "stamp", version: SessionEvent.version, data: SessionEvent.encode(event) }
+row = |event_id, event| {
+	event_key = match StoredEvent.supplied_key(event) {
+		Some(key) => key
+		None => default_key
+	}
+	{ event_id, event_key, created_at: "stamp", version: SessionEvent.version, data: SessionEvent.encode(event) }
+}
 
 # This fixture observes only the pure plan, status and attempted writes with scripted inputs.
-# It does not exercise SQL lookup, transactions, worker liveness or ordering, DB uniqueness, or durability.
+# IDs and the SQLite default key are scripted. This does not exercise SQL lookup, transactions,
+# worker liveness or ordering, database uniqueness, or durability.
 record : Fixture, Submit.Submission, HttpClient.Optional(Submit.PriorRow) -> (Try(Submit.RecordResult, [DecodeFailed(Str), UnknownEvent(Str), NotFound, EmptyInstruction]), List(Feed.EventRow))
 record = |fixture, message, prior| match Submit.plan("router", message, prior) {
 	Ok(Routed(target, event)) => (Ok(Recorded(target)), [row(fixture.first_id, event)])
@@ -71,18 +80,18 @@ respond = |fixture, body| match Submit.decode_message(body) {
 receive : HttpClient, Request, Submit.Response -> (HttpClient, HttpClient.Effect)
 receive = |state, request, response| HttpClient.update(state, HttpResult(request.id, Response({ status: response.status, body: response.body.to_utf8() })))
 
-replayed : HttpClient, List(Feed.EventRow) -> Try((I64, List(HttpClient.Change)), Str)
+replayed : HttpClient, List(Feed.EventRow) -> Try(HttpClient.Page, Str)
 replayed = |state, rows| {
 	(fetching, get) = HttpClient.update(state, Sync)
 	exchange = Replay.get(rows, get).map_err(Str.inspect)?
 	(applying, effect) = HttpClient.update(fetching, exchange.action)
 	match effect {
-		Apply(id, { changes, cursor, has_more: False, .. }) if id == exchange.id => {
+		Apply(id, page) if id == exchange.id and !page.has_more => {
 			(committed, ack) = HttpClient.update(applying, ApplyResult(id, True))
-			if ack != Synced(cursor) or HttpClient.cursor(committed) != cursor {
+			if ack != Synced(page.cursor) or HttpClient.cursor(committed) != page.cursor {
 				return Err("POST replay did not commit: ${Str.inspect(ack)}")
 			}
-			Ok((HttpClient.cursor(committed), changes))
+			Ok(page)
 		}
 		_ => Err("Expected a single POST replay page, got ${Str.inspect(effect)}")
 	}
@@ -105,7 +114,7 @@ direct_trace = [
 	{ event_id: 9007199254740999, session_id: worker, kind: Instruction({ content: "hello worker", source_event_id: 9007199254740996, client_message_id: Some(direct_key) }) },
 ]
 
-send_and_replay : Fixture, HttpClient.Submission -> Try((U16, HttpClient.Effect, I64, List(HttpClient.Change)), Str)
+send_and_replay : Fixture, HttpClient.Submission -> Try((U16, HttpClient.Effect, HttpClient.Page), Str)
 send_and_replay = |fixture, submission| {
 	(sending, request) = emit(HttpClient.init(0), submission)?
 	exchange = respond(fixture, request.body)
@@ -113,15 +122,24 @@ send_and_replay = |fixture, submission| {
 	if exchange.response.status != 200 {
 		return Err("Cannot replay failed POST: ${Str.inspect(exchange.response)}")
 	}
-	(cursor, trace) = replayed(sent, exchange.append_attempts)?
-	Ok((exchange.response.status, effect, cursor, trace))
+	page = replayed(sent, exchange.append_attempts)?
+	Ok((exchange.response.status, effect, page))
 }
 
-routed_replay = send_and_replay(routed_fixture, { message: "hello router", session_id: Some("router"), client_message_id: Some(routed_key.with_ascii_uppercased()) })
-expect routed_replay == Ok((200, Sent, 9007199254740993, routed_trace))
+expect {
+	result = send_and_replay(routed_fixture, { message: "hello router", session_id: Some("router"), client_message_id: Some(routed_key.with_ascii_uppercased()) })
+	entries = [{ event_id: 9007199254740993, event_key: Some(routed_key), created_at: Some("stamp"), version: 1, event: UserReceived({ session_id: "router", content: "hello router", client_message_id: Some(routed_key) }) }]
+	result == Ok((200, Sent, { cursor: 9007199254740993, has_more: False, changes: routed_trace, events: entries }))
+}
 
-direct_replay = send_and_replay(direct_fixture, direct)
-expect direct_replay == Ok((200, Sent, 9007199254740999, direct_trace))
+expect {
+	result = send_and_replay(direct_fixture, direct)
+	entries = [
+		{ event_id: 9007199254740996, event_key: Some(direct_key), created_at: Some("stamp"), version: 1, event: DirectSubmitted({ session_id: "router", to: worker, content: "hello worker", client_message_id: Some(direct_key) }) },
+		{ event_id: 9007199254740999, event_key: Some("00000000-0000-4000-8000-000000000099"), created_at: Some("stamp"), version: 1, event: InstructionReceived({ session_id: worker, source: 9007199254740996, content: "hello worker", client_message_id: Some(direct_key) }) },
+	]
+	result == Ok((200, Sent, { cursor: 9007199254740999, has_more: False, changes: direct_trace, events: entries }))
+}
 
 check_reply : HttpClient, Fixture, HttpClient.Submission, U16, Str, HttpClient.Effect -> Try({}, Str)
 check_reply = |state, fixture, submission, status, body, expected| {

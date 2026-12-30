@@ -1,5 +1,5 @@
 Feed := [].{
-	EventRow : { event_id : I64, created_at : Str, version : I64, data : Str }
+	EventRow : { event_id : I64, event_key : Str, created_at : Str, version : I64, data : Str }
 	EventPage : { items : List(EventRow), has_more : Bool }
 
 	pagination : Dict(Str, Str) -> Try({ after : I64, limit : U8 }, [InvalidPage])
@@ -37,8 +37,8 @@ Feed := [].{
 	encode_page = |{ items, has_more }| {
 		# SQLite checks json_valid(data); copy the payload without changing nested numbers.
 		rows = items.map(
-			|{ event_id, created_at, version, data }| {
-				"{\"event_id\":\"${event_id.to_str()}\",\"created_at\":${Json.to_str(created_at)},\"version\":${version.to_str()},\"data\":${data}}"
+			|{ event_id, event_key, created_at, version, data }| {
+				"{\"event_id\":\"${event_id.to_str()}\",\"event_key\":${Json.to_str(event_key)},\"created_at\":${Json.to_str(created_at)},\"version\":${version.to_str()},\"data\":${data}}"
 			},
 		)
 		"{\"items\":[${Str.join_with(rows, ",")}],\"has_more\":${Json.to_str(has_more)}}"
@@ -61,7 +61,7 @@ expect {
 }
 
 expect {
-	rows = [2, 8, 21].map(|event_id| { event_id, created_at: "now", version: 1, data: "{}" })
+	rows = [2, 8, 21].map(|event_id| { event_id, event_key: "00000000-0000-4000-8000-000000000001", created_at: "now", version: 1, data: "{}" })
 	page = Feed.event_page(rows, 2)
 	page.items.map(|row| row.event_id) == [2, 8] and page.has_more and
 		Feed.event_page(rows, 3) == { items: rows, has_more: False } and
@@ -77,8 +77,9 @@ expect {
 expect {
 	created_at = "stamp\"\\\n"
 	data = "{ \"session_id\": \"worker\", \"payload\": {\"input_id\": 9007199254740993} }"
-	body = Feed.encode_page({ items: [{ event_id: 9007199254740995, created_at, version: 2, data }], has_more: True })
-	decoded : Try({ items : List({ event_id : Str, created_at : Str, version : I64, data : { session_id : Str, payload : { input_id : I64 } } }), has_more : Bool }, _)
+	event_key = "key\"\\\n"
+	body = Feed.encode_page({ items: [{ event_id: 9007199254740995, event_key, created_at, version: 2, data }], has_more: True })
+	decoded : Try({ items : List({ event_id : Str, event_key : Str, created_at : Str, version : I64, data : { session_id : Str, payload : { input_id : I64 } } }), has_more : Bool }, _)
 	decoded = Json.parse(body)
-	decoded == Ok({ items: [{ event_id: "9007199254740995", created_at, version: 2, data: { session_id: "worker", payload: { input_id: 9007199254740993 } } }], has_more: True }) and body.contains(data)
+	decoded == Ok({ items: [{ event_id: "9007199254740995", event_key, created_at, version: 2, data: { session_id: "worker", payload: { input_id: 9007199254740993 } } }], has_more: True }) and body.contains(data)
 }
