@@ -15,8 +15,9 @@ main! = |_args| {
 	request : Try(Request, _)
 	request = Json.parse(input)
 	source = generate(request?)?
+	formatted = Cmd.new(".tools/roc/roc").args(["fmt", "--stdin"]).stdin(Bytes(source.to_utf8())).capture!()?
 	# sqlc's JSON protocol represents file contents as base64-encoded bytes.
-	contents = Cmd.new("base64").stdin(Bytes(source.to_utf8())).capture!()?.replace_each("\n", "")
+	contents = Cmd.new("base64").stdin(Bytes(formatted.to_utf8())).capture!()?.replace_each("\n", "")
 	Stdout.line!(Json.to_str({ files: [{ name: "Queries.roc", contents }] }))
 }
 

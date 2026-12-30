@@ -121,10 +121,10 @@ fn generateQueries(b: *std.Build, migrations: *std.Build.Step) *std.Build.Step {
     sqlc.step.dependOn(migrations);
     sqlc.step.dependOn(&stage.step);
 
-    const format = rocCommand(b, "run");
-    format.addFileArg(b.path("scripts/queries.roc"));
-    format.step.dependOn(&sqlc.step);
-    return &format.step;
+    const copy = b.addSystemCommand(&.{ "install", "-C", "-m644", "build/Queries.roc", "src/core/Queries.roc" });
+    copy.setCwd(b.path("."));
+    copy.step.dependOn(&sqlc.step);
+    return &copy.step;
 }
 
 fn rocCommand(b: *std.Build, command: []const u8) *std.Build.Step.Run {
