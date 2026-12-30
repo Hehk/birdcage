@@ -9,5 +9,5 @@ main! = |args| {
 		[]
 	}
 	Cmd.call!(".tools/roc/roc", ["fmt"].concat(check).concat(["src", "platform", "scripts", "config", "lib/roc-config"]))?
-	Cmd.call!("zig", ["fmt"].concat(check).concat(["platform", "lib/roc-config"]))
+	Cmd.call!("zig", ["fmt"].concat(check).concat(["build.zig", "platform", "lib/roc-config"]))
 }
