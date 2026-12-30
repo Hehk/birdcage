@@ -6,11 +6,6 @@
 /.zig-cache/
 /zig-out/
 
-# Leftovers from the retired Swift client
-/client/.build/
-/client/.swiftpm/
-/client/Sources/CBirdcage/generated/
-
 # Nix and direnv
 /.direnv/
 /result

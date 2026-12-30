@@ -11,14 +11,6 @@ config *args: setup
 build: setup
     @.tools/roc/roc scripts/build.roc
 
-client: setup
-    @rm -rf build/client/bundle
-    @mkdir -p build/client/bundle
-    @.tools/roc/roc bundle --output-dir build/client/bundle src/event-protocol/main.roc
-
-test-client: setup
-    @.tools/roc/roc test tests/sync/main.roc
-
 webserver: build
     @build/birdcage-server
 
@@ -29,7 +21,7 @@ dev: build
 migration +args: setup
     @.tools/roc/roc scripts/migration.roc "$@"
 
-test: build test-client
+test: build
     @.tools/roc/roc scripts/test.roc
 
 fmt: setup

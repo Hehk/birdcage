@@ -8,6 +8,7 @@ main! = |args| {
 	} else {
 		[]
 	}
-	Cmd.call!(".tools/roc/roc", ["fmt"].concat(check).concat(["src", "platform", "scripts", "config", "lib/roc-config", "tests/sync"]))?
+	roc = [".tools/roc/roc", "fmt"].concat(check)
+	Cmd.call!("fd", ["--type", "f", "--case-sensitive", "--no-require-git", "--glob", "*.roc", "-X"].concat(roc))?
 	Cmd.call!("zig", ["fmt"].concat(check).concat(["platform", "lib/roc-config"]))
 }
