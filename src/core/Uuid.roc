@@ -2,9 +2,6 @@ import events.UuidFormat
 import pf.Random
 
 Uuid := [].{
-	canonical : Str -> Try(Str, [InvalidUuid])
-	canonical = UuidFormat.canonical
-
 	is_canonical : Str -> Bool
 	is_canonical = UuidFormat.is_canonical
 

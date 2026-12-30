@@ -3,7 +3,6 @@ import AppRuntime
 import Migrations
 import Session
 import Storage
-import Uuid
 import server.Feed
 import server.Submit
 
@@ -81,7 +80,6 @@ Core := [].{
 	}
 
 	Submission : Submit.Submission
-	canonical_message_id = Uuid.canonical
 	Inbox : AppRuntime.Inbox
 	submit! = AppRuntime.submit!
 	pending_sessions! = |storage| storage.pending_sessions!().map_err(Storage.error_message)
