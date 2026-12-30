@@ -44,7 +44,11 @@
           '';
         };
         tools = with pkgs; [ zig just gnutar gzip coreutils util-linux.bin diffutils ];
-        server = {
+      in {
+        tools = pkgs.mkShell {
+          packages = tools ++ [ pkgs.curl ];
+        };
+        default = pkgs.mkShell {
           WASMTIME_INCLUDE = "${pkgs.wasmtime.dev}/include";
           WASMTIME_LIB = "${pkgs.wasmtime.lib}/lib";
           packages = tools ++ (with pkgs; [
@@ -54,14 +58,6 @@
             (curl.override { c-aresSupport = true; })
           ]);
         };
-      in {
-        tools = pkgs.mkShell {
-          packages = tools ++ [ pkgs.curl ];
-        };
-        default = pkgs.mkShell server;
-        sync-live = pkgs.mkShell (server // {
-          packages = server.packages ++ (with pkgs; [ iproute2 python3 zstd ]);
-        });
       };
   };
 }
