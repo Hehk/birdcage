@@ -178,6 +178,54 @@ fn checkTrap(maybe_trap: ?*c.wasm_trap_t) !void {
     return error.GuestTrapped;
 }
 
+test "Roc links a worker guest that requests a tool and resumes" {
+    const io = std.testing.io;
+    const cwd = std.Io.Dir.cwd();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    try tmp.dir.createDirPath(io, "platform/targets/wasm32");
+    try cwd.copyFile("platform/repl/worker/main.roc", tmp.dir, "platform/main.roc", io, .{});
+    try cwd.copyFile("platform/repl/worker/Tools.roc", tmp.dir, "platform/Tools.roc", io, .{});
+    try cwd.copyFile("build/repl/wasm-host.o", tmp.dir, "platform/targets/wasm32/host.wasm", io, .{});
+    try tmp.dir.writeFile(io, .{ .sub_path = "repl.roc", .data =
+        \\app [main!] { pf: platform "platform/main.roc" }
+        \\import pf.Tools
+        \\main! = |_| Tools.read!("probe.txt")
+    });
+
+    const roc = try cwd.realPathFileAlloc(io, ".tools/roc/roc", a);
+    const build = try std.process.run(a, io, .{
+        .argv = &.{ roc, "build", "--jobs=1", "--no-cache", "--opt=dev", "--target=wasm32", "--output=guest.wasm", "repl.roc" },
+        .cwd = .{ .dir = tmp.dir },
+    });
+    if (build.term != .exited or build.term.exited != 0) {
+        std.debug.print("Roc build failed:\n{s}{s}", .{ build.stderr, build.stdout });
+        return error.GuestBuildFailed;
+    }
+    const bundle = try tmp.dir.readFileAlloc(io, "guest.wasm", a, .limited(max_module_bytes));
+    const call = try Invocation.start(bundle, "birdcage_v1", "call_tool", 1_000_000);
+    defer call.deinit();
+    const request = switch (try call.poll()) {
+        .next => |bytes| bytes,
+        .done => return error.ExpectedToolRequest,
+    };
+    const req = try std.json.parseFromSliceLeaky(struct { v: u8, tool: []const u8, path: []const u8 }, a, request, .{});
+    try std.testing.expectEqual(@as(u8, 1), req.v);
+    try std.testing.expectEqualStrings("read", req.tool);
+    try std.testing.expectEqualStrings("probe.txt", req.path);
+    switch (try call.resumeWith("stub reply", true)) {
+        .done => |result| {
+            try std.testing.expect(result.ok);
+            try std.testing.expectEqualStrings("stub reply", result.bytes);
+        },
+        .next => return error.UnexpectedToolRequest,
+    }
+}
+
 test "in-process execution still rejects bad spans, infinite loops and WASI" {
     const prefix =
         \\(module

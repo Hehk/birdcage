@@ -255,7 +255,7 @@ compile_guest! = |roc, dir, deadline| {
 	}
 	path = Env.var!("PATH").map_err(|_| CompilerUnavailable("Missing PATH"))?
 	{ status, output } = Process.run!(
-		[roc, "build", "--jobs=1", "--no-cache", "--opt=dev", "--target=wasm32", "--output=guest.wasm", "repl.roc"],
+		[roc, "build", "--no-color", "--jobs=1", "--no-cache", "--opt=dev", "--target=wasm32", "--output=guest.wasm", "repl.roc"],
 		{
 			directory: dir,
 			env: [{ name: "HOME", value: dir }, { name: "TMPDIR", value: dir }, { name: "PATH", value: path }],
@@ -266,19 +266,39 @@ compile_guest! = |roc, dir, deadline| {
 			output_bytes: 4096,
 		},
 	).map_err(|e| CompilerUnavailable(Str.inspect(e)))?
-	match status {
-		0 => Ok({})
-		1 | 2 => {
-			detail = if output.is_empty() {
-				"Roc compilation failed"
-			} else {
-				Str.from_utf8_lossy(output)
-			}
-			Err(CompilationFailure(detail))
+	compiler_result(status, Str.from_utf8_lossy(output))
+}
+
+compiler_result = |status, detail| match status {
+	0 => Ok({})
+	1 | 2 => {
+		# The pinned CLI uses exit 1 for both source errors and link failures.
+		if detail.trim().ends_with("\n\nThe linker failed while building for target wasm32.\n\nError: LinkFailed") {
+			Err(CompilerUnavailable(detail))
+		} else {
+			Err(
+				CompilationFailure(
+					if detail.is_empty() {
+						"Roc compilation failed"
+					} else {
+						detail
+					},
+				),
+			)
 		}
-		124 => Err(CompilerUnavailable("Compilation timed out"))
-		_ => Err(CompilerUnavailable("Roc build exited ${status.to_str()}"))
 	}
+	124 => Err(CompilerUnavailable("Compilation timed out"))
+	_ => Err(CompilerUnavailable("Roc build exited ${status.to_str()}"))
+}
+
+expect {
+	detail = "wasm-ld: error: unknown file type: host.wasm\n── ✗ linker failed ──\n\nThe linker failed while building for target wasm32.\n\nError: LinkFailed\n\n"
+	compiler_result(1, detail) == Err(CompilerUnavailable(detail))
+}
+
+expect {
+	detail = "Nothing is named missing in this scope.\n\n    missing(\"Error: LinkFailed\")\n    ^^^^^^^\n\n1 error and 0 warnings found.\n"
+	compiler_result(1, detail) == Err(CompilationFailure(detail))
 }
 
 candidate_rows : List(Storage.Candidate) -> Str

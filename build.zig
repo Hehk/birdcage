@@ -74,7 +74,11 @@ fn addWasmTests(b: *std.Build, api: *std.Build.Module, libs: []const u8) void {
     tests.addLibraryPath(.{ .cwd_relative = libs });
     tests.addRPath(.{ .cwd_relative = libs });
     tests.linkSystemLibrary("wasmtime", .{ .use_pkg_config = .no });
-    step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = tests })).step);
+    const run = b.addRunArtifact(b.addTest(.{ .root_module = tests }));
+    for ([_][]const u8{ ".tools/roc/roc", "build/repl/wasm-host.o", "platform/repl/worker/main.roc", "platform/repl/worker/Tools.roc" }) |path| {
+        run.addFileInput(b.path(path));
+    }
+    step.dependOn(&run.step);
 }
 
 fn rocBindings(b: *std.Build, platform: std.Build.LazyPath, inputs: []const std.Build.LazyPath) std.Build.LazyPath {
