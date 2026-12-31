@@ -114,16 +114,14 @@ fn sample(io: std.Io, cache: *Cache, wasm: []const u8, dir: std.Io.Dir, fixture:
         if (has_interpreter) if (interpreting) {
             var buffer: [rt.max_recipe_bytes]u8 = undefined;
             const recipe = if (replay) input else fresh: {
-                const i = try cache.get(io, .cwd(), wasm);
-                const recipe = try i.recipe(&buffer, .worker, input);
+                const recipe = try cache.prepare(io, .cwd(), wasm, &buffer, .worker, input);
                 try dir.writeFile(io, .{ .sub_path = "recipe", .data = recipe });
                 s.prepare = start.since();
                 start = Stamp.now();
                 break :fresh recipe;
             };
             s.program_bytes = recipe.len;
-            const i = try cache.get(io, .cwd(), wasm);
-            break :blk try i.start(recipe, .worker, rt.interpreter_fuel);
+            break :blk try cache.start(io, .cwd(), wasm, recipe, .worker);
         };
         if (interpreting) return error.NoInterpreter;
         s.program_bytes = input.len;
@@ -194,8 +192,9 @@ pub fn main(init: std.process.Init) !void {
         if (std.mem.eql(u8, command, "boot")) {
             if (!has_interpreter) return error.NoInterpreter;
             const rss_before = try liveRss(io);
+            var buffer: [rt.max_recipe_bytes]u8 = undefined;
             const start = Stamp.now();
-            _ = try cache.get(io, .cwd(), wasm);
+            _ = try cache.prepare(io, .cwd(), wasm, &buffer, .worker, "Ok(\"\")");
             try std.json.Stringify.value(.{ .prep = start.since(), .peak_kib = peakRss(), .rss_before_kib = rss_before, .rss_after_kib = try liveRss(io) }, .{}, w);
         } else {
             var parts = std.mem.splitScalar(u8, command, ' ');

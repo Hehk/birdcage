@@ -103,8 +103,9 @@ class Bench:
             return command(['timeout', '--kill-after=2s', f'{remaining:.3f}s', 'prlimit', '--core=0', '--cpu=25',
                             '--as=1073741824', '--fsize=33554432', '--', *argv], case, env)
 
+        color = [] if archive else ['--no-color']
         phases = {'stage': {'wall': NOW() - start}, 'roc': limited([
-            self.tools / 'roc', 'build', '--jobs=1', '--no-cache', '--opt=dev', '--target=wasm32',
+            self.tools / 'roc', 'build', *color, '--jobs=1', '--no-cache', '--opt=dev', '--target=wasm32',
             f'--output={roc_out}', 'repl.roc'])}
         if archive:
             phases['link'] = limited(['zig', 'wasm-ld', '--threads=1', '--no-entry', '--export=run', '--export-memory',

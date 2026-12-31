@@ -69,13 +69,6 @@ pub const InterpreterCache = struct {
     lock: std.Io.Mutex = .init,
     loaded: ?struct { interpreter: Interpreter, stat: std.Io.File.Stat } = null,
 
-    // Single-caller profiling API. The borrowed interpreter is valid until the cache is updated.
-    pub fn get(self: *InterpreterCache, io: std.Io, dir: std.Io.Dir, path: []const u8) !Interpreter {
-        try self.lock.lock(io);
-        defer self.lock.unlock(io);
-        return self.loadDefault(io, dir, path, null);
-    }
-
     pub fn prepare(self: *InterpreterCache, io: std.Io, dir: std.Io.Dir, path: []const u8, out: *[max_recipe_bytes]u8, role: Role, source: []const u8) ![]const u8 {
         try self.lock.lock(io);
         defer self.lock.unlock(io);
