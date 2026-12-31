@@ -83,10 +83,9 @@ exit_status! = |result| match result {
 serve! : () => Try({}, Str)
 serve! = || {
 	Config.{ listen: address, token, openai_api_key, sessions_directory } = Config.load!()?
-	opened = Core.open_storage!(sessions_directory)?
+	storage = Core.open_storage!(sessions_directory)?
 	inbox : Core.Inbox
 	inbox = Mailbox.new!()
-	storage = Core.with_wake(opened, inbox)
 	(listener, finished) = match start!(storage, inbox, address, openai_api_key) {
 		Ok(started) => started
 		Err(detail) => {
@@ -97,7 +96,6 @@ serve! = || {
 	}
 	Stderr.line!("Listening on http://${address}")
 	result = listener.serve!(|request| respond!(storage, inbox, token, request))
-	# Close rejects new sends; priority wakes still run between accepted commands.
 	inbox.close!()
 	app_result = finished.receive!() ?? Err("Application stopped without reporting its status")
 	finished.close!()

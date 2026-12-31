@@ -35,37 +35,35 @@ AppRuntime := [].{
 	# One owner orders commands and replay. No model or tool runs on this fiber.
 	run! : Inbox, Storage, Str, Replay => Try({}, Str)
 	run! = |inbox, storage, key, initial| {
-		var $sync = initial.sync
-		var $state = drain!(inbox, storage, key, App.caught_up(initial.state))
+		var $current = initial
 		while True {
-			match inbox.next!() {
-				Wake => match replay!(storage, { sync: $sync, state: $state }) {
-					Ok({ sync, state }) => {
-						$sync = sync
-						$state = drain!(inbox, storage, key, App.caught_up(state))
-					}
-					Err(detail) => {
-						stop!(inbox)
-						return Err(detail)
-					}
-				}
-				Message(Action(action)) => {
-					$state = drain!(inbox, storage, key, App.update($state, action))
-				}
-				Message(Submit(submission, reply)) => {
-					result = storage.record_submission!(App.router_session_id, submission)
-					acknowledge!(submission, reply, result)
-					match result {
-						Ok(Duplicate(to)) => {
-							$state = drain!(inbox, storage, key, ($state, App.retry_submission($state, to)))
+			(ready, loads) = App.caught_up($current.state)
+			state = if loads.is_empty() {
+				match inbox.receive!() {
+					Ok(Action(action)) => drain!(inbox, storage, key, App.update(ready, action))
+					Ok(Submit(submission, reply)) => {
+						result = storage.record_submission!(App.router_session_id, submission)
+						acknowledge!(submission, reply, result)
+						match result {
+							Ok(Duplicate(to)) => drain!(inbox, storage, key, (ready, App.retry_submission(ready, to)))
+							_ => ready
 						}
-						_ => {}
 					}
+					Ok(Delete(id, reply)) => {
+						_ = reply.send!(storage.delete_session!(id))
+						ready
+					}
+					Err(Closed) => return Ok({})
 				}
-				Message(Delete(id, reply)) => {
-					_ = reply.send!(storage.delete_session!(id))
+			} else {
+				drain!(inbox, storage, key, (ready, loads))
+			}
+			$current = match replay!(storage, { sync: $current.sync, state }) {
+				Ok(next) => next
+				Err(detail) => {
+					stop!(inbox)
+					return Err(detail)
 				}
-				Closed => return Ok({})
 			}
 		}
 	}
@@ -97,11 +95,11 @@ stop! = |inbox| {
 	# Accepted requests can already be waiting on their own receipt mailbox.
 	inbox.close!()
 	while True {
-		match inbox.next!() {
-			Message(Submit(_, Some(reply))) => reply.close!()
-			Message(Delete(_, reply)) => reply.close!()
-			Message(Action(SendRequested(_, _, _, reply))) => reply.close!()
-			Closed => return {}
+		match inbox.receive!() {
+			Ok(Submit(_, Some(reply))) => reply.close!()
+			Ok(Delete(_, reply)) => reply.close!()
+			Ok(Action(SendRequested(_, _, _, reply))) => reply.close!()
+			Err(Closed) => return {}
 			_ => {}
 		}
 	}
