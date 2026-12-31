@@ -102,6 +102,7 @@ fn handle(id: u64, stream: net.Stream, cb: Callback) !void {
         .headers = owned_headers,
     });
     defer reply.decref(&h.host);
+    if (!listeners.contains(id)) return;
     if (reply.status < 200 or reply.status > 999) {
         return r.respond("Invalid response status", .{
             .status = .internal_server_error,
