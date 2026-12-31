@@ -4,9 +4,47 @@ import pf.Cmd
 import pf.Path
 import pf.Stdout
 
-main! = |_args| {
+main! = |args| {
 	Path.create_all!("build")?
 	common = [Path.utf8("scripts/build.roc"), ".tools/roc/roc", ".tools/roc/pins"]
+	match args {
+		[] => server!(common)
+		[arg] if arg == "config" => config_host!(common)
+		_ => Err(Usage("build.roc [config]"))
+	}
+}
+
+config_host! = |common| {
+	source = "lib/roc-config"
+	target = "${source}/targets/x64musl"
+	host = "${target}/host.o"
+	modules = Path.list!(Path.utf8(source))?.keep_if(|path| path.display().ends_with(".roc"))
+	inputs = common.concat(modules).concat([".tools/roc/ZigGlue.roc", Path.utf8("${source}/host.zig")])
+	if !stale!(Path.utf8(host), inputs)? {
+		return Ok({})
+	}
+
+	Path.create_all!(Path.utf8(target))?
+	Cmd.call!(".tools/roc/roc", ["glue", ".tools/roc/ZigGlue.roc", "build/config-glue", "${source}/main.roc"])?
+	Cmd.call!(
+		"zig",
+		[
+			"build-obj",
+			"-target",
+			"x86_64-linux-musl",
+			"-O",
+			"ReleaseSmall",
+			"-fcompiler-rt",
+			"--dep",
+			"abi",
+			"-Mroot=${source}/host.zig",
+			"-Mabi=build/config-glue/roc_platform_abi.zig",
+			"-femit-bin=${host}",
+		],
+	)
+}
+
+server! = |common| {
 	webserver_platform = sources!("platform/webserver")?
 
 	if stale!("build/roc_platform_abi.zig", common.concat(webserver_platform).append(".tools/roc/ZigGlue.roc"))? {

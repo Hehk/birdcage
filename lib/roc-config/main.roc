@@ -6,10 +6,8 @@ platform "roc-config"
 	packages {}
 	provides { "roc_main": render }
 	targets: {
-		x64glibc: {
-			inputs: [app],
-			output: Archive,
-		},
+		inputs_dir: "targets/",
+		x64musl: { inputs: ["host.o", app] },
 	}
 
 import Config

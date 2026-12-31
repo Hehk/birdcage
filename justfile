@@ -5,8 +5,8 @@ setup:
 
 [positional-arguments]
 config *args: setup
-    @ROC=.tools/roc/roc .tools/roc/roc lib/roc-config/build.roc config/main.roc build/roc-config
-    @build/roc-config "$@"
+    @.tools/roc/roc scripts/build.roc config
+    @.tools/roc/roc --opt=interpreter config/main.roc "$@"
 
 build: setup
     @.tools/roc/roc scripts/build.roc
@@ -31,4 +31,4 @@ lint: setup
     @.tools/roc/roc scripts/lint.roc
 
 clean:
-    @rm -rf build
+    @rm -rf build lib/roc-config/targets

@@ -2,12 +2,13 @@ const std = @import("std");
 const abi = @import("abi");
 const print = std.debug.print;
 const eql = std.mem.eql;
-const allocator = std.heap.c_allocator;
+const allocator = std.heap.page_allocator;
 
-export fn main(argc: c_int, argv: [*][*:0]u8) c_int {
+pub fn main(init: std.process.Init.Minimal) u8 {
+    const argv = init.args.vector;
     var check = false;
     var deny_warnings = false;
-    for (argv[1..@intCast(argc)]) |arg| {
+    for (argv[1..]) |arg| {
         if (eql(u8, std.mem.span(arg), "--check")) {
             check = true;
         } else if (eql(u8, std.mem.span(arg), "--deny-warnings")) {
