@@ -21,8 +21,8 @@ dev: build
 migration +args: setup
     @.tools/roc/roc scripts/migration.roc "$@"
 
-test: build
-    @.tools/roc/roc scripts/test.roc
+test: setup
+    @zig build test --prefix build --cache-dir build/zig-cache
 
 fmt: setup
     @.tools/roc/roc scripts/fmt.roc

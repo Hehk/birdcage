@@ -18,7 +18,8 @@ pub fn build(b: *std.Build) void {
     const bridge = wasmBridge(b);
     install.dependOn(&b.addInstallFileWithDir(bridge, .prefix, "repl/wasm-host.o").step);
 
-    addWasmTests(b, wasm_api, wasm_lib);
+    const wasm_tests = addWasmTests(b, wasm_api, wasm_lib);
+    addTests(b, install, wasm_tests);
 }
 
 fn nativeHost(b: *std.Build, pkg_config: []const u8, wasm_api: *std.Build.Module) *std.Build.Step.Compile {
@@ -71,7 +72,32 @@ fn wasmtimeApi(b: *std.Build) *std.Build.Module {
     return api.createModule();
 }
 
-fn addWasmTests(b: *std.Build, api: *std.Build.Module, libs: []const u8) void {
+fn addTests(b: *std.Build, install: *std.Build.Step, wasm_tests: *std.Build.Step) void {
+    const step = b.step("test", "Run the Birdcage test suite");
+    step.dependOn(wasm_tests);
+
+    for ([_][]const u8{
+        "config/main.roc",
+        "scripts/sqlc_gen_roc.roc",
+        "src/core/main.roc",
+        "src/webserver/main.roc",
+        "src/repl-protocol/ToolRequest.roc",
+    }) |root| {
+        const run = rocCommand(b, "test");
+        run.setName(b.fmt("roc test {s}", .{root}));
+        run.addFileArg(b.path(root));
+        run.step.dependOn(install);
+        step.dependOn(&run.step);
+    }
+
+    const scheduler = b.addSystemCommand(&.{ "timeout", "60", b.graph.zig_exe, "test", "-lc" });
+    scheduler.setName("test scheduler");
+    scheduler.setCwd(b.path("."));
+    scheduler.addFileArg(b.path("platform/webserver/scheduler_test.zig"));
+    step.dependOn(&scheduler.step);
+}
+
+fn addWasmTests(b: *std.Build, api: *std.Build.Module, libs: []const u8) *std.Build.Step {
     const step = b.step("test-wasm", "Test the Wasm runtime");
     const tests = b.createModule(.{
         .root_source_file = b.path("platform/webserver/wasm_runtime.zig"),
@@ -83,6 +109,7 @@ fn addWasmTests(b: *std.Build, api: *std.Build.Module, libs: []const u8) void {
     tests.addRPath(.{ .cwd_relative = libs });
     tests.linkSystemLibrary("wasmtime", .{ .use_pkg_config = .no });
     step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = tests })).step);
+    return step;
 }
 
 fn rocServerArchive(b: *std.Build) std.Build.LazyPath {
