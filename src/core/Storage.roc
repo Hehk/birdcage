@@ -1,16 +1,20 @@
 import pf.Sqlite
 import Conversation
+import MessageDelivery
+import StoredEvent
 import Database
 import Queries
 import Migrations
 import MigrationRegistry
-import SessionEvent
+import events.SessionEvent
+import events.Sync
+import http.Feed
 
 Storage := { db : Sqlite.Connection, directory : Str }.{
 	sessions_directory : Storage -> Str
 	sessions_directory = |Storage.{ directory, .. }| directory
 
-	Error : [DatabaseFailed(Sqlite.Failure), InvalidConnection, InvalidStatement, NotFound, InputUnavailable, UnexpectedRow, DecodeFailed(Str), UnknownEvent(Str), TurnNotFound(I64), MigrationFailed(Str)]
+	Error : [DatabaseFailed(Sqlite.Failure), InvalidConnection, InvalidStatement, NotFound, EmptyInstruction, InputUnavailable, UnexpectedRow, DecodeFailed(Str), UnknownEvent(Str), TurnNotFound(I64), MigrationFailed(Str)]
 	Option(a) : Queries.Option(a)
 	SessionInfo : { id : Str, kind : Str, title : Option(Str), auto_title : Str, created_at : Str, updated_at : Str, deleted_at : Option(Str), summary : Str }
 	SessionCursor : { activity : I64, id : Str }
@@ -30,9 +34,22 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 		}
 	}
 
-	EventRow : { event_id : I64, created_at : Str, version : I64, data : Str }
-	replay_page! : Storage, I64, I64 => Try(List(EventRow), Error)
-	replay_page! = |Storage.{ db, .. }, after_id, page_size| Database.many!(db, Queries.replay_page({ after_id, page_size }))
+	replay_page! : Storage, I64, U8 => Try(Feed.EventPage, Error)
+	replay_page! = |Storage.{ db, .. }, after_id, limit| {
+		rows = Database.many!(db, Queries.replay_page({ after_id, page_size: Feed.fetch_size(limit) }))?
+		Ok(Feed.event_page(rows, limit))
+	}
+
+	replay_batch! : Storage, I64 => Try(Sync.Batch, Str)
+	replay_batch! = |storage, after| {
+		{ items, has_more } = storage.replay_page!(after, 100).map_err(error_message)?
+		var $events = []
+		for { event_id, event_key, created_at, version, data } in items {
+			event = StoredEvent.decode(event_id, version, data).map_err(error_message)?
+			$events = $events.append({ event_id, event_key: Some(event_key), created_at: Some(created_at), version, event })
+		}
+		Ok({ events: $events, has_more })
+	}
 
 	rebuild! : Storage => Try({}, Error)
 	rebuild! = |Storage.{ db, .. }| transaction!(
@@ -51,8 +68,8 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 			while $more {
 				page = Database.many!(db, Queries.replay_page({ after_id: $after_id, page_size: 256 }))?
 				$more = !page.is_empty()
-				for { event_id, created_at, version, data } in page {
-					apply_event!(db, event_id, created_at, decode_event(event_id, version, data)?)?
+				for { event_id, created_at, version, data, .. } in page {
+					apply_event!(db, event_id, created_at, StoredEvent.decode(event_id, version, data)?)?
 					$after_id = event_id
 				}
 			}
@@ -74,19 +91,27 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 	record! = |Storage.{ db, .. }, event| transaction!(db, || append!(db, event))
 
 	record_pair! : Storage, SessionEvent.Event, (I64 -> SessionEvent.Event) => Try(I64, Error)
-	record_pair! = |Storage.{ db, .. }, first, second| transaction!(
+	record_pair! = |Storage.{ db, .. }, first, second| transaction!(db, || append_pair!(db, first, second))
+
+	record_submission! : Storage, Str, MessageDelivery.Request => Try(MessageDelivery.RecordResult, Error)
+	record_submission! = |Storage.{ db, .. }, router, submission| transaction!(
 		db,
 		|| {
-			id = append!(db, first)?
-			append!(db, second(id))
+			previous = match submission.client_message_id {
+				Some(id) => Database.optional!(db, Queries.event_by_key({ event_key: id }))?
+				None => None
+			}
+			match MessageDelivery.plan(router, submission, previous)? {
+				Routed(session, event) => append!(db, event).map_ok(|_| Recorded(session))
+				Direct(session, event, instruction) => append_pair!(db, event, instruction).map_ok(|_| Recorded(session))
+				Duplicate(session) => Ok(Duplicate(session))
+				Conflict => Ok(Conflict)
+			}
 		},
 	)
 
 	turn_input! : Storage, Str, I64 => Try(I64, Error)
 	turn_input! = |Storage.{ db, .. }, session, turn| Database.one!(db, Queries.turn_state({ session, turn })).map_ok(|row| row.input_id)
-
-	pending_sessions! : Storage => Try(List(Str), Error)
-	pending_sessions! = |Storage.{ db, .. }| Database.many!(db, Queries.pending_sessions()).map_ok(|rows| rows.map(|row| row.id))
 
 	SessionMessage : { id : I64, item : Conversation.Event }
 
@@ -115,7 +140,8 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 		},
 	)
 
-	append_events! : Storage, Str, I64, List(SessionEvent.Change) => Try([Appended(List({ id : I64, event : SessionEvent.Event })), AlreadyClosed], Error)
+	TurnChange : [Reply(Conversation.Reply), Result(I64, Str), Succeeded, Failed(Str)]
+	append_events! : Storage, Str, I64, List(TurnChange) => Try([Appended(List({ id : I64, event : SessionEvent.Event })), AlreadyClosed], Error)
 	append_events! = |Storage.{ db, .. }, session, turn, changes| transaction!(
 		db,
 		|| {
@@ -126,7 +152,7 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 			var $parent = state.tail_id
 			var $appended = []
 			for change in changes {
-				event = SessionEvent.turn_event(session, turn, state.input_id, $parent, change)
+				event = turn_event(session, turn, state.input_id, $parent, change)
 				$parent = append!(db, event)?
 				$appended = $appended.append({ id: $parent, event })
 			}
@@ -239,6 +265,7 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 	error_message : Error -> Str
 	error_message = |error| match error {
 		NotFound => "Session not found"
+		EmptyInstruction => "Expected a nonempty instruction"
 		InputUnavailable => "No pending input"
 		UnexpectedRow => "Unexpected SQLite row"
 		DecodeFailed(name) => "Unexpected SQLite row for ${name}"
@@ -251,12 +278,30 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 	}
 }
 
+turn_event : Str, I64, I64, I64, Storage.TurnChange -> SessionEvent.Event
+turn_event = |session_id, turn_id, input_id, parent_id, change| match change {
+	Reply(Assistant(content, phase)) => AssistantMessage({ session_id, turn_id, parent_id, content, phase })
+	Reply(Reasoning(content)) => ReasoningReceived({ session_id, turn_id, parent_id, content })
+	Reply(ToolCall({ call_id, tool })) => ToolCalled({ session_id, turn_id, parent_id, call_id, tool })
+	Result(call_event_id, output) => ToolReturned({ session_id, turn_id, parent_id, call_event_id, output })
+	Succeeded => TurnSucceeded({ session_id, turn_id, parent_id, input_id })
+	Failed(detail) => TurnFailed({ session_id, turn_id, parent_id, input_id, detail })
+}
+
+append_pair! = |db, first, second| {
+	id = append!(db, first)?
+	append!(db, second(id))
+}
+
 append! : Sqlite.Connection, SessionEvent.Event => Try(I64, Storage.Error)
 append! = |db, event| {
-	match event {
-		InstructionReceived({ session_id, .. }) => {
-			_ = Database.one!(db, Queries.require_live_worker({ id: session_id }))?
+	match StoredEvent.worker_for(event)? {
+		Some(id) => {
+			_ = Database.one!(db, Queries.require_live_worker({ id: id }))?
 		}
+		None => {}
+	}
+	match event {
 		SessionCreated({ session_id, .. }) => {
 			if Database.optional!(db, Queries.session_info({ id: session_id }))? != None {
 				return Err(NotFound)
@@ -264,7 +309,13 @@ append! = |db, event| {
 		}
 		_ => {}
 	}
-	{ event_id, created_at } = Database.one!(db, Queries.append_event({ version: SessionEvent.version, data: SessionEvent.encode(event) }))?
+	version = SessionEvent.version
+	data = SessionEvent.encode(event)
+	query = match StoredEvent.supplied_key(event) {
+		Some(event_key) => Queries.append_keyed_event({ event_key, version, data })
+		None => Queries.append_event({ version, data })
+	}
+	{ event_id, created_at } = Database.one!(db, query)?
 	apply_event!(db, event_id, created_at, event)?
 	Ok(event_id)
 }
@@ -281,9 +332,9 @@ apply_event! = |db, event_id, stamp, event| match event {
 	InitialMetadata({ session_id, title, summary }) => Database.one!(db, Queries.save_initial_metadata({ id: session_id, title, summary, stamp })).map_ok(|_| {})
 	SessionRenamed({ session_id, title }) => Database.one!(db, Queries.rename_session({ id: session_id, title, stamp })).map_ok(|_| {})
 	SessionDeleted({ session_id }) => Database.one!(db, Queries.delete_session({ id: session_id, stamp })).map_ok(|_| {})
-	UserReceived({ session_id, content }) => receive!(db, session_id, event_id, "user", content, None)
-	ReportReceived(report) => receive!(db, report.session_id, event_id, "worker", SessionEvent.report_text(report), None)
-	InstructionReceived({ session_id, content, source }) => receive!(db, session_id, event_id, "user", content, Some(source))
+	UserReceived({ session_id, content, .. }) => receive!(db, session_id, event_id, "user", content, None)
+	ReportReceived(report) => receive!(db, report.session_id, event_id, "worker", Conversation.report_text(report), None)
+	InstructionReceived({ session_id, content, source, .. }) => receive!(db, session_id, event_id, "user", content, Some(source))
 	DirectSubmitted({ session_id, content, .. }) => save!(db, message_row(event_id, session_id, "user", content))
 	TurnStarted({ session_id, input_id }) => {
 		Database.execute!(db, Queries.record_activity({ event_id, session: session_id }))?
@@ -366,16 +417,6 @@ conversation_item = |{ event_id, kind, message_role, phase, content, call_id, ca
 	("turn_failed", _, _, _) => Ok(Finished(Err(content)))
 	_ => Err(DecodeFailed("session message ${event_id.to_str()}"))
 }
-
-decode_event : I64, I64, Str -> Try(SessionEvent.Event, [DecodeFailed(Str), UnknownEvent(Str)])
-decode_event = |id, stored_version, data| SessionEvent.decode(stored_version, data).map_err(
-	|error| match error {
-		Malformed => DecodeFailed("event ${id.to_str()} payload")
-		UnsupportedVersion(version) => UnknownEvent("event ${id.to_str()} version ${version.to_str()}")
-	},
-)
-
-expect decode_event(262, 2, "not JSON") == Err(UnknownEvent("event 262 version 2"))
 
 initialize! : Sqlite.Connection, Migrations.Target => Try({}, Storage.Error)
 initialize! = |db, target| {

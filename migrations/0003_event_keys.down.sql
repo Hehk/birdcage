@@ -1,0 +1,1 @@
+-- irreversible: Reverting would discard assigned event keys.

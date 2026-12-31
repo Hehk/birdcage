@@ -1,6 +1,7 @@
 import pf.Env
 import pf.File
 import pf.Process
+import pf.Random
 import pf.Sandbox
 import pf.Wasm
 import "../../platform/repl/router/main.roc" as router_main : Str
@@ -10,7 +11,7 @@ import "../../platform/repl/worker/Tools.roc" as worker_tools : Str
 import wire.ToolRequest
 import AgentSession
 import Storage
-import Uuid
+import uuid.Uuid
 
 Repl := { agent : [Worker, Router], workspace : Str, storage : Storage, send : (AgentSession.Send => Try(Str, Str)) }.{
 	Outcome : Try(Str, Str)
@@ -80,7 +81,11 @@ Repl := { agent : [Worker, Router], workspace : Str, storage : Storage, send : (
 				Router => Err("Only workers can send summaries")
 			}
 			CreateSession(text) => match agent {
-				Router => send!(Create({ to: Uuid.v4!().map_err(|RandomFailure(detail)| detail)?, content: text }))
+				Router => {
+					bytes = Random.bytes!(16).map_err(|RandomFailure(detail)| detail)?
+					to = Uuid.format_v4(bytes).map_err(|InvalidEntropySize| "Expected 16 random bytes for a UUID")?
+					send!(Create({ to, content: text }))
+				}
 				Worker => Err("Missing router source message")
 			}
 			SendToSession(id, text) => match agent {

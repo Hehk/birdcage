@@ -27,7 +27,7 @@ main! = |_args| {
 		Path.write_utf8!("src/core/Queries.roc", formatted)?
 	}
 
-	inputs = common.concat(webserver_platform).concat(sources!("platform/repl")?).concat(sources!("src")?).concat(sources!("migrations")?)
+	inputs = common.concat(webserver_platform).concat(sources!("platform/repl")?).concat(sources!("src")?).concat(sources!("lib/uuid")?).concat(sources!("migrations")?)
 	if stale!("build/libserver.a", inputs)? {
 		Stdout.line!("Compiling webserver")?
 		Cmd.call!(".tools/roc/roc", ["build", "--opt=dev", "--target=x64glibc", "--output=build/libserver.next.a", "src/webserver/main.roc"])?

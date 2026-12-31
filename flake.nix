@@ -43,7 +43,7 @@
             ln -s "$dir/smolvm" $out/bin/smolvm
           '';
         };
-        tools = with pkgs; [ zig just gnutar gzip coreutils util-linux.bin diffutils ];
+        tools = with pkgs; [ zig just fd gnutar gzip coreutils util-linux.bin diffutils ];
       in {
         tools = pkgs.mkShell {
           packages = tools ++ [ pkgs.curl ];

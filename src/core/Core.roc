@@ -1,8 +1,10 @@
 import App
 import AppRuntime
+import MessageDelivery
 import Migrations
 import Session
 import Storage
+import http.Feed
 
 Core := [].{
 	open_storage! : Str => Try(Storage, Str)
@@ -41,9 +43,9 @@ Core := [].{
 		closed.map_err(Storage.error_message)
 	}
 
-	EventPage : { items : List(Storage.EventRow), has_more : Bool }
+	EventPage : Feed.EventPage
 	list_events! : Storage, I64, U8 => Try(EventPage, Str)
-	list_events! = |storage, after, limit| storage.replay_page!(after, limit.to_i64() + 1).map_err(Storage.error_message).map_ok(|rows| event_page(rows, limit.to_u64()))
+	list_events! = |storage, after, limit| storage.replay_page!(after, limit).map_err(Storage.error_message)
 
 	Option(a) : Storage.Option(a)
 	SessionInfo : Storage.SessionInfo
@@ -74,26 +76,14 @@ Core := [].{
 		result.map_err(session_error)
 	}
 
-	Submission : App.Submission
+	Submission : MessageDelivery.Request
+	SubmissionResult : AppRuntime.SubmissionResult
 	Inbox : AppRuntime.Inbox
 	submit! = AppRuntime.submit!
-	pending_sessions! = |storage| storage.pending_sessions!().map_err(Storage.error_message)
+
+	boot! = AppRuntime.boot!
+	close_storage! = Storage.close!
 	run! = AppRuntime.run!
-}
-
-event_page : List(Storage.EventRow), U64 -> Core.EventPage
-event_page = |rows, limit| if rows.len() > limit {
-	{ items: rows.sublist({ start: 0, len: limit }), has_more: True }
-} else {
-	{ items: rows, has_more: False }
-}
-
-expect {
-	rows = [2, 8, 21].map(|event_id| { event_id, created_at: "now", version: 1, data: "{}" })
-	page = event_page(rows, 2)
-	page.items.map(|row| row.event_id) == [2, 8] and page.has_more and
-		event_page(rows, 3) == { items: rows, has_more: False } and
-			event_page([], 2) == { items: [], has_more: False }
 }
 
 session_error : Storage.Error -> Core.SessionError

@@ -1,7 +1,8 @@
-app [main!] { core: "../core/main.roc", pf: platform "../../platform/webserver/main.roc" }
+app [main!] { core: "../core/main.roc", http: "../sync-http/main.roc", pf: platform "../../platform/webserver/main.roc", uuid: "../../lib/uuid/main.roc" }
 
 import Config
 import Events
+import Messages
 import Sessions
 import pf.Headers
 import pf.HttpServer
@@ -9,21 +10,6 @@ import pf.Mailbox
 import pf.Stderr
 import pf.Task
 import core.Core
-
-decode_message : Str -> Try(Core.Submission, [InvalidMessage])
-decode_message = |body| {
-	parsed : Try({ message : Str, session_id ?: Str }, _)
-	parsed = Json.parse(body)
-	request = parsed.map_err(|_| InvalidMessage)?
-	match request.?session_id {
-		Ok(id) => Ok(Direct({ to: id, content: request.message }))
-		Err(_) => Ok(Route(request.message))
-	}
-}
-
-expect decode_message("{\"message\":\"hello\"}") == Ok(Route("hello"))
-expect decode_message("{\"message\":\"hello\",\"session_id\":\"abc\"}") == Ok(Direct({ to: "abc", content: "hello" }))
-expect decode_message("{\"message\":\"hello\",\"session_id\":42}") == Err(InvalidMessage)
 
 authenticate : Str, Headers -> Try({}, HttpServer.Response)
 authenticate = |token, headers| match headers.get_all("authorization") {
@@ -60,21 +46,10 @@ respond! = |storage, inbox, token, request| {
 			_ => method_not_allowed
 		}
 		["message"] => match request.method {
-			Post => message_response!(inbox, request)
+			Post => Messages.submit!(inbox, request)
 			_ => method_not_allowed
 		}
 		_ => HttpServer.plain(404, "Not found")
-	}
-}
-
-message_response! = |inbox, request| {
-	submission = match decode_message(request.body) {
-		Ok(value) => value
-		Err(InvalidMessage) => return HttpServer.plain(400, "Expected a JSON object with a message string and optional session_id string")
-	}
-	match Core.submit!(inbox, submission) {
-		Ok({}) => HttpServer.text("")
-		Err(Closed) => HttpServer.plain(503, "Application stopped")
 	}
 }
 
@@ -109,20 +84,44 @@ serve! : () => Try({}, Str)
 serve! = || {
 	Config.{ listen: address, token, openai_api_key, sessions_directory } = Config.load!()?
 	storage = Core.open_storage!(sessions_directory)?
-	pending = Core.pending_sessions!(storage)?
-	listener = HttpServer.bind!(address).map_err(|error| "Web server: ${Str.inspect(error)}")?
 	inbox : Core.Inbox
 	inbox = Mailbox.new!()
-	match Task.run!(|| Core.run!(inbox, storage, openai_api_key, pending)) {
-		Ok({}) => {}
-		Err(error) => {
-			listener.close!()
+	(listener, finished) = match start!(storage, inbox, address, openai_api_key) {
+		Ok(started) => started
+		Err(detail) => {
 			inbox.close!()
-			return Err("Could not start application: ${Str.inspect(error)}")
+			_ = Core.close_storage!(storage)
+			return Err(detail)
 		}
 	}
 	Stderr.line!("Listening on http://${address}")
 	result = listener.serve!(|request| respond!(storage, inbox, token, request))
 	inbox.close!()
+	app_result = finished.receive!() ?? Err("Application stopped without reporting its status")
+	finished.close!()
+	app_result.map_err(|detail| "Application stopped: ${detail}")?
 	result.map_err(|error| "HTTP server: ${Str.inspect(error)}")
+}
+
+start! = |storage, inbox, address, key| {
+	initial = Core.boot!(storage).map_err(|detail| "Could not replay application history: ${detail}")?
+	listener = HttpServer.bind!(address).map_err(|error| "Web server: ${Str.inspect(error)}")?
+	finished = Mailbox.new!()
+	match Task.run!(
+		|| {
+			result = Core.run!(inbox, storage, key, initial)
+			_ = finished.send!(result)
+			if !result.is_ok() {
+				listener.close!()
+			}
+			{}
+		},
+	) {
+		Ok({}) => Ok((listener, finished))
+		Err(error) => {
+			listener.close!()
+			finished.close!()
+			Err("Could not start application: ${Str.inspect(error)}")
+		}
+	}
 }

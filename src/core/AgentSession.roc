@@ -1,7 +1,7 @@
 import Conversation
 
 AgentSession := [].{
-	Request : { turn : I64, sequence : U64 }
+	Request : { turn : I64, activation : U64, sequence : U64 }
 	State : { request : Request, conversation : Conversation, phase : Phase }
 	Phase : [AwaitingModel, RunningTool(Conversation.PendingCall), Committing(Write)]
 	Send : [Create({ to : Str, content : Str }), To({ to : Str, content : Str }), Summary(Str)]
@@ -19,8 +19,8 @@ AgentSession := [].{
 	round_limit : U64
 	round_limit = 64
 
-	init : I64, Conversation -> (State, Cmd)
-	init = |id, conversation| resume({ turn: id, sequence: 0 }, conversation)
+	init : I64, U64, Conversation -> (State, Cmd)
+	init = |turn, activation, conversation| resume({ turn, activation, sequence: 0 }, conversation)
 
 	can_send : State, Request -> Bool
 	can_send = |state, request| match state.phase {
@@ -65,7 +65,7 @@ committed = |state, events| match state.conversation.apply(events) {
 # Recovery and successful writes pick the next job from the same committed history.
 resume : AgentSession.Request, Conversation -> (AgentSession.State, AgentSession.Cmd)
 resume = |request, conversation| {
-	next = { turn: request.turn, sequence: request.sequence + 1 }
+	next = { ..request, sequence: request.sequence + 1 }
 	match conversation.calls {
 		[call, ..] => ({ request: next, conversation, phase: RunningTool(call) }, Launch(Tool(call)))
 		[] if conversation.round >= AgentSession.round_limit => commit({ request, conversation }, Fail("Agent turn round limit reached"))
@@ -78,7 +78,7 @@ commit = |{ request, conversation, .. }, write| ({ request, conversation, phase:
 expect {
 	call = { call_id: "a", tool: Repl({ source: "1" }) }
 	opening = { role: User, content: "start" }
-	(ready, _) = AgentSession.init(8, Conversation.init([opening]))
+	(ready, _) = AgentSession.init(8, 1, Conversation.init([opening]))
 	message = { role: User, content: "stop" }
 	(interrupted, immediate) = AgentSession.update(ready, Received(message))
 	(retry, work) = AgentSession.update(interrupted, ModelReplied(ready.request, Ok([ToolCall(call)])))
@@ -89,7 +89,7 @@ expect {
 	correction = { role: User, content: "only the parser" }
 	summary = { role: Worker, content: "finished" }
 	initial = Conversation.init([])
-	(ready, _) = AgentSession.init(8, initial)
+	(ready, _) = AgentSession.init(8, 1, initial)
 	(one, _) = AgentSession.update(ready, Received(correction))
 	(two, _) = AgentSession.update(one, Received(summary))
 	(live, job) = AgentSession.update(two, ModelReplied(ready.request, Ok([Assistant("stale", Unspecified)])))
@@ -104,7 +104,7 @@ expect {
 	second = { call: b, event_id: 11 }
 	replies : Conversation.Block
 	replies = [Assistant("Checking", Commentary), ToolCall(a), ToolCall(b)]
-	(initial, _) = AgentSession.init(8, Conversation.init([]))
+	(initial, _) = AgentSession.init(8, 1, Conversation.init([]))
 	(proposed, writes) = AgentSession.update(initial, ModelReplied(initial.request, Ok(replies)))
 	(calling_a, run_a) = AgentSession.update(proposed, Committed(BlockAccepted([10, 11])))
 	message = { role: User, content: "stop" }
@@ -116,21 +116,32 @@ expect {
 	match Conversation.init([]).apply(log) {
 		Err(_) => False
 		Ok(history) => {
-			(resumed, restart) = AgentSession.init(8, history)
+			(resumed, restart) = AgentSession.init(8, 2, history)
 			(saved, save_b) = AgentSession.update(resumed, ToolCompleted(resumed.request, Ok("two")))
 			(completed, work) = AgentSession.update(saved, Committed(ResultSaved))
 			history_items = [Assistant("Checking", Commentary), Call(a), Call(b), ToolResult({ call_id: "a", output: "one" }), ToolResult({ call_id: "b", output: "two" }), Message(message)]
-			accepted = proposed.conversation == initial.conversation and writes == Commit(Accept(replies))
-			ordered = run_a == Launch(Tool(first)) and effects == Keep and save_a == Commit(Save(first, "one")) and saving.conversation == interrupted.conversation and run_b == Launch(Tool(second)) and calling_b.request != calling_a.request
-			recovered = resumed.conversation == calling_b.conversation and restart == Launch(Tool(second)) and save_b == Commit(Save(second, "two"))
-			accepted and ordered and recovered and completed.conversation.history == history_items and work == Launch(Model(completed.conversation))
+			[
+				proposed.conversation == initial.conversation,
+				writes == Commit(Accept(replies)),
+				run_a == Launch(Tool(first)),
+				effects == Keep,
+				save_a == Commit(Save(first, "one")),
+				saving.conversation == interrupted.conversation,
+				run_b == Launch(Tool(second)),
+				calling_b.request != calling_a.request,
+				resumed.conversation == calling_b.conversation,
+				restart == Launch(Tool(second)),
+				save_b == Commit(Save(second, "two")),
+				completed.conversation.history == history_items,
+				work == Launch(Model(completed.conversation)),
+			].all(|check| check)
 		}
 	}
 }
 
 expect {
 	call = ToolCall({ call_id: "a", tool: Repl({ source: "1" }) })
-	(ready, _) = AgentSession.init(8, Conversation.init([]))
+	(ready, _) = AgentSession.init(8, 1, Conversation.init([]))
 	blank = ToolCall({ call_id: " ", tool: Repl({ source: "1" }) })
 	invalid = |items| {
 		(_, command) = AgentSession.update(ready, ModelReplied(ready.request, Ok(items)))
@@ -141,7 +152,7 @@ expect {
 
 expect {
 	call = { call_id: "a", tool: Repl({ source: "1" }) }
-	(ready, _) = AgentSession.init(8, Conversation.init([]))
+	(ready, _) = AgentSession.init(8, 1, Conversation.init([]))
 	reply = ModelReplied(ready.request, Ok([ToolCall(call)]))
 	(proposed, _) = AgentSession.update(ready, reply)
 	(duplicate, writes) = AgentSession.update(proposed, reply)
@@ -150,7 +161,7 @@ expect {
 	result = ToolCompleted(calling.request, Ok("right"))
 	(saving, _) = AgentSession.update(calling, result)
 	(again, late) = AgentSession.update(saving, result)
-	duplicate == proposed and writes == Keep and stale == calling and early == Keep and again == saving and late == Keep
+	[(duplicate, writes) == (proposed, Keep), (stale, early) == (calling, Keep), (again, late) == (saving, Keep)].all(|check| check)
 }
 
 expect {
@@ -158,7 +169,7 @@ expect {
 	match Conversation.init([]).apply([Call(10, call)]) {
 		Err(_) => False
 		Ok(history) => {
-			(calling, _) = AgentSession.init(8, history)
+			(calling, _) = AgentSession.init(8, 1, history)
 			(interrupted, command) = AgentSession.update(calling, ToolCompleted(calling.request, Err("journal unavailable")))
 			command == Stopped("journal unavailable") and interrupted.conversation == history
 		}
@@ -166,7 +177,7 @@ expect {
 }
 
 expect {
-	(initial, _) = AgentSession.init(42, Conversation.init([]))
+	(initial, _) = AgentSession.init(42, 1, Conversation.init([]))
 	failure = ModelReplied(initial.request, Err("offline"))
 	(failing, write) = AgentSession.update(initial, failure)
 	(_, done) = AgentSession.update(failing, Committed(FailureSaved))
@@ -181,7 +192,7 @@ expect {
 expect {
 	replies : Conversation.Block
 	replies = [Assistant("Checking.", Commentary), Reasoning("opaque"), Assistant("Done.", FinalAnswer)]
-	(initial, _) = AgentSession.init(5, Conversation.init([]))
+	(initial, _) = AgentSession.init(5, 1, Conversation.init([]))
 	(finishing, write) = AgentSession.update(initial, ModelReplied(initial.request, Ok(replies)))
 	(_, closed) = AgentSession.update(finishing, Committed(BlockAccepted([])))
 	write == Commit(Accept(replies)) and closed == Closed
@@ -189,7 +200,7 @@ expect {
 
 expect {
 	reasoning = "opaque"
-	(initial, _) = AgentSession.init(5, Conversation.init([]))
+	(initial, _) = AgentSession.init(5, 1, Conversation.init([]))
 	(_, finish) = AgentSession.update(initial, ModelReplied(initial.request, Ok([Reasoning(reasoning)])))
 	finish == Commit(Accept([Reasoning(reasoning)]))
 }
@@ -214,7 +225,7 @@ expect {
 	match Conversation.init([]).apply(log) {
 		Err(_) => False
 		Ok(conversation) => {
-			(_, job) = AgentSession.init(12, conversation)
+			(_, job) = AgentSession.init(12, 1, conversation)
 			match job {
 				Launch(Model(input)) => input.history == [
 					Message(first),
@@ -245,11 +256,11 @@ expect {
 	match Conversation.init([]).apply($events) {
 		Err(_) => False
 		Ok(history) => {
-			(_, limit) = AgentSession.init(5, history)
+			(_, limit) = AgentSession.init(5, 1, history)
 			match history.apply([Finished(Err("Agent turn round limit reached")), Message({ role: User, content: "continue" })]) {
 				Err(_) => False
 				Ok(next) => {
-					(_, job) = AgentSession.init(6, next)
+					(_, job) = AgentSession.init(6, 1, next)
 					limit == Commit(Fail("Agent turn round limit reached")) and job == Launch(Model(next))
 				}
 			}
@@ -258,14 +269,14 @@ expect {
 }
 
 expect {
-	(initial, _) = AgentSession.init(5, Conversation.init([]))
+	(initial, _) = AgentSession.init(5, 1, Conversation.init([]))
 	(stopped, command) = AgentSession.update(initial, Committed(BlockAccepted([])))
 	command == Stopped("Unexpected commit acknowledgement") and stopped.conversation == initial.conversation
 }
 
 expect {
 	call = { call_id: "a", tool: Repl({ source: "1" }) }
-	(initial, _) = AgentSession.init(5, Conversation.init([]))
+	(initial, _) = AgentSession.init(5, 1, Conversation.init([]))
 	(proposed, _) = AgentSession.update(initial, ModelReplied(initial.request, Ok([ToolCall(call)])))
 	(missing, left) = AgentSession.update(proposed, Committed(BlockAccepted([])))
 	(extra, right) = AgentSession.update(proposed, Committed(BlockAccepted([1, 2])))

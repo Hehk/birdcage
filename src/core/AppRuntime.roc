@@ -5,50 +5,143 @@ import AgentIO
 import AgentSession
 import App
 import Conversation
+import MessageDelivery
 import Repl
 import RouterAgent
 import Session
-import SessionEvent
 import Storage
 import WorkerAgent
+import events.Sync
 
 AppRuntime := [].{
 	Receipt : Try(Str, Str)
 	DeleteResult : Try({}, Storage.Error)
-	Inbox : Mailbox([Action(App.Action(Mailbox(Receipt))), Delete(Str, Mailbox(DeleteResult))])
+	SubmissionResult : Try({}, [Closed, Conflict, UnknownSession, EmptyInstruction, SubmissionFailed(Str)])
+	Inbox : Mailbox([Action(App.Action(Mailbox(Receipt))), Submit(MessageDelivery.Request, Storage.Option(Mailbox(SubmissionResult))), Delete(Str, Mailbox(DeleteResult))])
+	Replay : { sync : Sync, state : App.State }
 
-	submit! : Inbox, App.Submission => Try({}, [Closed])
-	submit! = |inbox, submission| inbox.send!(Action(Submit(submission)))
+	submit! : Inbox, MessageDelivery.Request => SubmissionResult
+	submit! = |inbox, submission| match submission.client_message_id {
+		None => inbox.send!(Submit(submission, None)).map_err(|Closed| Closed)
+		Some(_) => ask!(inbox, |reply| Submit(submission, Some(reply))) ?? Err(Closed)
+	}
 
 	delete_session! : Inbox, Str => Try(DeleteResult, [Closed])
 	delete_session! = |inbox, id| ask!(inbox, |reply| Delete(id, reply))
 
-	# One owner orders deliveries and commits. No model or tool runs on this fiber.
-	run! : Inbox, Storage, Str, List(Str) => {}
-	run! = |inbox, storage, key, pending| {
-		(initial, loads) = App.init(pending)
-		var $state = drain!(inbox, storage, key, initial, loads)
+	boot! : Storage => Try(Replay, Str)
+	boot! = |storage| replay!(storage, { sync: Sync.init(0), state: App.init() })
+
+	# One owner orders commands and replay. No model or tool runs on this fiber.
+	run! : Inbox, Storage, Str, Replay => Try({}, Str)
+	run! = |inbox, storage, key, initial| {
+		var $current = initial
 		while True {
-			match inbox.receive!() {
-				Ok(Action(action)) => {
-					(next, effects) = App.update($state, action)
-					$state = drain!(inbox, storage, key, next, effects)
-				}
-				Ok(Delete(id, reply)) => {
-					result = storage.delete_session!(id)
-					if result.is_ok() {
-						$state = App.remove($state, id)
+			(ready, loads) = App.caught_up($current.state)
+			state = if loads.is_empty() {
+				match inbox.receive!() {
+					Ok(Action(action)) => drain!(inbox, storage, key, App.update(ready, action))
+					Ok(Submit(submission, reply)) => {
+						result = storage.record_submission!(App.router_session_id, submission)
+						acknowledge!(submission, reply, result)
+						match result {
+							Ok(Duplicate(to)) => drain!(inbox, storage, key, (ready, App.retry_submission(ready, to)))
+							_ => ready
+						}
 					}
-					_ = reply.send!(result)
+					Ok(Delete(id, reply)) => {
+						_ = reply.send!(storage.delete_session!(id))
+						ready
+					}
+					Err(Closed) => return Ok({})
 				}
-				Err(Closed) => return {}
+			} else {
+				drain!(inbox, storage, key, (ready, loads))
+			}
+			$current = match replay!(storage, { sync: $current.sync, state }) {
+				Ok(next) => next
+				Err(detail) => {
+					stop!(inbox)
+					return Err(detail)
+				}
 			}
 		}
 	}
 }
 
-drain! : AppRuntime.Inbox, Storage, Str, App.State, List(App.Effect(Mailbox(AppRuntime.Receipt))) => App.State
-drain! = |inbox, storage, key, initial, effects| {
+replay! : Storage, AppRuntime.Replay => Try(AppRuntime.Replay, Str)
+replay! = |storage, replay| {
+	var $state = replay.state
+	var $step = Sync.update(replay.sync, Sync)
+	while True {
+		(sync, effect) = $step
+		match effect {
+			Fetch(id, after) => {
+				batch = storage.replay_batch!(after).map_err(|detail| "Could not replay after ${after.to_str()}: ${detail}")?
+				$step = Sync.update(sync, BatchResult(id, Ok(batch)))
+			}
+			Apply(id, page) => {
+				$state = App.replay($state, page.events)
+				$step = Sync.update(sync, ApplyResult(id, True))
+			}
+			Synced(_) => return Ok({ sync, state: $state })
+			_ => return Err("Invalid replay at cursor ${Sync.cursor(sync).to_str()}: ${Str.inspect(effect)}")
+		}
+	}
+}
+
+stop! : AppRuntime.Inbox => {}
+stop! = |inbox| {
+	# Accepted requests can already be waiting on their own receipt mailbox.
+	inbox.close!()
+	while True {
+		match inbox.receive!() {
+			Ok(Submit(_, Some(reply))) => reply.close!()
+			Ok(Delete(_, reply)) => reply.close!()
+			Ok(Action(SendRequested(_, _, _, reply))) => reply.close!()
+			Err(Closed) => return {}
+			_ => {}
+		}
+	}
+}
+
+submission_receipt : Try(MessageDelivery.RecordResult, Storage.Error) -> AppRuntime.SubmissionResult
+submission_receipt = |result| match result {
+	Ok(Conflict) => Err(Conflict)
+	Ok(_) => Ok({})
+	Err(NotFound) => Err(UnknownSession)
+	Err(EmptyInstruction) => Err(EmptyInstruction)
+	Err(error) => Err(SubmissionFailed(Storage.error_message(error)))
+}
+
+expect [
+	submission_receipt(Ok(Recorded("router"))) == Ok({}),
+	submission_receipt(Ok(Duplicate("router"))) == Ok({}),
+	submission_receipt(Ok(Conflict)) == Err(Conflict),
+	submission_receipt(Err(NotFound)) == Err(UnknownSession),
+	submission_receipt(Err(EmptyInstruction)) == Err(EmptyInstruction),
+	submission_receipt(Err(UnknownEvent("event 262 version 2"))) == Err(SubmissionFailed("Unexpected session event: event 262 version 2")),
+].all(|check| check)
+
+acknowledge! = |submission, reply, result| match reply {
+	Some(mailbox) => {
+		_ = mailbox.send!(submission_receipt(result))
+		{}
+	}
+	None => match result {
+		Err(error) => {
+			to = match submission.to {
+				Some(id) => id
+				None => App.router_session_id
+			}
+			Stderr.line!("Session ${to}: ${Storage.error_message(error)}")
+		}
+		Ok(_) => {}
+	}
+}
+
+drain! : AppRuntime.Inbox, Storage, Str, (App.State, List(App.Effect(Mailbox(AppRuntime.Receipt)))) => App.State
+drain! = |inbox, storage, key, (initial, effects)| {
 	var $state = initial
 	var $queue = effects
 	while True {
@@ -67,6 +160,8 @@ drain! = |inbox, storage, key, initial, effects| {
 				Ok(opening) => Some(Loaded(id, opening))
 				Err(detail) => Some(Interrupted(id, detail))
 			}
+			# Serialize input and delete writes with this ACK so it advances the calling turn before replay.
+			# Replay delivers inputs to other sessions, but must not re-inject the ACKed outputs.
 			Commit(id, turn, write) => match commit!(storage, id, turn, write) {
 				Ok(ack) => Some(SessionAction(id, Committed(ack)))
 				Err(error) => Some(Interrupted(id, Storage.error_message(error)))
@@ -144,14 +239,12 @@ workspace_error = |id, error| match error {
 }
 
 generate_metadata! : Storage, Str, Str, Str => {}
-generate_metadata! = |storage, key, session, opening| {
-	match WorkerAgent.request_metadata!(key, opening) {
-		Ok(metadata) => {
-			_ = storage.save_initial_metadata!(session, |info| merge_initial_metadata(metadata, info))
-			{}
-		}
-		Err(_) => {}
+generate_metadata! = |storage, key, session, opening| match WorkerAgent.request_metadata!(key, opening) {
+	Ok(metadata) => {
+		_ = storage.save_initial_metadata!(session, |info| merge_initial_metadata(metadata, info))
+		{}
 	}
+	Err(_) => {}
 }
 
 merge_initial_metadata : WorkerAgent.Metadata, Storage.SessionInfo -> Storage.Option(WorkerAgent.Metadata)
@@ -190,7 +283,7 @@ is_tool_call = |row| match row.event {
 	_ => False
 }
 
-turn_changes : Str, I64, AgentSession.Write -> List(SessionEvent.Change)
+turn_changes : Str, I64, AgentSession.Write -> List(Storage.TurnChange)
 turn_changes = |session, turn, write| match write {
 	Accept(items) => {
 		replies = items.map(|item| Reply(item))
@@ -261,37 +354,18 @@ run_tool! = |runtime, { event_id, call }| {
 	}
 }
 
-deliver! : Storage, App.Delivery(mailbox) => Try(App.Incoming, Str)
+deliver! : Storage, App.Delivery(mailbox) => Try(I64, Str)
 deliver! = |storage, { via, to, content }| {
-	match via {
-		Chat => {}
-		_ if content.trim().is_empty() => return Err("Expected a nonempty instruction")
-		_ => {}
-	}
 	recorded = match via {
-		Chat => storage.record!(UserReceived({ session_id: to, content }))
-		Direct => {
-			if !Session.is_session_id(to) {
-				return Err("Session not found")
-			}
-			storage.record_pair!(
-				DirectSubmitted({ session_id: App.router_session_id, to, content }),
-				|source| InstructionReceived({ session_id: to, source, content }),
-			)
-		}
-		Summary(from, _) => {
-			report = { session_id: to, worker_id: from, summary: content }
-			id = storage.record!(ReportReceived(report)).map_err(Storage.error_message)?
-			return Ok({ id, message: { role: Worker, content: SessionEvent.report_text(report) } })
-		}
+		Summary(from, _) => storage.record!(ReportReceived({ session_id: to, worker_id: from, summary: content }))
 		Create(turn, _) | To(turn, _) => {
 			source = storage.turn_input!(App.router_session_id, turn).map_err(Storage.error_message)?
-			instruction = InstructionReceived({ session_id: to, source, content })
+			instruction = InstructionReceived({ session_id: to, source, content, client_message_id: None })
 			match via {
 				Create(_, _) => storage.record_pair!(SessionCreated({ session_id: to, kind: Worker, title: None }), |_| instruction)
 				_ => storage.record!(instruction)
 			}
 		}
 	}
-	Ok({ id: recorded.map_err(Storage.error_message)?, message: { role: User, content } })
+	recorded.map_err(Storage.error_message)
 }

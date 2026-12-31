@@ -9,10 +9,10 @@ const Bind = h.abi.HttpListenerBindResult;
 const Serve = h.abi.HttpListenerServe_rawResult;
 
 var listeners: std.AutoHashMapUnmanaged(u64, net.Server) = .empty;
+var connections: std.AutoHashMapUnmanaged(net.Socket.Handle, u64) = .empty;
 var next_id: u64 = 0;
 
-fn handle(stream: net.Stream, cb: Callback) !void {
-    defer stream.close(h.io);
+fn handle(id: u64, stream: net.Stream, cb: Callback) !void {
     var in: [8192]u8 = undefined;
     var out: [8192]u8 = undefined;
     const file: std.Io.File = .{
@@ -73,6 +73,7 @@ fn handle(stream: net.Stream, cb: Callback) !void {
             .keep_alive = false,
         });
     }
+    if (!listeners.contains(id)) return;
     h.abi.increfErasedCallable(cb, 1);
     owned_path.incref(1);
     owned_query.incref(1);
@@ -101,6 +102,7 @@ fn handle(stream: net.Stream, cb: Callback) !void {
         .headers = owned_headers,
     });
     defer reply.decref(&h.host);
+    if (!listeners.contains(id)) return;
     if (reply.status < 200 or reply.status > 999) {
         return r.respond("Invalid response status", .{
             .status = .internal_server_error,
@@ -117,11 +119,25 @@ fn handle(stream: net.Stream, cb: Callback) !void {
     });
 }
 
-fn connection(stream: net.Stream, cb: Callback) void {
+fn connection(id: u64, stream: net.Stream, cb: Callback) void {
     defer h.abi.decrefErasedCallable(cb, &h.host);
-    handle(stream, cb) catch |e| {
-        std.debug.print("HTTP request: {t}\n", .{e});
+    defer {
+        // Untrack before close can yield and the fd can be reused.
+        _ = connections.remove(stream.socket.handle);
+        stream.close(h.io);
+    }
+    if (!listeners.contains(id)) return;
+    handle(id, stream, cb) catch |e| {
+        if (listeners.contains(id)) std.debug.print("HTTP request: {t}\n", .{e});
     };
+}
+
+fn submitConnection(id: u64, stream: net.Stream, cb: Callback) !void {
+    try connections.putNoClobber(h.A, stream.socket.handle, id);
+    errdefer _ = connections.remove(stream.socket.handle);
+    h.abi.increfErasedCallable(cb, 1);
+    errdefer h.abi.decrefErasedCallable(cb, &h.host);
+    try task.jobs.submit(.foreground, connection, .{ id, stream, cb });
 }
 
 export fn roc_http_serve(id: u64, cb: Callback) Serve {
@@ -145,9 +161,11 @@ export fn roc_http_serve(id: u64, cb: Callback) Serve {
                 error.Unexpected => .unexpected,
             });
         };
-        h.abi.increfErasedCallable(cb, 1);
-        task.jobs.submit(.foreground, connection, .{ stream, cb }) catch {
-            h.abi.decrefErasedCallable(cb, &h.host);
+        if (!listeners.contains(id)) {
+            stream.close(h.io);
+            break;
+        }
+        submitConnection(id, stream, cb) catch {
             // Don't let a non-reading client block the accept loop.
             const msg = "HTTP/1.1 503 Service Unavailable\r\n" ++
                 "Content-Length: 0\r\n" ++
@@ -170,6 +188,11 @@ export fn roc_http_close(id: u64) void {
     var entry = listeners.fetchRemove(id) orelse return;
     // Closing the fd alone doesn't wake an in-flight io_uring accept.
     _ = std.os.linux.shutdown(entry.value.socket.handle, std.os.linux.SHUT.RDWR);
+    // Wake running handlers and disable queued sockets without taking ownership.
+    var active = connections.iterator();
+    while (active.next()) |conn| {
+        if (conn.value_ptr.* == id) _ = std.os.linux.shutdown(conn.key_ptr.*, std.os.linux.SHUT.RDWR);
+    }
     entry.value.deinit(h.io);
 }
 
