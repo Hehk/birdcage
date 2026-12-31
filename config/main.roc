@@ -59,8 +59,8 @@ ci = {
 	#
 	# ZIG_DEBUG_CMD is meant for developers working on Zig itself. It skips
 	# optimizing those tools, trading larger binaries for a faster cold build.
-	# It doesn't change the optimization modes in build.zig for Birdcage.
-	# Only the test job builds the server, so scope it here.
+	# It doesn't change the optimization modes in build.zig for Birdcage or
+	# the Wasm bridge. Only the test job builds the server, so scope it here.
 	#
 	# This cut a local cold `zig build` from 86s to 7s. When upgrading Zig,
 	# time both modes with fresh global and local caches. Unset the variable
