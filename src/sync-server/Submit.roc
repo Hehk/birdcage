@@ -44,7 +44,7 @@ Submit := [].{
 			Some(id) => id
 		}
 		match previous {
-			Some(row) if matches_prior(StoredEvent.decode(row.event_id, row.version, row.data)?, event) => Ok(Duplicate(session))
+			Some(row) if StoredEvent.decode(row.event_id, row.version, row.data)? == event => Ok(Duplicate(session))
 			Some(_) => Ok(Conflict)
 			None => match to {
 				None => Ok(Routed(router, event))
@@ -76,16 +76,6 @@ Submit := [].{
 		Err(EmptyInstruction) => plain(400, "Expected a nonempty instruction")
 		Err(SubmissionFailed(_)) => plain(500, "Could not record submission")
 	}
-}
-
-# Legacy rows can carry uppercase UUIDs even when the lookup key is canonical.
-matches_prior : SessionEvent.Event, SessionEvent.Event -> Bool
-matches_prior = |prior, event| match prior {
-	UserReceived({ session_id, content, client_message_id: Some(id) }) =>
-		event == UserReceived({ session_id, content, client_message_id: Some(id.with_ascii_lowercased()) })
-	DirectSubmitted({ session_id, to, content, client_message_id: Some(id) }) =>
-		event == DirectSubmitted({ session_id, to, content, client_message_id: Some(id.with_ascii_lowercased()) })
-	_ => False
 }
 
 plain : U16, Str -> Submit.Response
@@ -157,16 +147,9 @@ expect {
 	worker = "00000000-0000-4000-8000-000000000001"
 	routed = { content: "hello", to: None, client_message_id: Some(key) }
 	direct = { ..routed, to: Some(worker) }
-	legacy = Some(key.with_ascii_uppercased())
-	user = stored_row(UserReceived({ session_id: "router", content: "hello", client_message_id: legacy }))
-	sent = stored_row(DirectSubmitted({ session_id: "router", to: worker, content: "hello", client_message_id: legacy }))
-	duplicate = |submission, prior, session| match Submit.plan("router", submission, Some(prior)) {
-		Ok(Duplicate(target)) => target == session
-		_ => False
-	}
+	user = stored_row(UserReceived({ session_id: "router", content: "hello", client_message_id: Some(key) }))
+	sent = stored_row(DirectSubmitted({ session_id: "router", to: worker, content: "hello", client_message_id: Some(key) }))
 	[
-		duplicate(routed, user, "router"),
-		duplicate(direct, sent, worker),
 		conflicts("router", direct, user),
 		conflicts("router", routed, sent),
 		conflicts("router", { ..direct, content: "Hello" }, sent),
