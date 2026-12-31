@@ -39,13 +39,15 @@ Storage := { db : Sqlite.Connection, directory : Str, wake : (() => {}) }.{
 		}
 	}
 
-	replay_page! = |Storage.{ db, .. }, after_id, page_size| Database.many!(db, Queries.replay_page({ after_id, page_size }))
+	replay_page! : Storage, I64, U8 => Try(Feed.EventPage, Error)
+	replay_page! = |Storage.{ db, .. }, after_id, limit| {
+		rows = Database.many!(db, Queries.replay_page({ after_id, page_size: Feed.fetch_size(limit) }))?
+		Ok(Feed.event_page(rows, limit))
+	}
 
 	replay_batch! : Storage, I64 => Try(Sync.Batch, Str)
 	replay_batch! = |storage, after| {
-		limit = 100.U8
-		rows = storage.replay_page!(after, Feed.fetch_size(limit)).map_err(error_message)?
-		{ items, has_more } = Feed.event_page(rows, limit)
+		{ items, has_more } = storage.replay_page!(after, 100).map_err(error_message)?
 		var $events = []
 		for { event_id, event_key, created_at, version, data } in items {
 			event = StoredEvent.decode(event_id, version, data).map_err(error_message)?

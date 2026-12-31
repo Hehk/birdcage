@@ -45,10 +45,7 @@ Core := [].{
 
 	EventPage : Feed.EventPage
 	list_events! : Storage, I64, U8 => Try(EventPage, Str)
-	list_events! = |storage, after, limit| {
-		rows = storage.replay_page!(after, Feed.fetch_size(limit)).map_err(Storage.error_message)?
-		Ok(Feed.event_page(rows, limit))
-	}
+	list_events! = |storage, after, limit| storage.replay_page!(after, limit).map_err(Storage.error_message)
 
 	Option(a) : Storage.Option(a)
 	SessionInfo : Storage.SessionInfo
