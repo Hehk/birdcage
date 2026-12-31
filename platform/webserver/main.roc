@@ -51,6 +51,7 @@ platform "birdcage"
 		"roc_task_sleep": Task.sleep!,
 		"roc_wasm_cancel": Wasm.cancel!,
 		"roc_wasm_eval": Wasm.eval!,
+		"roc_wasm_prepare_interpreter": Wasm.prepare_interpreter!,
 		"roc_wasm_resume": Wasm.resume!,
 	}
 	targets: {

@@ -39,7 +39,10 @@ pub fn build(b: *std.Build) void {
     const server = linkWithHost(b, pkg_config, wasm_lib, host, b.path("build/libserver.a"), name);
     const install = b.addInstallFileWithDir(server, .prefix, name);
     b.getInstallStep().dependOn(&install.step);
-    addWasmTests(b, wasm_api, wasm_lib);
+    addWasmTest(b, wasm_api, wasm_lib, b.step("test-wasm", "Test the Wasm runtime"), "platform/webserver/wasm_runtime.zig");
+    const interpreter_tests = b.step("test-interpreter", "Test REPL integration with the built interpreter");
+    addWasmTest(b, wasm_api, wasm_lib, interpreter_tests, "platform/webserver/interpreter_test.zig");
+    addReplIntegration(b, pkg_config, wasm_lib, host, interpreter_tests);
 }
 
 fn linkWithHost(b: *std.Build, pkg_config: []const u8, wasm_lib: []const u8, host: *std.Build.Step.Compile, app: std.Build.LazyPath, name: []const u8) std.Build.LazyPath {
@@ -63,10 +66,21 @@ fn wasmtimeApi(b: *std.Build) *std.Build.Module {
     return api.createModule();
 }
 
-fn addWasmTests(b: *std.Build, api: *std.Build.Module, libs: []const u8) void {
-    const step = b.step("test-wasm", "Test the Wasm runtime");
+fn addReplIntegration(b: *std.Build, pkg_config: []const u8, wasm_lib: []const u8, host: *std.Build.Step.Compile, step: *std.Build.Step) void {
+    const roc = b.addSystemCommand(&.{ ".tools/roc/roc", "build", "--opt=dev", "--target=x64glibc" });
+    roc.has_side_effects = true;
+    const app = roc.addPrefixedOutputFileArg("--output=", "librepl-integration.a");
+    roc.addFileArg(b.path("src/core/ReplIntegration.roc"));
+    const server = linkWithHost(b, pkg_config, wasm_lib, host, app, "repl-integration");
+    const run = b.addSystemCommand(&.{"bash"});
+    run.addFileArg(b.path("platform/webserver/test-repl.sh"));
+    run.addFileArg(server);
+    step.dependOn(&run.step);
+}
+
+fn addWasmTest(b: *std.Build, api: *std.Build.Module, libs: []const u8, step: *std.Build.Step, path: []const u8) void {
     const tests = b.createModule(.{
-        .root_source_file = b.path("platform/webserver/wasm_runtime.zig"),
+        .root_source_file = b.path(path),
         .target = b.graph.host,
         .link_libc = true,
         .imports = &.{.{ .name = "wasmtime", .module = api }},

@@ -1,6 +1,7 @@
 const std = @import("std");
 const h = @import("common.zig");
 const task = @import("task.zig");
+const wasm = @import("wasm.zig");
 
 const abi = h.abi;
 comptime {
@@ -10,7 +11,6 @@ comptime {
     _ = @import("http.zig");
     _ = @import("listener.zig");
     _ = @import("mailbox.zig");
-    _ = @import("wasm.zig");
     _ = @import("sandbox.zig");
 }
 var exit_code: ?i32 = null;
@@ -28,6 +28,7 @@ export fn main(argc: c_int, argv: [*][*:0]u8) c_int {
     };
     defer loop.deinit();
     h.io = loop.io();
+    defer wasm.deinit();
     const c = @import("native");
     if (c.curl_global_init(c.CURL_GLOBAL_DEFAULT) != c.CURLE_OK) return 1;
     defer c.curl_global_cleanup();

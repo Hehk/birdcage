@@ -104,7 +104,8 @@ Repl := { agent : [Worker, Router], workspace : Str, storage : Storage, send : (
 		}
 		var $index = 0.U64
 		var $journal_bytes = 0.U64
-		var $step = Wasm.eval!(bundle, { namespace: "birdcage_v1", name: "call_tool" }).map_err(Str.inspect)?
+		Repl.{ agent, .. } = runtime
+		var $step = Wasm.eval!(bundle, { namespace: "birdcage_v1", name: "call_tool" }, interpreter_role(agent)).map_err(Str.inspect)?
 		while True {
 			match $step {
 				Done(outcome) => {
@@ -161,14 +162,24 @@ recover! = |runtime, event_id, source| {
 		}
 		None => {}
 	}
-	bundle = Repl.compile!(agent, source).map_err(
-		|error| match error {
-			CompilationFailure(detail) => CompilationFailure(detail)
-			CompilerUnavailable(detail) => RunFailure(detail)
-		},
-	)?
+	bundle = if (Env.var!("BIRDCAGE_REPL") ?? "") == "interpreter" {
+		Wasm.prepare_interpreter!(interpreter_role(agent), source).map_err(|detail| RunFailure(detail))?
+	} else {
+		Repl.compile!(agent, source).map_err(
+			|error| match error {
+				CompilationFailure(detail) => CompilationFailure(detail)
+				CompilerUnavailable(detail) => RunFailure(detail)
+			},
+		)?
+	}
 	storage.save_repl_program!(event_id, source, bundle).map_err(recovery_error)?
 	Ok({ bundle, replies: [] })
+}
+
+interpreter_role : Repl.Agent -> U8
+interpreter_role = |agent| match agent {
+	Worker => 0
+	Router => 1
 }
 
 recovery_error = |error| RunFailure(Storage.error_message(error))

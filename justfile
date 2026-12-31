@@ -11,6 +11,9 @@ config *args: setup
 build: setup
     @.tools/roc/roc scripts/build.roc
 
+interpreter:
+    @bash scripts/build-interpreter.sh
+
 webserver: build
     @build/birdcage-server
 
@@ -23,6 +26,9 @@ migration +args: setup
 
 test: build
     @.tools/roc/roc scripts/test.roc
+
+test-interpreter: build
+    @zig build test-interpreter --cache-dir build/zig-cache
 
 fmt: setup
     @.tools/roc/roc scripts/fmt.roc

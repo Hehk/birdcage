@@ -5,8 +5,11 @@ Wasm := [].{
 	HostImport : { namespace : Str, name : Str }
 	EvalError : [InvalidModule(Str), InitializationFailed(Str), TooManyInvocations, ResumeLimit, UnexpectedYield]
 
-	## Call the guest's run export. The named host import suspends it with a request.
-	eval! : List(U8), HostImport => Try(Step, EvalError)
+	## Encode an interpreter recipe for role 0 (worker) or 1 (router).
+	prepare_interpreter! : U8, Str => Try(List(U8), Str)
+
+	## Run a direct module or an interpreter recipe. The named import suspends a direct module with a request.
+	eval! : List(U8), HostImport, U8 => Try(Step, EvalError)
 
 	ResumeError : [InvalidResume, ResumeLimit, UnexpectedYield]
 

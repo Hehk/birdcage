@@ -4,11 +4,130 @@ const alloc = std.heap.c_allocator;
 
 const max_module_bytes = 1024 * 1024;
 const max_memory = 4 * 1024 * 1024;
+pub const max_interpreter_bytes = 64 * 1024 * 1024;
+const interpreter_memory = 256 * 1024 * 1024;
+// The embedded compiler uses roughly 350M fuel for short tool calls.
+pub const interpreter_fuel = 2_000_000_000;
 const max_message_bytes = 16 * 1024;
+// repl_programs.bundle holds either a Wasm module or magic/version/role/SHA-256/source.
+const recipe_magic = "BCRI";
+const recipe_version = 1;
+const Sha256 = std.crypto.hash.sha2.Sha256;
+const recipe_header_len = recipe_magic.len + 2 + Sha256.digest_length;
+pub const max_recipe_bytes = recipe_header_len + max_message_bytes;
+pub const Role = enum(u8) { worker = 0, router = 1 };
 pub const Step = union(enum) { next: []const u8, done: struct { bytes: []const u8, ok: bool } };
 
-pub const Invocation = struct {
+pub fn isRecipe(bytes: []const u8) bool {
+    return std.mem.startsWith(u8, bytes, recipe_magic);
+}
+
+pub const Interpreter = struct {
     engine: *c.wasm_engine_t,
+    module: *c.wasmtime_module_t,
+    digest: [Sha256.digest_length]u8,
+
+    pub fn init(bytes: []const u8) !Interpreter {
+        if (bytes.len > max_interpreter_bytes) return error.BundleTooLarge;
+        const engine = try newEngine();
+        errdefer c.wasm_engine_delete(engine);
+        const module = try compile(engine, bytes);
+        var digest: [Sha256.digest_length]u8 = undefined;
+        Sha256.hash(bytes, &digest, .{});
+        return .{ .engine = engine, .module = module, .digest = digest };
+    }
+
+    pub fn deinit(self: Interpreter) void {
+        c.wasmtime_module_delete(self.module);
+        c.wasm_engine_delete(self.engine);
+    }
+
+    pub fn digestMatches(self: Interpreter, bytes: []const u8) bool {
+        var digest: [Sha256.digest_length]u8 = undefined;
+        Sha256.hash(bytes, &digest, .{});
+        return std.mem.eql(u8, &self.digest, &digest);
+    }
+
+    pub fn recipe(self: Interpreter, out: *[max_recipe_bytes]u8, role: Role, source: []const u8) ![]const u8 {
+        try validateSource(source);
+        @memcpy(out[0..recipe_magic.len], recipe_magic);
+        out[recipe_magic.len] = recipe_version;
+        out[recipe_magic.len + 1] = @backingInt(role);
+        @memcpy(out[recipe_magic.len + 2 .. recipe_header_len], &self.digest);
+        @memcpy(out[recipe_header_len..][0..source.len], source);
+        return out[0 .. recipe_header_len + source.len];
+    }
+
+    pub fn start(self: Interpreter, saved: []const u8, role: Role, fuel: u64) !*Invocation {
+        if (!isRecipe(saved) or saved.len < recipe_header_len or saved[recipe_magic.len] != recipe_version)
+            return error.InvalidInterpreterRecipe;
+        if (saved[recipe_magic.len + 1] != @backingInt(role)) return error.InterpreterRoleMismatch;
+        if (!std.mem.eql(u8, saved[recipe_magic.len + 2 .. recipe_header_len], &self.digest)) return error.InterpreterChanged;
+        const source = saved[recipe_header_len..];
+        try validateSource(source);
+        return Invocation.instantiate(self.engine, self.module, "birdcage_v1", "call_tool", fuel, interpreter_memory, .{ .role = role, .source = source });
+    }
+};
+
+pub const InterpreterCache = struct {
+    lock: std.Io.Mutex = .init,
+    loaded: ?struct { interpreter: Interpreter, stat: std.Io.File.Stat } = null,
+
+    pub fn get(self: *InterpreterCache, io: std.Io, dir: std.Io.Dir, path: []const u8) !Interpreter {
+        try self.lock.lock(io);
+        defer self.lock.unlock(io);
+        const file = try dir.openFile(io, path, .{});
+        defer file.close(io);
+        const stat = try file.stat(io);
+        if (stat.kind != .file or stat.size > max_interpreter_bytes) return error.InvalidInterpreterFile;
+        if (self.loaded) |loaded| {
+            if (sameFile(loaded.stat, stat)) return loaded.interpreter;
+        }
+        const bytes = try alloc.alloc(u8, @intCast(stat.size));
+        defer alloc.free(bytes);
+        if (try file.readPositionalAll(io, bytes, 0) != bytes.len or !sameFile(stat, try file.stat(io))) return error.InterpreterChanged;
+        if (self.loaded) |*loaded| {
+            // Keep the compiled module pinned for suspended calls and require a restart for upgrades.
+            if (!loaded.interpreter.digestMatches(bytes)) return error.InterpreterChanged;
+            loaded.stat = stat;
+            return loaded.interpreter;
+        }
+        const interpreter = try Interpreter.init(bytes);
+        self.loaded = .{ .interpreter = interpreter, .stat = stat };
+        return interpreter;
+    }
+
+    pub fn deinit(self: *InterpreterCache) void {
+        if (self.loaded) |loaded| loaded.interpreter.deinit();
+        self.loaded = null;
+    }
+
+    fn sameFile(a: std.Io.File.Stat, b: std.Io.File.Stat) bool {
+        return a.inode == b.inode and a.size == b.size and a.mtime.nanoseconds == b.mtime.nanoseconds and a.ctime.nanoseconds == b.ctime.nanoseconds;
+    }
+};
+
+fn validateSource(source: []const u8) !void {
+    if (source.len == 0 or source.len > max_message_bytes or !std.unicode.utf8ValidateSlice(source)) return error.InvalidInterpreterSource;
+}
+
+fn newEngine() !*c.wasm_engine_t {
+    const config = c.wasm_config_new() orelse return error.EngineInit;
+    c.wasmtime_config_consume_fuel_set(config, true);
+    c.wasmtime_config_wasm_memory64_set(config, false);
+    c.wasmtime_config_wasm_multi_memory_set(config, false);
+    c.wasmtime_config_wasm_threads_set(config, false);
+    return c.wasm_engine_new_with_config(config) orelse error.EngineInit;
+}
+
+fn compile(engine: *c.wasm_engine_t, bytes: []const u8) !*c.wasmtime_module_t {
+    var module: ?*c.wasmtime_module_t = null;
+    if (failed(c.wasmtime_module_new(engine, bytes.ptr, bytes.len, &module))) return error.InvalidModule;
+    return module orelse error.InvalidModule;
+}
+
+pub const Invocation = struct {
+    owned_engine: ?*c.wasm_engine_t = null,
     store: *c.wasmtime_store_t,
     entry: c.wasmtime_func_t,
     memory: c.wasmtime_memory_t,
@@ -16,6 +135,7 @@ pub const Invocation = struct {
     trap: ?*c.wasm_trap_t = null,
     failure: ?*c.wasmtime_error_t = null,
     result: c.wasmtime_val_t = undefined,
+    args: [2]c.wasmtime_val_t = undefined,
     done: bool = false,
     buffer: [max_message_bytes]u8 = undefined,
     pending: ?Pending = null,
@@ -31,22 +151,23 @@ pub const Invocation = struct {
 
     pub fn start(bundle: []const u8, namespace: []const u8, name: []const u8, fuel: u64) !*Invocation {
         if (bundle.len > max_module_bytes) return error.BundleTooLarge;
-        const config = c.wasm_config_new() orelse return error.EngineInit;
-        c.wasmtime_config_consume_fuel_set(config, true);
-        c.wasmtime_config_wasm_memory64_set(config, false);
-        c.wasmtime_config_wasm_multi_memory_set(config, false);
-        c.wasmtime_config_wasm_threads_set(config, false);
-        const engine = c.wasm_engine_new_with_config(config) orelse return error.EngineInit;
+        const engine = try newEngine();
         errdefer c.wasm_engine_delete(engine);
-        var module: ?*c.wasmtime_module_t = null;
-        if (failed(c.wasmtime_module_new(engine, bundle.ptr, bundle.len, &module))) return error.InvalidModule;
+        const module = try compile(engine, bundle);
         defer c.wasmtime_module_delete(module);
+        const call = try instantiate(engine, module, namespace, name, fuel, max_memory, null);
+        call.owned_engine = engine;
+        return call;
+    }
 
+    const Input = struct { role: Role, source: []const u8 };
+
+    fn instantiate(engine: *c.wasm_engine_t, module: *c.wasmtime_module_t, namespace: []const u8, name: []const u8, fuel: u64, memory_limit: i64, input: ?Input) !*Invocation {
         const call = try alloc.create(Invocation);
         errdefer alloc.destroy(call);
         const store = c.wasmtime_store_new(engine, null, null) orelse return error.StoreInit;
         errdefer c.wasmtime_store_delete(store);
-        c.wasmtime_store_limiter(store, max_memory, 1024, 1, 1, 1);
+        c.wasmtime_store_limiter(store, memory_limit, 1024, 1, 1, 1);
         const cx = c.wasmtime_store_context(store);
         if (failed(c.wasmtime_context_set_fuel(cx, fuel))) return error.StoreInit;
 
@@ -62,7 +183,7 @@ pub const Invocation = struct {
         const request_type = c.wasm_functype_new(&param_types, &return_types) orelse return error.LinkerInit;
         defer c.wasm_functype_delete(request_type);
         // No host import may access the invocation until the entrypoint starts.
-        call.* = .{ .engine = engine, .store = store, .entry = undefined, .memory = undefined, .done = true };
+        call.* = .{ .store = store, .entry = undefined, .memory = undefined, .done = true };
         if (failed(c.wasmtime_linker_define_async_func(linker, namespace.ptr, namespace.len, name.ptr, name.len, request_type, hostRequest, call, null))) return error.LinkerInit;
 
         var instance: c.wasmtime_instance_t = undefined;
@@ -71,21 +192,29 @@ pub const Invocation = struct {
         const init = c.wasmtime_linker_instantiate_async(linker, cx, module, &instance, &trap, &failure) orelse return error.LinkFailed;
         const ready = c.wasmtime_call_future_poll(init);
         c.wasmtime_call_future_delete(init);
-        if (!ready or failed(failure)) return error.LinkFailed;
+        const link_failed = failed(failure);
         try checkTrap(trap);
-        var entry: c.wasmtime_extern_t = undefined;
+        if (!ready or link_failed) return error.LinkFailed;
         var memory: c.wasmtime_extern_t = undefined;
-        if (!c.wasmtime_instance_export_get(cx, &instance, "run", 3, &entry) or entry.kind != c.WASMTIME_EXTERN_FUNC) return error.InvalidEntrypoint;
         if (!c.wasmtime_instance_export_get(cx, &instance, "memory", 6, &memory) or memory.kind != c.WASMTIME_EXTERN_MEMORY) return error.InvalidMemory;
-        const entry_type = c.wasmtime_func_type(cx, &entry.of.func) orelse return error.InvalidEntrypoint;
-        defer c.wasm_functype_delete(entry_type);
-        const results = c.wasm_functype_results(entry_type);
-        if (c.wasm_functype_params(entry_type)[0].size != 0 or results[0].size != 1 or
-            c.wasm_valtype_kind(results[0].data[0]) != c.WASM_I64) return error.InvalidEntrypoint;
-
-        call.entry = entry.of.func;
         call.memory = memory.of.memory;
-        call.future = c.wasmtime_func_call_async(cx, &call.entry, null, 0, &call.result, 1, &call.trap, &call.failure) orelse return error.CallFailed;
+        call.entry = try entrypoint(cx, &instance, "run", if (input != null) &.{ c.WASM_I32, c.WASM_I32 } else &.{}, c.WASM_I64);
+        if (input) |value| {
+            const ptr = try entrypoint(cx, &instance, "input_ptr", &.{}, c.WASM_I32);
+            var result: c.wasmtime_val_t = undefined;
+            trap = null;
+            failure = null;
+            const get_ptr = c.wasmtime_func_call_async(cx, &ptr, null, 0, &result, 1, &trap, &failure) orelse return error.CallFailed;
+            const ptr_ready = c.wasmtime_call_future_poll(get_ptr);
+            c.wasmtime_call_future_delete(get_ptr);
+            const ptr_failed = failed(failure);
+            try checkTrap(trap);
+            if (!ptr_ready or ptr_failed) return error.CallFailed;
+            const target = span(cx, &call.memory, @as(u32, @bitCast(result.of.i32)), value.source.len) orelse return error.InvalidInterpreterInput;
+            @memcpy(target, value.source);
+            call.args = .{ i32Value(@backingInt(value.role)), i32Value(@intCast(value.source.len)) };
+        }
+        call.future = c.wasmtime_func_call_async(cx, &call.entry, &call.args, if (input != null) 2 else 0, &call.result, 1, &call.trap, &call.failure) orelse return error.CallFailed;
         call.done = false;
         return call;
     }
@@ -93,7 +222,7 @@ pub const Invocation = struct {
     pub fn deinit(call: *Invocation) void {
         if (!call.done) c.wasmtime_call_future_delete(call.future);
         c.wasmtime_store_delete(call.store);
-        c.wasm_engine_delete(call.engine);
+        if (call.owned_engine) |engine| c.wasm_engine_delete(engine);
         alloc.destroy(call);
     }
 
@@ -114,6 +243,13 @@ pub const Invocation = struct {
         return .{ .done = .{ .bytes = bytes, .ok = word >> 63 == 0 } };
     }
 
+    pub fn remainingFuel(call: *const Invocation) !u64 {
+        if (!call.done) return error.InvocationActive;
+        var fuel: u64 = undefined;
+        if (failed(c.wasmtime_context_get_fuel(c.wasmtime_store_context(call.store), &fuel))) return error.FuelUnavailable;
+        return fuel;
+    }
+
     pub fn resumeWith(call: *Invocation, bytes: []const u8, ok: bool) !Step {
         const pending = &call.pending.?;
         if (bytes.len > pending.cap) return error.ReplyTooLarge;
@@ -122,6 +258,22 @@ pub const Invocation = struct {
         return call.poll();
     }
 };
+
+fn entrypoint(cx: ?*c.wasmtime_context_t, instance: *const c.wasmtime_instance_t, name: []const u8, params: []const c.wasm_valkind_t, result: c.wasm_valkind_t) !c.wasmtime_func_t {
+    var entry: c.wasmtime_extern_t = undefined;
+    if (!c.wasmtime_instance_export_get(cx, instance, name.ptr, name.len, &entry) or entry.kind != c.WASMTIME_EXTERN_FUNC) return error.InvalidEntrypoint;
+    const entry_type = c.wasmtime_func_type(cx, &entry.of.func) orelse return error.InvalidEntrypoint;
+    defer c.wasm_functype_delete(entry_type);
+    const inputs = c.wasm_functype_params(entry_type)[0];
+    const results = c.wasm_functype_results(entry_type)[0];
+    if (inputs.size != params.len or results.size != 1 or c.wasm_valtype_kind(results.data[0]) != result) return error.InvalidEntrypoint;
+    for (params, 0..) |kind, i| if (c.wasm_valtype_kind(inputs.data[i]) != kind) return error.InvalidEntrypoint;
+    return entry.of.func;
+}
+
+fn i32Value(value: i32) c.wasmtime_val_t {
+    return .{ .kind = c.WASMTIME_I32, .of = .{ .i32 = value } };
+}
 
 fn hostRequest(env: ?*anyopaque, caller: ?*c.wasmtime_caller_t, args: [*c]const c.wasmtime_val_t, _: usize, result: [*c]c.wasmtime_val_t, _: usize, trap: [*c]?*c.wasm_trap_t, continuation: [*c]c.wasmtime_async_continuation_t) callconv(.c) void {
     const call: *Invocation = @ptrCast(@alignCast(env.?));
@@ -242,11 +394,56 @@ test "in-process execution still rejects bad spans, infinite loops and WASI" {
     inline for (cases) |case| try std.testing.expectError(case[0], pollWat(case[1]));
 }
 
-fn pollWat(wat: []const u8) !void {
+fn watBytes(wat: []const u8) !c.wasm_byte_vec_t {
     var bytes: c.wasm_byte_vec_t = undefined;
     if (failed(c.wasmtime_wat2wasm(wat.ptr, wat.len, &bytes))) return error.InvalidFixture;
+    return bytes;
+}
+
+fn pollWat(wat: []const u8) !void {
+    var bytes = try watBytes(wat);
     defer c.wasm_byte_vec_delete(&bytes);
     const call = try Invocation.start(bytes.data[0..bytes.size], "host", "request", 10000);
     defer call.deinit();
     _ = try call.poll();
+}
+
+test "interpreter rejects oversized memory and out of bounds input" {
+    const cases = .{
+        .{ error.LinkFailed, "(memory (export \"memory\") 4097) (func (export \"input_ptr\") (result i32) i32.const 0)" },
+        .{ error.InvalidInterpreterInput, "(memory (export \"memory\") 1) (func (export \"input_ptr\") (result i32) i32.const 65536)" },
+        .{ error.InvalidEntrypoint, "(memory (export \"memory\") 1) (func (export \"input_ptr\") (result i64) i64.const 0)" },
+    };
+    inline for (cases) |case| {
+        var bytes = try watBytes("(module " ++ case[1] ++ " (func (export \"run\") (param i32 i32) (result i64) i64.const 0))");
+        defer c.wasm_byte_vec_delete(&bytes);
+        const i = try Interpreter.init(bytes.data[0..bytes.size]);
+        defer i.deinit();
+        var buffer: [max_recipe_bytes]u8 = undefined;
+        try std.testing.expectError(error.InvalidInterpreterSource, i.recipe(&buffer, .worker, &(@as([max_message_bytes + 1]u8, @splat('x')))));
+        const recipe = try i.recipe(&buffer, .worker, "Ok(\"\")");
+        try std.testing.expectError(case[0], i.start(recipe, .worker, 10_000));
+    }
+}
+
+test "a cached interpreter refuses an on-disk artifact replacement" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var bytes = try watBytes("(module)");
+    defer c.wasm_byte_vec_delete(&bytes);
+    const wasm = bytes.data[0..bytes.size];
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "interpreter.wasm", .data = wasm });
+    var cache: InterpreterCache = .{};
+    defer cache.deinit();
+    const pinned = try cache.get(testing.io, tmp.dir, "interpreter.wasm");
+    const reused = try cache.get(testing.io, tmp.dir, "interpreter.wasm");
+    try testing.expectEqual(pinned.module, reused.module);
+
+    const changed = try testing.allocator.alloc(u8, wasm.len + 4);
+    defer testing.allocator.free(changed);
+    @memcpy(changed[0..wasm.len], wasm);
+    @memcpy(changed[wasm.len..], "\x00\x02\x01x");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "interpreter.wasm", .data = changed });
+    try testing.expectError(error.InterpreterChanged, cache.get(testing.io, tmp.dir, "interpreter.wasm"));
 }
