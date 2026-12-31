@@ -20,26 +20,21 @@ pub fn deinit() void {
     interpreter_cache.deinit();
 }
 
-fn interpreter() !runtime.Interpreter {
-    return interpreter_cache.get(h.io, .cwd(), interpreter_path);
-}
-
 export fn roc_wasm_prepare_interpreter(role: u8, source: h.Str) h.abi.WasmPrepare_interpreterResult {
     defer source.decref(&h.host);
     const Result = h.abi.WasmPrepare_interpreterResult;
     const role_tag = std.enums.fromInt(runtime.Role, role) orelse return h.fail(Result, h.str("InvalidInterpreterRole"));
-    const loaded = interpreter() catch |err| return h.fail(Result, h.str(@errorName(err)));
     var buffer: [runtime.max_recipe_bytes]u8 = undefined;
-    const recipe = loaded.recipe(&buffer, role_tag, source.asSlice()) catch |err| return h.fail(Result, h.str(@errorName(err)));
+    const recipe = interpreter_cache.prepare(h.io, .cwd(), interpreter_path, &buffer, role_tag, source.asSlice()) catch |err| return h.fail(Result, h.str(@errorName(err)));
     const bytes = h.Bytes.allocate(recipe.len, &h.host);
     @memcpy(bytes.elements_ptr.?[0..recipe.len], recipe);
     return h.ok(Result, bytes);
 }
 
-fn start(loaded: ?runtime.Interpreter, bundle: []const u8, request: h.abi.WasmEvalArg1, role: u8) !*runtime.Invocation {
-    if (loaded) |i| {
+fn start(bundle: []const u8, request: h.abi.WasmEvalArg1, role: u8) !*runtime.Invocation {
+    if (runtime.isRecipe(bundle)) {
         const role_tag = std.enums.fromInt(runtime.Role, role) orelse return error.InvalidInterpreterRole;
-        return i.start(bundle, role_tag, runtime.interpreter_fuel);
+        return interpreter_cache.start(h.io, .cwd(), interpreter_path, bundle, role_tag);
     }
     return runtime.Invocation.start(bundle, request.namespace.asSlice(), request.name.asSlice(), 1_000_000);
 }
@@ -57,6 +52,8 @@ fn evalFailure(err: anyerror) Eval {
         error.InvalidInterpreterRole,
         error.InterpreterRoleMismatch,
         error.InterpreterChanged,
+        error.InterpreterArchiveMissing,
+        error.InterpreterArchiveMismatch,
         error.InvalidInterpreterInput,
         => h.fail(Eval, .{ .tag = .InvalidModule, .payload = .{ .invalid_module = h.str(@errorName(err)) } }),
         else => h.fail(Eval, .{ .tag = .InitializationFailed, .payload = .{ .initialization_failed = h.str(@errorName(err)) } }),
@@ -66,20 +63,27 @@ fn evalFailure(err: anyerror) Eval {
 export fn roc_wasm_eval(bundle: h.Bytes, request: h.abi.WasmEvalArg1, role: u8) Eval {
     defer bundle.decref(&h.host);
     defer request.decref(&h.host);
-    const loaded = if (runtime.isRecipe(bundle.items())) interpreter() catch |err| return evalFailure(err) else null;
-    for (&suspended) |*slot| {
-        if (slot.* != null) continue;
-        const call = start(loaded, bundle.items(), request, role) catch |err| return evalFailure(err);
-        const step = finish(slot, call, call.poll()) catch |err| return h.fail(Eval, .{
-            .tag = switch (err) {
-                error.UnexpectedYield => .UnexpectedYield,
-                error.ResumeLimit => .ResumeLimit,
-            },
-            .payload = undefined,
-        });
-        return h.ok(Eval, step);
-    }
-    return h.fail(Eval, .{ .tag = .TooManyInvocations, .payload = undefined });
+    const full = h.fail(Eval, .{ .tag = .TooManyInvocations, .payload = undefined });
+    if (freeSlot() == null) return full;
+    const call = start(bundle.items(), request, role) catch |err| return evalFailure(err);
+    // Loading an interpreter can yield, so check capacity again before polling.
+    const slot = freeSlot() orelse {
+        call.deinit();
+        return full;
+    };
+    const step = finish(slot, call, call.poll()) catch |err| return h.fail(Eval, .{
+        .tag = switch (err) {
+            error.UnexpectedYield => .UnexpectedYield,
+            error.ResumeLimit => .ResumeLimit,
+        },
+        .payload = undefined,
+    });
+    return h.ok(Eval, step);
+}
+
+fn freeSlot() ?*?Suspended {
+    for (&suspended) |*slot| if (slot.* == null) return slot;
+    return null;
 }
 
 export fn roc_wasm_resume(token: u64, reply: h.abi.WasmResumeArg1Result) Resume {

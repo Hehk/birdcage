@@ -22,7 +22,8 @@ fn run(i: runtime.Interpreter, role: runtime.Role, source: []const u8, budget: u
 test "real interpreter suspends, resumes, replays, cancels and isolates roles" {
     var cache: runtime.InterpreterCache = .{};
     defer cache.deinit();
-    const i = try cache.get(testing.io, .cwd(), "build/repl/interpreter.wasm");
+    const artifact = testing.environ.getPosix("BIRDCAGE_TEST_INTERPRETER") orelse "build/repl/interpreter.wasm";
+    const i = try cache.get(testing.io, .cwd(), artifact);
     const worker = "_ = Tools.write!(\"note\", \"snow 雪\")?\nTools.read!(\"note\")";
     const router = "Tools.send_to_session!(\"child\", \"hello\")";
     var buffer: [runtime.max_recipe_bytes]u8 = undefined;

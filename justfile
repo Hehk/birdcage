@@ -27,8 +27,13 @@ migration +args: setup
 test: build
     @.tools/roc/roc scripts/test.roc
 
-test-interpreter: build
-    @zig build test-interpreter --cache-dir build/zig-cache
+# Run in the default Nix shell on Linux x86_64 (io_uring), with Node.js for the ABI smoke test.
+# A missing default artifact is built from pinned Roc source (network or ROC_SOURCE_ARCHIVE).
+[positional-arguments]
+test-interpreter artifact="build/repl/interpreter.wasm": build
+    @if [ "$1" = build/repl/interpreter.wasm ] && [ ! -f "$1" ]; then just interpreter; fi
+    @node platform/interpreter/smoke.mjs "$1"
+    @BIRDCAGE_TEST_INTERPRETER="$1" zig build test-interpreter --cache-dir build/zig-cache
 
 fmt: setup
     @.tools/roc/roc scripts/fmt.roc

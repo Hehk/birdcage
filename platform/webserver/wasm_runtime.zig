@@ -13,6 +13,7 @@ const max_message_bytes = 16 * 1024;
 const recipe_magic = "BCRI";
 const recipe_version = 1;
 const Sha256 = std.crypto.hash.sha2.Sha256;
+const Digest = [Sha256.digest_length]u8;
 const recipe_header_len = recipe_magic.len + 2 + Sha256.digest_length;
 pub const max_recipe_bytes = recipe_header_len + max_message_bytes;
 pub const Role = enum(u8) { worker = 0, router = 1 };
@@ -25,27 +26,23 @@ pub fn isRecipe(bytes: []const u8) bool {
 pub const Interpreter = struct {
     engine: *c.wasm_engine_t,
     module: *c.wasmtime_module_t,
-    digest: [Sha256.digest_length]u8,
+    digest: Digest,
 
     pub fn init(bytes: []const u8) !Interpreter {
         if (bytes.len > max_interpreter_bytes) return error.BundleTooLarge;
+        return initHashed(bytes, hash(bytes));
+    }
+
+    fn initHashed(bytes: []const u8, digest: Digest) !Interpreter {
         const engine = try newEngine();
         errdefer c.wasm_engine_delete(engine);
         const module = try compile(engine, bytes);
-        var digest: [Sha256.digest_length]u8 = undefined;
-        Sha256.hash(bytes, &digest, .{});
         return .{ .engine = engine, .module = module, .digest = digest };
     }
 
     pub fn deinit(self: Interpreter) void {
         c.wasmtime_module_delete(self.module);
         c.wasm_engine_delete(self.engine);
-    }
-
-    pub fn digestMatches(self: Interpreter, bytes: []const u8) bool {
-        var digest: [Sha256.digest_length]u8 = undefined;
-        Sha256.hash(bytes, &digest, .{});
-        return std.mem.eql(u8, &self.digest, &digest);
     }
 
     pub fn recipe(self: Interpreter, out: *[max_recipe_bytes]u8, role: Role, source: []const u8) ![]const u8 {
@@ -59,13 +56,12 @@ pub const Interpreter = struct {
     }
 
     pub fn start(self: Interpreter, saved: []const u8, role: Role, fuel: u64) !*Invocation {
-        if (!isRecipe(saved) or saved.len < recipe_header_len or saved[recipe_magic.len] != recipe_version)
-            return error.InvalidInterpreterRecipe;
-        if (saved[recipe_magic.len + 1] != @backingInt(role)) return error.InterpreterRoleMismatch;
-        if (!std.mem.eql(u8, saved[recipe_magic.len + 2 .. recipe_header_len], &self.digest)) return error.InterpreterChanged;
-        const source = saved[recipe_header_len..];
-        try validateSource(source);
-        return Invocation.instantiate(self.engine, self.module, "birdcage_v1", "call_tool", fuel, interpreter_memory, .{ .role = role, .source = source });
+        return self.startRecipe(try parseRecipe(saved, role), fuel);
+    }
+
+    fn startRecipe(self: Interpreter, saved: Recipe, fuel: u64) !*Invocation {
+        if (!std.mem.eql(u8, &saved.digest, &self.digest)) return error.InterpreterChanged;
+        return Invocation.instantiate(self.engine, self.module, "birdcage_v1", "call_tool", fuel, interpreter_memory, .{ .role = saved.role, .source = saved.source });
     }
 };
 
@@ -73,26 +69,57 @@ pub const InterpreterCache = struct {
     lock: std.Io.Mutex = .init,
     loaded: ?struct { interpreter: Interpreter, stat: std.Io.File.Stat } = null,
 
+    // Single-caller profiling API. The borrowed interpreter is valid until the cache is updated.
     pub fn get(self: *InterpreterCache, io: std.Io, dir: std.Io.Dir, path: []const u8) !Interpreter {
         try self.lock.lock(io);
         defer self.lock.unlock(io);
+        return self.loadDefault(io, dir, path, null);
+    }
+
+    pub fn prepare(self: *InterpreterCache, io: std.Io, dir: std.Io.Dir, path: []const u8, out: *[max_recipe_bytes]u8, role: Role, source: []const u8) ![]const u8 {
+        try self.lock.lock(io);
+        defer self.lock.unlock(io);
+        return (try self.loadDefault(io, dir, path, null)).recipe(out, role, source);
+    }
+
+    pub fn start(self: *InterpreterCache, io: std.Io, dir: std.Io.Dir, path: []const u8, bytes: []const u8, role: Role) !*Invocation {
+        const saved = try parseRecipe(bytes, role);
+        try self.lock.lock(io);
+        defer self.lock.unlock(io);
+        const current = self.loadDefault(io, dir, path, saved.digest) catch |err| switch (err) {
+            error.FileNotFound, error.InterpreterChanged, error.InvalidInterpreterFile => {
+                const old = try loadArchive(io, dir, saved.digest);
+                // The instantiated store retains the engine and module after we release our handles.
+                defer old.deinit();
+                return old.startRecipe(saved, interpreter_fuel);
+            },
+            else => return err,
+        };
+        return current.startRecipe(saved, interpreter_fuel);
+    }
+
+    fn loadDefault(self: *InterpreterCache, io: std.Io, dir: std.Io.Dir, path: []const u8, expected: ?Digest) !Interpreter {
         const file = try dir.openFile(io, path, .{});
         defer file.close(io);
         const stat = try file.stat(io);
-        if (stat.kind != .file or stat.size > max_interpreter_bytes) return error.InvalidInterpreterFile;
         if (self.loaded) |loaded| {
-            if (sameFile(loaded.stat, stat)) return loaded.interpreter;
+            if (sameFile(loaded.stat, stat)) {
+                try requireDigest(expected, loaded.interpreter.digest);
+                return loaded.interpreter;
+            }
         }
-        const bytes = try alloc.alloc(u8, @intCast(stat.size));
+        const bytes = try readArtifact(io, file, stat);
         defer alloc.free(bytes);
-        if (try file.readPositionalAll(io, bytes, 0) != bytes.len or !sameFile(stat, try file.stat(io))) return error.InterpreterChanged;
+        const digest = hash(bytes);
+        try requireDigest(expected, digest);
         if (self.loaded) |*loaded| {
-            // Keep the compiled module pinned for suspended calls and require a restart for upgrades.
-            if (!loaded.interpreter.digestMatches(bytes)) return error.InterpreterChanged;
-            loaded.stat = stat;
-            return loaded.interpreter;
+            if (std.mem.eql(u8, &loaded.interpreter.digest, &digest)) {
+                loaded.stat = stat;
+                return loaded.interpreter;
+            }
         }
-        const interpreter = try Interpreter.init(bytes);
+        const interpreter = try Interpreter.initHashed(bytes, digest);
+        self.deinit();
         self.loaded = .{ .interpreter = interpreter, .stat = stat };
         return interpreter;
     }
@@ -101,11 +128,54 @@ pub const InterpreterCache = struct {
         if (self.loaded) |loaded| loaded.interpreter.deinit();
         self.loaded = null;
     }
-
-    fn sameFile(a: std.Io.File.Stat, b: std.Io.File.Stat) bool {
-        return a.inode == b.inode and a.size == b.size and a.mtime.nanoseconds == b.mtime.nanoseconds and a.ctime.nanoseconds == b.ctime.nanoseconds;
-    }
 };
+
+const Recipe = struct { digest: Digest, role: Role, source: []const u8 };
+
+fn parseRecipe(saved: []const u8, role: Role) !Recipe {
+    if (!isRecipe(saved) or saved.len < recipe_header_len or saved[recipe_magic.len] != recipe_version)
+        return error.InvalidInterpreterRecipe;
+    if (saved[recipe_magic.len + 1] != @backingInt(role)) return error.InterpreterRoleMismatch;
+    const source = saved[recipe_header_len..];
+    try validateSource(source);
+    return .{ .digest = saved[recipe_magic.len + 2 .. recipe_header_len].*, .role = role, .source = source };
+}
+
+fn hash(bytes: []const u8) Digest {
+    var digest: Digest = undefined;
+    Sha256.hash(bytes, &digest, .{});
+    return digest;
+}
+
+fn requireDigest(expected: ?Digest, actual: Digest) !void {
+    if (expected) |want| if (!std.mem.eql(u8, &want, &actual)) return error.InterpreterChanged;
+}
+
+fn sameFile(a: std.Io.File.Stat, b: std.Io.File.Stat) bool {
+    return a.inode == b.inode and a.size == b.size and a.mtime.nanoseconds == b.mtime.nanoseconds and a.ctime.nanoseconds == b.ctime.nanoseconds;
+}
+
+fn readArtifact(io: std.Io, file: std.Io.File, stat: std.Io.File.Stat) ![]u8 {
+    if (stat.kind != .file or stat.size > max_interpreter_bytes) return error.InvalidInterpreterFile;
+    const bytes = try alloc.alloc(u8, @intCast(stat.size));
+    errdefer alloc.free(bytes);
+    if (try file.readPositionalAll(io, bytes, 0) != bytes.len or !sameFile(stat, try file.stat(io))) return error.InterpreterChanged;
+    return bytes;
+}
+
+fn loadArchive(io: std.Io, dir: std.Io.Dir, expected: Digest) !Interpreter {
+    const path = ".tools/roc-interpreters/" ++ std.fmt.bytesToHex(expected, .lower) ++ ".wasm";
+    const file = dir.openFile(io, path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return error.InterpreterArchiveMissing,
+        else => return err,
+    };
+    defer file.close(io);
+    const bytes = try readArtifact(io, file, try file.stat(io));
+    defer alloc.free(bytes);
+    const digest = hash(bytes);
+    if (!std.mem.eql(u8, &expected, &digest)) return error.InterpreterArchiveMismatch;
+    return Interpreter.initHashed(bytes, digest);
+}
 
 fn validateSource(source: []const u8) !void {
     if (source.len == 0 or source.len > max_message_bytes or !std.unicode.utf8ValidateSlice(source)) return error.InvalidInterpreterSource;
@@ -426,24 +496,39 @@ test "interpreter rejects oversized memory and out of bounds input" {
     }
 }
 
-test "a cached interpreter refuses an on-disk artifact replacement" {
+test "replacing the cached default leaves a suspended invocation usable" {
     const testing = std.testing;
+    const wat =
+        \\(module
+        \\  (import "birdcage_v1" "call_tool" (func $call (param i32 i32 i32 i32) (result i32)))
+        \\  (memory (export "memory") 1)
+        \\  (func (export "input_ptr") (result i32) i32.const 0)
+        \\  (func (export "run") (param i32 i32) (result i64)
+        \\    (drop (call $call (i32.const 0) (local.get 1) (i32.const 16) (i32.const 16)))
+        \\    (i64.const 8589934608)))
+    ;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var bytes = try watBytes("(module)");
+    var bytes = try watBytes(wat);
     defer c.wasm_byte_vec_delete(&bytes);
     const wasm = bytes.data[0..bytes.size];
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "interpreter.wasm", .data = wasm });
+    const path = "interpreter.wasm";
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = path, .data = wasm });
     var cache: InterpreterCache = .{};
     defer cache.deinit();
-    const pinned = try cache.get(testing.io, tmp.dir, "interpreter.wasm");
-    const reused = try cache.get(testing.io, tmp.dir, "interpreter.wasm");
-    try testing.expectEqual(pinned.module, reused.module);
+    var first: [max_recipe_bytes]u8 = undefined;
+    const saved = try cache.prepare(testing.io, tmp.dir, path, &first, .worker, "x");
+    const call = try cache.start(testing.io, tmp.dir, path, saved, .worker);
+    defer call.deinit();
+    try testing.expectEqualStrings("x", (try call.poll()).next);
 
-    const changed = try testing.allocator.alloc(u8, wasm.len + 4);
+    const changed = try std.mem.concat(testing.allocator, u8, &.{ wasm, "\x00\x02\x01x" });
     defer testing.allocator.free(changed);
-    @memcpy(changed[0..wasm.len], wasm);
-    @memcpy(changed[wasm.len..], "\x00\x02\x01x");
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "interpreter.wasm", .data = changed });
-    try testing.expectError(error.InterpreterChanged, cache.get(testing.io, tmp.dir, "interpreter.wasm"));
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = path, .data = changed });
+    var second: [max_recipe_bytes]u8 = undefined;
+    const replacement = try cache.prepare(testing.io, tmp.dir, path, &second, .worker, "x");
+    try testing.expect(!std.mem.eql(u8, saved, replacement));
+    const step = try call.resumeWith("ok", true);
+    try testing.expect(step.done.ok);
+    try testing.expectEqualStrings("ok", step.done.bytes);
 }

@@ -23,7 +23,8 @@ run! = |args| match args {
 			"seed" => seed!(storage, workspace)
 			"record" => record!(storage, workspace)
 			"replay" => replay!(storage, workspace)
-			"changed" => changed!(storage, workspace)
+			"missing" => refuse!(storage, workspace, "InterpreterArchiveMissing")
+			"mismatched" => refuse!(storage, workspace, "InterpreterArchiveMismatch")
 			_ => Err("Invalid phase")
 		}
 		storage.close!().map_err(Storage.error_message)?
@@ -101,13 +102,13 @@ replay! = |storage, workspace| {
 	}
 }
 
-changed! = |storage, workspace| {
+refuse! = |storage, workspace, expected| {
 	worker = Repl.{ agent: Worker, workspace, storage, send: |_| Err("Unexpected worker send") }
 	match worker.run!(4, worker_source) {
-		Err(detail) => check(detail.contains("InterpreterChanged"), detail)?
-		Ok(_) => return Err("Changed interpreter accepted a pending recipe")
+		Err(detail) => check(detail.contains(expected), detail)?
+		Ok(_) => return Err("Unverified interpreter accepted a pending recipe")
 	}
-	check(File.read_beneath!(workspace, "note", 16) == Ok("changed"), "Pending write ran on the changed interpreter")
+	check(File.read_beneath!(workspace, "note", 16) == Ok("changed"), "Pending write ran without a verified interpreter")
 }
 
 check = |condition, detail| if condition {
