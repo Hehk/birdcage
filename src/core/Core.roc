@@ -83,7 +83,11 @@ Core := [].{
 	SubmissionResult : AppRuntime.SubmissionResult
 	Inbox : AppRuntime.Inbox
 	submit! = AppRuntime.submit!
-	pending_sessions! = |storage| storage.pending_sessions!().map_err(Storage.error_message)
+	with_wake : Storage, Inbox -> Storage
+	with_wake = |storage, inbox| Storage.with_wake(storage, || inbox.notify!())
+
+	boot! = AppRuntime.boot!
+	close_storage! = Storage.close!
 	run! = AppRuntime.run!
 }
 

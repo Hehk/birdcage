@@ -31,12 +31,6 @@ LEFT JOIN turns AS first ON first.turn_id = (
 )
 WHERE s.id = sqlc.arg(session) AND s.deleted_at IS NULL;
 
--- name: pending_session :one
-SELECT id FROM sessions WHERE id = sqlc.arg(id) AND deleted_at IS NULL AND pending_input_id IS NOT NULL;
-
--- name: pending_sessions :many
-SELECT id FROM sessions WHERE deleted_at IS NULL AND pending_input_id IS NOT NULL ORDER BY id;
-
 -- name: remember_input :exec
 UPDATE sessions SET pending_input_id = sqlc.arg(input_id)
 WHERE id = sqlc.arg(session) AND pending_input_id IS NULL;

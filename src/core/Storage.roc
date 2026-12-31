@@ -7,8 +7,15 @@ import Queries
 import Migrations
 import MigrationRegistry
 import events.SessionEvent
+import events.Sync
+import http.Feed
 
-Storage := { db : Sqlite.Connection, directory : Str }.{
+Storage := { db : Sqlite.Connection, directory : Str, wake : (() => {}) }.{
+
+	## The notifier must not yield. It runs only after event transactions commit.
+	with_wake : Storage, (() => {}) -> Storage
+	with_wake = |Storage.{ db, directory, .. }, wake| Storage.{ db, directory, wake }
+
 	sessions_directory : Storage -> Str
 	sessions_directory = |Storage.{ directory, .. }| directory
 
@@ -24,7 +31,7 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 	open! = |directory, target| {
 		db = Sqlite.open!("${directory}/sessions.sqlite3").map_err(|SqliteError(info)| DatabaseFailed(info))?
 		match initialize!(db, target) {
-			Ok({}) => Ok(Storage.{ db, directory })
+			Ok({}) => Ok(Storage.{ db, directory, wake: || {} })
 			Err(error) => {
 				_ = Sqlite.close!(db)
 				Err(error)
@@ -33,6 +40,19 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 	}
 
 	replay_page! = |Storage.{ db, .. }, after_id, page_size| Database.many!(db, Queries.replay_page({ after_id, page_size }))
+
+	replay_batch! : Storage, I64 => Try(Sync.Batch, Str)
+	replay_batch! = |storage, after| {
+		limit = 100.U8
+		rows = storage.replay_page!(after, Feed.fetch_size(limit)).map_err(error_message)?
+		{ items, has_more } = Feed.event_page(rows, limit)
+		var $events = []
+		for { event_id, event_key, created_at, version, data } in items {
+			event = StoredEvent.decode(event_id, version, data).map_err(error_message)?
+			$events = $events.append({ event_id, event_key: Some(event_key), created_at: Some(created_at), version, event })
+		}
+		Ok({ events: $events, has_more })
+	}
 
 	rebuild! : Storage => Try({}, Error)
 	rebuild! = |Storage.{ db, .. }| transaction!(
@@ -60,9 +80,9 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 		},
 	)
 
-	ensure_session! = |Storage.{ db, .. }, initial| transaction!(
-		db,
-		|| {
+	ensure_session! = |storage, initial| event_transaction!(
+		storage,
+		|db| {
 			if Database.optional!(db, Queries.session_info({ id: initial.session_id }))? == None {
 				_ = append!(db, SessionCreated(initial))?
 			}
@@ -71,15 +91,15 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 	)
 
 	record! : Storage, SessionEvent.Event => Try(I64, Error)
-	record! = |Storage.{ db, .. }, event| transaction!(db, || append!(db, event))
+	record! = |storage, event| event_transaction!(storage, |db| append!(db, event))
 
 	record_pair! : Storage, SessionEvent.Event, (I64 -> SessionEvent.Event) => Try(I64, Error)
-	record_pair! = |Storage.{ db, .. }, first, second| transaction!(db, || append_pair!(db, first, second))
+	record_pair! = |storage, first, second| event_transaction!(storage, |db| append_pair!(db, first, second))
 
 	record_submission! : Storage, Str, MessageDelivery.Request => Try(MessageDelivery.RecordResult, Error)
-	record_submission! = |Storage.{ db, .. }, router, submission| transaction!(
-		db,
-		|| {
+	record_submission! = |storage, router, submission| event_transaction!(
+		storage,
+		|db| {
 			previous = match submission.client_message_id {
 				Some(id) => Database.optional!(db, Queries.event_by_key({ event_key: id }))?
 				None => None
@@ -96,21 +116,12 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 	turn_input! : Storage, Str, I64 => Try(I64, Error)
 	turn_input! = |Storage.{ db, .. }, session, turn| Database.one!(db, Queries.turn_state({ session, turn })).map_ok(|row| row.input_id)
 
-	has_pending_input! : Storage, Str => Try(Bool, Error)
-	has_pending_input! = |Storage.{ db, .. }, session| {
-		row = Database.optional!(db, Queries.pending_session({ id: session }))?
-		Ok(row != None)
-	}
-
-	pending_sessions! : Storage => Try(List(Str), Error)
-	pending_sessions! = |Storage.{ db, .. }| Database.many!(db, Queries.pending_sessions()).map_ok(|rows| rows.map(|row| row.id))
-
 	SessionMessage : { id : I64, item : Conversation.Event }
 
 	open_turn! : Storage, Str => Try({ id : I64, input_id : I64, messages : List(SessionMessage), first_turn_id : I64, auto_title : Str }, Error)
-	open_turn! = |Storage.{ db, .. }, session| transaction!(
-		db,
-		|| {
+	open_turn! = |storage, session| event_transaction!(
+		storage,
+		|db| {
 			work = Database.one!(db, Queries.session_work({ session: session }))?
 			input_id = match work.pending_input_id {
 				Some(id) => id
@@ -134,9 +145,9 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 
 	TurnChange : [Reply(Conversation.Reply), Result(I64, Str), Succeeded, Failed(Str)]
 	append_events! : Storage, Str, I64, List(TurnChange) => Try([Appended(List({ id : I64, event : SessionEvent.Event })), AlreadyClosed], Error)
-	append_events! = |Storage.{ db, .. }, session, turn, changes| transaction!(
-		db,
-		|| {
+	append_events! = |storage, session, turn, changes| event_transaction!(
+		storage,
+		|db| {
 			state = turn_state!(db, session, turn)?
 			if state.end_id != None {
 				return Ok(AlreadyClosed)
@@ -153,9 +164,9 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 	)
 
 	save_initial_metadata! : Storage, Str, (SessionInfo -> Option({ title : Str, summary : Str })) => Try({}, Error)
-	save_initial_metadata! = |Storage.{ db, .. }, session, merge| transaction!(
-		db,
-		|| {
+	save_initial_metadata! = |storage, session, merge| event_transaction!(
+		storage,
+		|db| {
 			info = match Database.optional!(db, Queries.session_info({ id: session }))? {
 				Some(row) if row.deleted_at == None => row
 				_ => return Ok({})
@@ -181,9 +192,9 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 	}
 
 	rename_session! : Storage, Str, Option(Str) => Try(SessionInfo, Error)
-	rename_session! = |Storage.{ db, .. }, id, title| transaction!(
-		db,
-		|| {
+	rename_session! = |storage, id, title| event_transaction!(
+		storage,
+		|db| {
 			info = Database.one!(db, Queries.session_info({ id: id }))?
 			if info.kind != "worker" or info.deleted_at != None {
 				return Err(NotFound)
@@ -197,9 +208,9 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 	)
 
 	delete_session! : Storage, Str => Try({}, Error)
-	delete_session! = |Storage.{ db, .. }, id| transaction!(
-		db,
-		|| {
+	delete_session! = |storage, id| event_transaction!(
+		storage,
+		|db| {
 			info = Database.one!(db, Queries.session_info({ id: id }))?
 			if info.kind != "worker" {
 				return Err(NotFound)
@@ -438,6 +449,13 @@ initialize! = |db, target| {
 
 exec! : Sqlite.Connection, Str => Try({}, Storage.Error)
 exec! = |db, sql| Sqlite.exec!(db, sql).map_err(Database.connection_error)
+
+event_transaction! : Storage, (Sqlite.Connection => Try(a, Storage.Error)) => Try(a, Storage.Error)
+event_transaction! = |Storage.{ db, wake: wake!, .. }, action!| {
+	value = transaction!(db, || action!(db))?
+	wake!()
+	Ok(value)
+}
 
 # BEGIN may yield while waiting for a writer lock. Once it succeeds, the body must use only non-yielding SQLite effects.
 transaction! : Sqlite.Connection, (() => Try(a, Storage.Error)) => Try(a, Storage.Error)

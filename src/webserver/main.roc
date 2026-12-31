@@ -83,21 +83,47 @@ exit_status! = |result| match result {
 serve! : () => Try({}, Str)
 serve! = || {
 	Config.{ listen: address, token, openai_api_key, sessions_directory } = Config.load!()?
-	storage = Core.open_storage!(sessions_directory)?
-	pending = Core.pending_sessions!(storage)?
-	listener = HttpServer.bind!(address).map_err(|error| "Web server: ${Str.inspect(error)}")?
+	opened = Core.open_storage!(sessions_directory)?
 	inbox : Core.Inbox
 	inbox = Mailbox.new!()
-	match Task.run!(|| Core.run!(inbox, storage, openai_api_key, pending)) {
-		Ok({}) => {}
-		Err(error) => {
-			listener.close!()
+	storage = Core.with_wake(opened, inbox)
+	(listener, finished) = match start!(storage, inbox, address, openai_api_key) {
+		Ok(started) => started
+		Err(detail) => {
 			inbox.close!()
-			return Err("Could not start application: ${Str.inspect(error)}")
+			_ = Core.close_storage!(storage)
+			return Err(detail)
 		}
 	}
 	Stderr.line!("Listening on http://${address}")
 	result = listener.serve!(|request| respond!(storage, inbox, token, request))
+	# Close rejects new sends; priority wakes still run between accepted commands.
 	inbox.close!()
+	app_result = finished.receive!() ?? Err("Application stopped without reporting its status")
+	finished.close!()
+	app_result.map_err(|detail| "Application stopped: ${detail}")?
 	result.map_err(|error| "HTTP server: ${Str.inspect(error)}")
+}
+
+start! = |storage, inbox, address, key| {
+	initial = Core.boot!(storage).map_err(|detail| "Could not replay application history: ${detail}")?
+	listener = HttpServer.bind!(address).map_err(|error| "Web server: ${Str.inspect(error)}")?
+	finished = Mailbox.new!()
+	match Task.run!(
+		|| {
+			result = Core.run!(inbox, storage, key, initial)
+			_ = finished.send!(result)
+			if !result.is_ok() {
+				listener.close!()
+			}
+			{}
+		},
+	) {
+		Ok({}) => Ok((listener, finished))
+		Err(error) => {
+			listener.close!()
+			finished.close!()
+			Err("Could not start application: ${Str.inspect(error)}")
+		}
+	}
 }

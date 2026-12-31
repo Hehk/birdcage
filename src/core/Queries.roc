@@ -493,36 +493,6 @@ Queries := [].{
 		}
 	}
 
-	pending_session : { id : Str } -> Query([One], { id : Str })
-	pending_session = |args| {
-		sql =
-			\\SELECT id FROM sessions WHERE id = ?1 AND deleted_at IS NULL AND pending_input_id IS NOT NULL
-		{
-			sql,
-			params: [Text(args.id)],
-			mode: One,
-			parse: |row| match row {
-				[Text(v0)] => Ok({ id: v0 })
-				_ => Err(DecodeFailed("pending_session"))
-			},
-		}
-	}
-
-	pending_sessions : () -> Query([Many], { id : Str })
-	pending_sessions = || {
-		sql =
-			\\SELECT id FROM sessions WHERE deleted_at IS NULL AND pending_input_id IS NOT NULL ORDER BY id
-		{
-			sql,
-			params: [],
-			mode: Many,
-			parse: |row| match row {
-				[Text(v0)] => Ok({ id: v0 })
-				_ => Err(DecodeFailed("pending_sessions"))
-			},
-		}
-	}
-
 	remember_input : { input_id : Option(I64), session : Str } -> Command
 	remember_input = |args| {
 		sql =
