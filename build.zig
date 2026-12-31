@@ -89,8 +89,8 @@ fn addWasmTest(b: *std.Build, api: *std.Build.Module, libs: []const u8, step: *s
     tests.addRPath(.{ .cwd_relative = libs });
     tests.linkSystemLibrary("wasmtime", .{ .use_pkg_config = .no });
     const run = b.addRunArtifact(b.addTest(.{ .root_module = tests }));
-    for ([_][]const u8{ ".tools/roc/roc", "build/repl/wasm-host.o", "platform/repl/worker/main.roc", "platform/repl/worker/Tools.roc" }) |path| {
-        run.addFileInput(b.path(path));
+    for ([_][]const u8{ ".tools/roc/roc", "build/repl/wasm-host.o", "platform/repl/worker/main.roc", "platform/repl/worker/Tools.roc" }) |input| {
+        run.addFileInput(b.path(input));
     }
     step.dependOn(&run.step);
 }
