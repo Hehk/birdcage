@@ -36,3 +36,22 @@
      // Build echo.wasm—echo platform compiled to wasm32-freestanding.
      // Also serves as a regression test that the compile module stays wasm-compatible.
      {
+--- a/src/eval/interpreter.zig
++++ b/src/eval/interpreter.zig
+@@ -383,6 +383,8 @@
+     roc_ops: RocOps,
+     hosted_call_handler: ?HostedCallHandler,
+     expect_observer: ?ExpectObserver = null,
++    /// Match hosts that terminate on inline expect failure without changing test observation.
++    fail_fast_expects: bool = false,
+     /// Borrowed literal backings. Values the interpreter returns point into
+     /// these bytes, so their owner must outlive every such value, just as a
+     /// native program's readonly data outlives its calls.
+@@ -2676,6 +2678,7 @@
+                             self.invariantFailed("test expect reached the interpreter without an observer", .{});
+                         observer.observe(observer.context, site, cond_value != 0);
+                     } else if (cond_value == 0) {
++                        if (self.fail_fast_expects) return self.triggerCrash("expect failed");
+                         try self.roc_env.recordExpectFailure("expect failed", self.store.stmtRegion(current), self.store.stmtLoc(current));
+                         self.roc_ops.expectFailed("expect failed");
+                     }

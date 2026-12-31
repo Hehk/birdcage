@@ -101,7 +101,6 @@ fn resultText(ops: *RocOps, ok: bool, bytes: []const u8) Result {
 
 pub const Host = struct {
     allocator: std.mem.Allocator,
-    expect_failed: bool = false,
 
     pub fn rocOps(self: *Host) RocOps {
         return .{
@@ -153,8 +152,8 @@ pub const Host = struct {
     }
 
     fn dbg(_: *RocOps, _: [*]const u8, _: usize) callconv(.c) void {}
-    fn expectFailed(ops: *RocOps, _: [*]const u8, _: usize) callconv(.c) void {
-        fromOps(ops).expect_failed = true;
+    fn expectFailed(_: *RocOps, _: [*]const u8, _: usize) callconv(.c) void {
+        @trap();
     }
     fn crash(_: *RocOps, _: [*]const u8, _: usize) callconv(.c) void {
         @trap();

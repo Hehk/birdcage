@@ -148,6 +148,7 @@ fn execute(gpa: Allocator, view: *const lir.LirImage.ProgramView) !u64 {
         .dispatch = tools.dispatch,
     });
     defer interpreter.deinit();
+    interpreter.fail_fast_expects = true;
     data.install(&interpreter);
     data.ownByInterpreter(&interpreter);
 
@@ -166,8 +167,6 @@ fn execute(gpa: Allocator, view: *const lir.LirImage.ProgramView) !u64 {
         return err;
     };
     defer result.text.decref(&ops);
-    if (interpreter.getExpectFailures().len != 0) return fail(interpreter.getExpectFailures()[0].message);
-    if (host.expect_failed) return fail("Roc expect failed");
     const bytes = result.text.asSlice();
     if (bytes.len > output.len) return fail("Result exceeds 16384 bytes");
     @memcpy(output[0..bytes.len], bytes);

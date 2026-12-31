@@ -49,7 +49,18 @@ err(0, '_ = Tools.read!("must not run")?\nOk(42)', /type mismatch/i);
 err(0, 'Ok(missing)', /missing/);
 err(0, 'Ok(', /PARSE|SYNTAX|EXPECTED|UNFINISHED/i);
 assert.deepEqual(run(0, 'crash "stop here"'), { err: true, text: 'stop here' });
-err(0, 'expect 1 == 2\nOk("not reached successfully")', /expect/i);
+const failedExpect = { err: true, text: 'expect failed' };
+const afterExpect = run(0, 'expect 1 == 2\nTools.write!("note", "after")');
+assert.deepEqual(calls.splice(0), [], 'a failed expect must not dispatch tools');
+assert.deepEqual(afterExpect, failedExpect);
+assert.deepEqual(run(0, 'expect 1 == 2\ncrash "after expect"'), failedExpect);
+assert.deepEqual(run(0, `expect 1 == 2
+var $i = 0
+while $i < 2 {
+    $i = $i + 1
+    if $i == 1 { crash "entered loop after expect" } else { {} }
+}
+Ok("after loop")`), failedExpect);
 err(0, 'Tools.read!(Str.join_with(List.repeat("雪", 6000), ""))', /Tool request too large/);
 err(0, 'Ok(Str.join_with(List.repeat("雪", 6000), ""))', /Result exceeds 16384 bytes/);
 err(2, 'Ok("no")', /role/);
@@ -61,6 +72,7 @@ assert.deepEqual(calls.splice(0), []);
 
 ok(0, `path = "workspace/雪 and \\"quote\\".txt"
 content = "line 1\\nline 2"
+expect 1 == 1
 _ = Tools.write!(path, content)?
 _ = Tools.edit!(path, "line 1", "new text")?
 _ = Tools.bash!("printf demo")?
