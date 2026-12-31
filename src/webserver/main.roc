@@ -1,7 +1,8 @@
-app [main!] { core: "../core/main.roc", http: "../sync-http/main.roc", pf: platform "../../platform/webserver/main.roc" }
+app [main!] { core: "../core/main.roc", http: "../sync-http/main.roc", pf: platform "../../platform/webserver/main.roc", uuid: "../../lib/uuid/main.roc" }
 
 import Config
 import Events
+import Messages
 import Sessions
 import pf.Headers
 import pf.HttpServer
@@ -9,7 +10,6 @@ import pf.Mailbox
 import pf.Stderr
 import pf.Task
 import core.Core
-import core.Submit
 
 authenticate : Str, Headers -> Try({}, HttpServer.Response)
 authenticate = |token, headers| match headers.get_all("authorization") {
@@ -46,24 +46,11 @@ respond! = |storage, inbox, token, request| {
 			_ => method_not_allowed
 		}
 		["message"] => match request.method {
-			Post => message_response!(inbox, request)
+			Post => Messages.submit!(inbox, request)
 			_ => method_not_allowed
 		}
 		_ => HttpServer.plain(404, "Not found")
 	}
-}
-
-message_response! = |inbox, request| {
-	submission = match Submit.decode_message(request.body) {
-		Ok(value) => value
-		Err(InvalidMessage) => return Submit.invalid_message
-	}
-	result = Core.submit!(inbox, submission)
-	match result {
-		Err(SubmissionFailed(detail)) => Stderr.line!("Could not record submission: ${detail}")
-		_ => {}
-	}
-	Submit.response(result)
 }
 
 main! : List(Str) => I32

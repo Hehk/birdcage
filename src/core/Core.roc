@@ -1,9 +1,9 @@
 import App
 import AppRuntime
+import MessageDelivery
 import Migrations
 import Session
 import Storage
-import Submit
 import http.Feed
 
 Core := [].{
@@ -79,7 +79,8 @@ Core := [].{
 		result.map_err(session_error)
 	}
 
-	Submission : Submit.Submission
+	Submission : MessageDelivery.Request
+	SubmissionResult : AppRuntime.SubmissionResult
 	Inbox : AppRuntime.Inbox
 	submit! = AppRuntime.submit!
 	pending_sessions! = |storage| storage.pending_sessions!().map_err(Storage.error_message)

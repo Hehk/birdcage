@@ -5,22 +5,23 @@ import AgentIO
 import AgentSession
 import App
 import Conversation
+import MessageDelivery
 import Repl
 import RouterAgent
 import Session
 import Storage
 import WorkerAgent
-import Submit
 
 AppRuntime := [].{
 	Receipt : Try(Str, Str)
 	DeleteResult : Try({}, Storage.Error)
-	Inbox : Mailbox([Action(App.Action(Mailbox(Receipt))), Submit(Submit.Submission, Storage.Option(Mailbox(Submit.Result))), Delete(Str, Mailbox(DeleteResult))])
+	SubmissionResult : Try({}, [Closed, Conflict, UnknownSession, EmptyInstruction, SubmissionFailed(Str)])
+	Inbox : Mailbox([Action(App.Action(Mailbox(Receipt))), Submit(MessageDelivery.Request, Storage.Option(Mailbox(SubmissionResult))), Delete(Str, Mailbox(DeleteResult))])
 
-	submit! : Inbox, Submit.Submission => Submit.Result
-	submit! = |inbox, submission| match Submit.delivery(submission) {
-		Enqueue => inbox.send!(Submit(submission, None)).map_err(|Closed| Closed)
-		Await(_) => ask!(inbox, |reply| Submit(submission, Some(reply))) ?? Err(Closed)
+	submit! : Inbox, MessageDelivery.Request => SubmissionResult
+	submit! = |inbox, submission| match submission.client_message_id {
+		None => inbox.send!(Submit(submission, None)).map_err(|Closed| Closed)
+		Some(_) => ask!(inbox, |reply| Submit(submission, Some(reply))) ?? Err(Closed)
 	}
 
 	delete_session! : Inbox, Str => Try(DeleteResult, [Closed])
@@ -64,9 +65,27 @@ AppRuntime := [].{
 	}
 }
 
+submission_receipt : Try(MessageDelivery.RecordResult, Storage.Error) -> AppRuntime.SubmissionResult
+submission_receipt = |result| match result {
+	Ok(Conflict) => Err(Conflict)
+	Ok(_) => Ok({})
+	Err(NotFound) => Err(UnknownSession)
+	Err(EmptyInstruction) => Err(EmptyInstruction)
+	Err(error) => Err(SubmissionFailed(Storage.error_message(error)))
+}
+
+expect [
+	submission_receipt(Ok(Recorded("router"))) == Ok({}),
+	submission_receipt(Ok(Duplicate("router"))) == Ok({}),
+	submission_receipt(Ok(Conflict)) == Err(Conflict),
+	submission_receipt(Err(NotFound)) == Err(UnknownSession),
+	submission_receipt(Err(EmptyInstruction)) == Err(EmptyInstruction),
+	submission_receipt(Err(UnknownEvent("event 262 version 2"))) == Err(SubmissionFailed("Unexpected session event: event 262 version 2")),
+].all(|check| check)
+
 acknowledge! = |submission, reply, result| match reply {
 	Some(mailbox) => {
-		_ = mailbox.send!(Submit.receipt(result, Storage.error_message))
+		_ = mailbox.send!(submission_receipt(result))
 		{}
 	}
 	None => match result {

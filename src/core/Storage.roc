@@ -1,7 +1,7 @@
 import pf.Sqlite
 import Conversation
+import MessageDelivery
 import StoredEvent
-import Submit
 import Database
 import Queries
 import Migrations
@@ -76,15 +76,15 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 	record_pair! : Storage, SessionEvent.Event, (I64 -> SessionEvent.Event) => Try(I64, Error)
 	record_pair! = |Storage.{ db, .. }, first, second| transaction!(db, || append_pair!(db, first, second))
 
-	record_submission! : Storage, Str, Submit.Submission => Try(Submit.RecordResult, Error)
+	record_submission! : Storage, Str, MessageDelivery.Request => Try(MessageDelivery.RecordResult, Error)
 	record_submission! = |Storage.{ db, .. }, router, submission| transaction!(
 		db,
 		|| {
-			previous = match Submit.delivery(submission) {
-				Await(id) => Database.optional!(db, Queries.event_by_key({ event_key: id }))?
-				Enqueue => None
+			previous = match submission.client_message_id {
+				Some(id) => Database.optional!(db, Queries.event_by_key({ event_key: id }))?
+				None => None
 			}
-			match Submit.plan(router, submission, previous)? {
+			match MessageDelivery.plan(router, submission, previous)? {
 				Routed(session, event) => append!(db, event).map_ok(|_| Recorded(session))
 				Direct(session, event, instruction) => append_pair!(db, event, instruction).map_ok(|_| Recorded(session))
 				Duplicate(session) => Ok(Duplicate(session))
