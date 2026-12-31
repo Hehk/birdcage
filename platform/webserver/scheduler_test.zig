@@ -1,6 +1,10 @@
 const std = @import("std");
 const Scheduler = @import("scheduler.zig").Scheduler;
 
+test {
+    _ = @import("mailbox_test.zig");
+}
+
 const Gate = struct {
     entered: std.Io.Event = .unset,
     release: std.Io.Event = .unset,

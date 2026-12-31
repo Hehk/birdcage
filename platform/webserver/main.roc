@@ -28,6 +28,8 @@ platform "birdcage"
 		"roc_http_serve": HttpListener.serve_raw!,
 		"roc_mailbox_close": Mailbox.close!,
 		"roc_mailbox_new": Mailbox.new!,
+		"roc_mailbox_next": Mailbox.next_boxed!,
+		"roc_mailbox_notify": Mailbox.notify!,
 		"roc_mailbox_receive": Mailbox.receive_boxed!,
 		"roc_mailbox_send": Mailbox.send_boxed!,
 		"roc_process_monotonic_ms": Process.monotonic_ms!,
