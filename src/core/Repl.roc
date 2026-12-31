@@ -220,6 +220,8 @@ app_source = |body| {
 	"app [main!] { pf: platform \"platform/main.roc\" }\nimport pf.Tools\nmain! = |_input| {\n    ${indented}\n}\n"
 }
 
+max_compilation_file_bytes = 32 * 1024 * 1024
+
 build! : Repl.Agent, Str, Str, U64 => Try(List(U8), Repl.CompileError)
 build! = |agent, source, dir, deadline| {
 	(main, tools) = match agent {
@@ -227,28 +229,14 @@ build! = |agent, source, dir, deadline| {
 		Worker => (worker_main, worker_tools)
 	}
 	roc = File.real_path!(".tools/roc/roc").map_err(io_error)?
-	bridge = File.real_path!("build/repl/wasm-host.o").map_err(io_error)?
-	File.create_dir_all!("${dir}/platform").map_err(io_error)?
+	bridge = File.read_bytes!("build/repl/wasm-host.o", max_compilation_file_bytes).map_err(io_error)?
+	target_dir = "${dir}/platform/targets/wasm32"
+	File.create_dir_all!(target_dir).map_err(io_error)?
+	File.write!("${target_dir}/host.wasm", bridge).map_err(io_error)?
 	File.write!("${dir}/platform/main.roc", main.to_utf8()).map_err(io_error)?
 	File.write!("${dir}/platform/Tools.roc", tools.to_utf8()).map_err(io_error)?
 	File.write!("${dir}/repl.roc", app_source(source).to_utf8()).map_err(io_error)?
-	build = command!(dir, deadline, [roc, "build", "--jobs=1", "--no-cache", "--opt=dev", "--target=wasm32", "--output=script.a", "repl.roc"])?
-	match build.status {
-		0 => {}
-		1 | 2 => {
-			detail = if build.output.is_empty() {
-				"Roc compilation failed"
-			} else {
-				Str.from_utf8_lossy(build.output)
-			}
-			return Err(CompilationFailure(detail))
-		}
-		status => return Err(CompilerUnavailable("Roc build exited ${status.to_str()}"))
-	}
-	link = command!(dir, deadline, ["zig", "wasm-ld", "--threads=1", "--no-entry", "--export=run", "--export-memory", "--max-memory=4194304", bridge, "script.a", "-o", "guest.wasm"])?
-	if link.status != 0 {
-		return Err(CompilerUnavailable("Wasm linker exited ${link.status.to_str()}"))
-	}
+	compile_guest!(roc, dir, deadline)?
 	bytes = match File.read_bytes!("${dir}/guest.wasm", 1024 * 1024) {
 		Ok(bundle) => bundle
 		Err(FileTooBig) => return Err(CompilationFailure("Compiled bundle too large"))
@@ -260,28 +248,57 @@ build! = |agent, source, dir, deadline| {
 	Ok(bytes)
 }
 
-command! = |dir, deadline, argv| {
+compile_guest! = |roc, dir, deadline| {
 	now = Process.monotonic_ms!()
 	if now >= deadline {
 		return Err(CompilerUnavailable("Compilation timed out"))
 	}
 	path = Env.var!("PATH").map_err(|_| CompilerUnavailable("Missing PATH"))?
-	result = Process.run!(
-		argv,
+	{ status, output } = Process.run!(
+		[roc, "build", "--no-color", "--jobs=1", "--no-cache", "--opt=dev", "--target=wasm32", "--output=guest.wasm", "repl.roc"],
 		{
 			directory: dir,
 			env: [{ name: "HOME", value: dir }, { name: "TMPDIR", value: dir }, { name: "PATH", value: path }],
 			timeout_ms: deadline - now,
 			cpu_seconds: 25,
 			memory_bytes: 1024 * 1024 * 1024,
-			file_bytes: 32 * 1024 * 1024,
+			file_bytes: max_compilation_file_bytes,
 			output_bytes: 4096,
 		},
 	).map_err(|e| CompilerUnavailable(Str.inspect(e)))?
-	if result.status == 124 {
-		return Err(CompilerUnavailable("Compilation timed out"))
+	compiler_result(status, Str.from_utf8_lossy(output))
+}
+
+compiler_result = |status, detail| match status {
+	0 => Ok({})
+	1 | 2 => {
+		# The pinned CLI uses exit 1 for both source errors and link failures.
+		if detail.trim().ends_with("\n\nThe linker failed while building for target wasm32.\n\nError: LinkFailed") {
+			Err(CompilerUnavailable(detail))
+		} else {
+			Err(
+				CompilationFailure(
+					if detail.is_empty() {
+						"Roc compilation failed"
+					} else {
+						detail
+					},
+				),
+			)
+		}
 	}
-	Ok(result)
+	124 => Err(CompilerUnavailable("Compilation timed out"))
+	_ => Err(CompilerUnavailable("Roc build exited ${status.to_str()}"))
+}
+
+expect {
+	detail = "wasm-ld: error: unknown file type: host.wasm\n── ✗ linker failed ──\n\nThe linker failed while building for target wasm32.\n\nError: LinkFailed\n\n"
+	compiler_result(1, detail) == Err(CompilerUnavailable(detail))
+}
+
+expect {
+	detail = "Nothing is named missing in this scope.\n\n    missing(\"Error: LinkFailed\")\n    ^^^^^^^\n\n1 error and 0 warnings found.\n"
+	compiler_result(1, detail) == Err(CompilationFailure(detail))
 }
 
 candidate_rows : List(Storage.Candidate) -> Str

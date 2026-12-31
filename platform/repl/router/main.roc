@@ -14,8 +14,10 @@ platform "RouterRepl"
 	}
 	targets: {
 		wasm32: {
-			inputs: [app],
-			output: Archive,
+			inputs: ["host.wasm", app],
+			exports: ["run"],
+			maximum_memory: 4194304,
+			initial_stack_size: 65536,
 		},
 	}
 
