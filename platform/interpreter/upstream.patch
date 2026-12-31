@@ -1,0 +1,38 @@
+--- a/build.zig
++++ b/build.zig
+@@ -3426,3 +3426,35 @@
++    // Birdcage uses the same compiler and LIR interpreter as echo.wasm.
++    {
++        const wasm = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding });
++        const interpreter = b.addExecutable(.{
++            .name = "interpreter",
++            .root_module = b.createModule(.{
++                .root_source_file = b.path("src/echo_platform/birdcage.zig"),
++                .target = wasm,
++                .optimize = .small,
++                .strip = true,
++            }),
++        });
++        configureBackend(interpreter, wasm);
++        interpreter.stack_size = stack_budget.roc_stack_size;
++        interpreter.entry = .disabled;
++        interpreter.export_memory = true;
++        interpreter.root_module.export_symbol_names = &.{ "input_ptr", "run" };
++        interpreter.root_module.addImport("compile", roc_modules.compile);
++        interpreter.root_module.addImport("check", roc_modules.check);
++        interpreter.root_module.addImport("eval", roc_modules.eval);
++        interpreter.root_module.addImport("lir", roc_modules.lir);
++        interpreter.root_module.addImport("builtins", roc_modules.builtins);
++        interpreter.root_module.addImport("layout", roc_modules.layout);
++        interpreter.root_module.addImport("reporting", roc_modules.reporting);
++        interpreter.root_module.addImport("WasmFilesystem", b.createModule(.{
++            .root_source_file = b.path("src/playground_wasm/WasmFilesystem.zig"),
++            .imports = &.{.{ .name = "ctx", .module = roc_modules.ctx }},
++        }));
++        b.step("build-birdcage-interpreter", "Build Birdcage's interpreter.wasm")
++            .dependOn(&b.addInstallFile(interpreter.getEmittedBin(), "interpreter.wasm").step);
++    }
++
+     // Build echo.wasm—echo platform compiled to wasm32-freestanding.
+     // Also serves as a regression test that the compile module stays wasm-compatible.
+     {
