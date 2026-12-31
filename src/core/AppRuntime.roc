@@ -4,14 +4,13 @@ import pf.Stderr
 import AgentIO
 import AgentSession
 import App
-import events.Conversation
+import Conversation
 import Repl
 import RouterAgent
 import Session
-import events.SessionEvent
 import Storage
 import WorkerAgent
-import server.Submit
+import Submit
 
 AppRuntime := [].{
 	Receipt : Try(Str, Str)
@@ -233,7 +232,7 @@ is_tool_call = |row| match row.event {
 	_ => False
 }
 
-turn_changes : Str, I64, AgentSession.Write -> List(SessionEvent.Change)
+turn_changes : Str, I64, AgentSession.Write -> List(Storage.TurnChange)
 turn_changes = |session, turn, write| match write {
 	Accept(items) => {
 		replies = items.map(|item| Reply(item))
@@ -310,7 +309,7 @@ deliver! = |storage, { via, to, content }| {
 		Summary(from, _) => {
 			report = { session_id: to, worker_id: from, summary: content }
 			id = storage.record!(ReportReceived(report)).map_err(Storage.error_message)?
-			return Ok({ id, message: { role: Worker, content: SessionEvent.report_text(report) } })
+			return Ok({ id, message: { role: Worker, content: Conversation.report_text(report) } })
 		}
 		Create(turn, _) | To(turn, _) => {
 			source = storage.turn_input!(App.router_session_id, turn).map_err(Storage.error_message)?

@@ -1,5 +1,5 @@
 import AgentIO
-import events.Conversation
+import Conversation
 import OpenAI
 import "../../platform/repl/worker/Tools.roc" as worker_tools : Str
 

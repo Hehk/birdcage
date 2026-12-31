@@ -1,3 +1,5 @@
+import events.SessionEvent
+
 Conversation := {
 	history : List(Item),
 	inbox : List(Message),
@@ -6,15 +8,18 @@ Conversation := {
 }.{
 	Role : [User, Worker, Direct, Developer]
 	Message : { role : Role, content : Str }
-	Tool : [Repl({ source : Str })]
+	Tool : SessionEvent.Tool
 	ToolCall : { call_id : Str, tool : Tool }
 	PendingCall : { event_id : I64, call : ToolCall }
-	Phase : [Commentary, FinalAnswer, Unspecified]
+	Phase : SessionEvent.Phase
 	# Reasoning is opaque replay data. Only the model provider interprets it.
 	Reply : [Assistant(Str, Phase), ToolCall(ToolCall), Reasoning(Str)]
 	Block : List(Reply)
 	Event : [Message(Message), Assistant(Str, Phase), Reasoning(Str), Call(I64, ToolCall), ToolResult({ call_event_id : I64, output : Str }), Finished(Try({}, Str))]
 	Item : [Message(Message), Assistant(Str, Phase), Reasoning(Str), Call(ToolCall), ToolResult({ call_id : Str, output : Str }), Failure(Str)]
+
+	report_text : { session_id : Str, worker_id : Str, summary : Str } -> Str
+	report_text = |{ worker_id, summary, .. }| Json.to_str({ session_id: worker_id, summary })
 
 	role_name : Role -> Str
 	role_name = |role| match role {
@@ -174,4 +179,9 @@ expect {
 expect {
 	log = [Call(10, { call_id: "a", tool: Repl({ source: "1" }) }), ToolResult({ call_event_id: 11, output: "wrong" })]
 	Conversation.init([]).apply(log).is_err()
+}
+
+expect {
+	text = \\{"session_id":"worker","summary":"done"}
+	Conversation.report_text({ session_id: "router", worker_id: "worker", summary: "done" }) == text
 }

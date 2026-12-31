@@ -1,5 +1,5 @@
 import pf.Http
-import events.Conversation
+import Conversation
 import ToolCodec
 
 # Read the discriminator, then decode the matching record from the same JSON cursor.

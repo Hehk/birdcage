@@ -1,1 +1,1 @@
-package [Conversation, SessionEvent, Sync] {}
+package [SessionEvent, Sync] {}

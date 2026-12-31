@@ -1,4 +1,4 @@
-app [main!] { core: "../core/main.roc", pf: platform "../../platform/webserver/main.roc", server: "../sync-server/main.roc" }
+app [main!] { core: "../core/main.roc", http: "../sync-http/main.roc", pf: platform "../../platform/webserver/main.roc" }
 
 import Config
 import Events
@@ -9,7 +9,7 @@ import pf.Mailbox
 import pf.Stderr
 import pf.Task
 import core.Core
-import server.Submit
+import core.Submit
 
 authenticate : Str, Headers -> Try({}, HttpServer.Response)
 authenticate = |token, headers| match headers.get_all("authorization") {

@@ -1,8 +1,8 @@
-import Conversation
-
 SessionEvent := [].{
 	Encoded(cursor, encoding) : JsonValue(cursor, encoding)
 	Option(a) : [None, Some(a)]
+	Phase : [Commentary, FinalAnswer, Unspecified]
+	Tool : [Repl({ source : Str })]
 	Event : [
 		SessionCreated({ session_id : Str, kind : [Router, Worker], title : Option(Str) }),
 		InitialMetadata({ session_id : Str, title : Str, summary : Str }),
@@ -13,25 +13,13 @@ SessionEvent := [].{
 		DirectSubmitted({ session_id : Str, to : Str, content : Str, client_message_id : Option(Str) }),
 		InstructionReceived({ session_id : Str, source : I64, content : Str, client_message_id : Option(Str) }),
 		TurnStarted({ session_id : Str, input_id : I64 }),
-		AssistantMessage({ session_id : Str, turn_id : I64, parent_id : I64, content : Str, phase : Conversation.Phase }),
+		AssistantMessage({ session_id : Str, turn_id : I64, parent_id : I64, content : Str, phase : Phase }),
 		ReasoningReceived({ session_id : Str, turn_id : I64, parent_id : I64, content : Str }),
-		ToolCalled({ session_id : Str, turn_id : I64, parent_id : I64, call_id : Str, tool : Conversation.Tool }),
+		ToolCalled({ session_id : Str, turn_id : I64, parent_id : I64, call_id : Str, tool : Tool }),
 		ToolReturned({ session_id : Str, turn_id : I64, parent_id : I64, call_event_id : I64, output : Str }),
 		TurnSucceeded({ session_id : Str, turn_id : I64, parent_id : I64, input_id : I64 }),
 		TurnFailed({ session_id : Str, turn_id : I64, parent_id : I64, input_id : I64, detail : Str }),
 	]
-
-	Change : [Reply(Conversation.Reply), Result(I64, Str), Succeeded, Failed(Str)]
-
-	turn_event : Str, I64, I64, I64, Change -> Event
-	turn_event = |session_id, turn_id, input_id, parent_id, change| match change {
-		Reply(Assistant(content, phase)) => AssistantMessage({ session_id, turn_id, parent_id, content, phase })
-		Reply(Reasoning(content)) => ReasoningReceived({ session_id, turn_id, parent_id, content })
-		Reply(ToolCall({ call_id, tool })) => ToolCalled({ session_id, turn_id, parent_id, call_id, tool })
-		Result(call_event_id, output) => ToolReturned({ session_id, turn_id, parent_id, call_event_id, output })
-		Succeeded => TurnSucceeded({ session_id, turn_id, parent_id, input_id })
-		Failed(detail) => TurnFailed({ session_id, turn_id, parent_id, input_id, detail })
-	}
 
 	version : I64
 	version = 1
@@ -77,8 +65,6 @@ SessionEvent := [].{
 		decode_fields(read(encoded)?)
 	}
 
-	report_text : { session_id : Str, worker_id : Str, summary : Str } -> Str
-	report_text = |{ worker_id, summary, .. }| Json.to_str({ session_id: worker_id, summary })
 }
 
 check_version = |stored_version| if stored_version == SessionEvent.version {
@@ -208,11 +194,6 @@ expect {
 	data =
 		\\{"payload":{"session_id":"worker","turn_id":9007199254740993,"parent_id":9223372036854775807,"content":"done \\uD83D\\uDCAC","phase":"FinalAnswer"},"kind":"AssistantMessage"}
 	SessionEvent.decode(1, data) == Ok(AssistantMessage({ session_id: "worker", turn_id: 9007199254740993, parent_id: 9223372036854775807, content: "done 💬", phase: FinalAnswer }))
-}
-
-expect {
-	text = \\{"session_id":"worker","summary":"done"}
-	SessionEvent.report_text({ session_id: "router", worker_id: "worker", summary: "done" }) == text
 }
 
 expect {

@@ -1,5 +1,5 @@
 import AgentIO
-import events.Conversation
+import Conversation
 import "../../platform/repl/router/Tools.roc" as router_tools : Str
 
 RouterAgent := [].{

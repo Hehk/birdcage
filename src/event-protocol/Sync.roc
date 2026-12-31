@@ -3,7 +3,7 @@ import SessionEvent
 Sync := {
 	committed_cursor : I64,
 	request_id : U64,
-	phase : [Idle, Fetching(U64), Applying(U64, I64, Bool)],
+	phase : [Idle, Fetching, Applying(I64, Bool)],
 }.{
 
 	## Entries contain already-decoded events. A source may lack an event key or timestamp.
@@ -15,19 +15,13 @@ Sync := {
 	Failure : [Busy, FetchFailure, InvalidBatch, ApplyFailure]
 	Effect : [None, Fetch(U64, I64), Apply(U64, Page), Synced(I64), Failed(Failure)]
 
-	## Use the stored cursor for this history, or zero for a fresh cache. Discard callbacks from before init.
+	## Use the stored cursor for this history, or zero for a fresh cache.
+	## Discard pending callbacks across init: request IDs restart.
 	init : I64 -> Sync
 	init = |committed_cursor| Sync.{ committed_cursor, request_id: 0, phase: Idle }
 
 	cursor : Sync -> I64
 	cursor = |state| state.committed_cursor
-
-	## A source can check this before decoding a result.
-	awaiting_batch : Sync, U64 -> Bool
-	awaiting_batch = |state, id| match state.phase {
-		Fetching(pending) => pending == id
-		_ => False
-	}
 
 	## Commit the full page and proposed cursor atomically before acknowledging Apply.
 	update : Sync, Action -> (Sync, Effect)
@@ -36,13 +30,12 @@ Sync := {
 			Idle => fetch(state)
 			_ => (state, Failed(Busy))
 		}
-		BatchResult(id, result) => if awaiting_batch(state, id) {
-			receive({ ..state, phase: Idle }, id, result)
-		} else {
-			(state, None)
+		BatchResult(id, result) => match state.phase {
+			Fetching if state.request_id == id => receive({ ..state, phase: Idle }, result)
+			_ => (state, None)
 		}
 		ApplyResult(id, success) => match state.phase {
-			Applying(pending, proposed, has_more) if pending == id => {
+			Applying(proposed, has_more) if state.request_id == id => {
 				idle = { ..state, phase: Idle }
 				if !success {
 					return (idle, Failed(ApplyFailure))
@@ -62,11 +55,11 @@ Sync := {
 fetch : Sync -> (Sync, Sync.Effect)
 fetch = |state| {
 	id = state.request_id + 1
-	({ ..state, request_id: id, phase: Fetching(id) }, Fetch(id, state.committed_cursor))
+	({ ..state, request_id: id, phase: Fetching }, Fetch(id, state.committed_cursor))
 }
 
-receive : Sync, U64, Sync.BatchResult -> (Sync, Sync.Effect)
-receive = |idle, id, result| match result {
+receive : Sync, Sync.BatchResult -> (Sync, Sync.Effect)
+receive = |idle, result| match result {
 	Err(FetchFailure) => (idle, Failed(FetchFailure))
 	Err(InvalidBatch) => (idle, Failed(InvalidBatch))
 	Ok({ events, has_more }) => {
@@ -79,12 +72,12 @@ receive = |idle, id, result| match result {
 		} else {
 			var $cursor = idle.committed_cursor
 			for entry in events {
-				if entry.event_id <= 0 or entry.event_id <= $cursor or entry.version <= 0 {
+				if entry.event_id <= 0 or entry.event_id <= $cursor or entry.version != SessionEvent.version {
 					return (idle, Failed(InvalidBatch))
 				}
 				$cursor = entry.event_id
 			}
-			({ ..idle, phase: Applying(id, $cursor, has_more) }, Apply(id, { cursor: $cursor, events, has_more }))
+			({ ..idle, phase: Applying($cursor, has_more) }, Apply(idle.request_id, { cursor: $cursor, events, has_more }))
 		}
 	}
 }
@@ -113,10 +106,22 @@ expect {
 	(next, next_after) = fetch_info(continuation)
 	(continuing, stale) = Sync.update(committed, BatchResult(id, Ok(batch)))
 	(done, finished) = Sync.update(continuing, BatchResult(next, Ok({ events: [], has_more: False })))
-	after == 2 and next != id and next_after == large and
-		busy_fetch == Failed(Busy) and premature == None and busy_apply == Failed(Busy) and duplicate == None and wrong_ack == None and stale == None and
-			applied == Apply(id, { cursor: large, events: batch.events, has_more: True }) and
-				Sync.cursor(applying) == 2 and Sync.cursor(committed) == large and finished == Synced(large) and Sync.cursor(done) == large
+	[
+		after == 2,
+		next != id,
+		next_after == large,
+		busy_fetch == Failed(Busy),
+		premature == None,
+		busy_apply == Failed(Busy),
+		duplicate == None,
+		wrong_ack == None,
+		stale == None,
+		applied == Apply(id, { cursor: large, events: batch.events, has_more: True }),
+		Sync.cursor(applying) == 2,
+		Sync.cursor(committed) == large,
+		finished == Synced(large),
+		Sync.cursor(done) == large,
+	].all(|check| check)
 }
 
 expect {
@@ -131,15 +136,31 @@ expect {
 	(waiting, stale) = Sync.update(retrying, ApplyResult(id, True))
 	(reapplied, replay) = Sync.update(waiting, BatchResult(next, Ok(batch)))
 	(done, finished) = Sync.update(reapplied, ApplyResult(next, True))
-	failure == Failed(ApplyFailure) and stale == None and after == 3 and next != id and
-		replay == Apply(next, { cursor: 9, events: [entry], has_more: False }) and finished == Synced(9) and Sync.cursor(done) == 9
+	[
+		failure == Failed(ApplyFailure),
+		stale == None,
+		after == 3,
+		next != id,
+		replay == Apply(next, { cursor: 9, events: [entry], has_more: False }),
+		finished == Synced(9),
+		Sync.cursor(done) == 9,
+	].all(|check| check)
 }
 
 expect {
 	entry = { event_id: 9, event_key: None, created_at: None, version: 1, event: SessionDeleted({ session_id: "worker" }) }
 	(fetching, first) = Sync.update(Sync.init(3), Sync)
 	(id, _) = fetch_info(first)
-	[Ok({ events: [], has_more: True }), Ok({ events: [entry, entry], has_more: False }), Ok({ events: [entry, { ..entry, event_id: 8 }], has_more: False }), Ok({ events: [{ ..entry, event_id: 3 }], has_more: False }), Ok({ events: [{ ..entry, version: 0 }], has_more: False }), Err(InvalidBatch), Err(FetchFailure)].all(
+	[
+		Ok({ events: [], has_more: True }),
+		Ok({ events: [entry, entry], has_more: False }),
+		Ok({ events: [entry, { ..entry, event_id: 8 }], has_more: False }),
+		Ok({ events: [{ ..entry, event_id: 3 }], has_more: False }),
+		Ok({ events: [{ ..entry, version: 0 }], has_more: False }),
+		Ok({ events: [{ ..entry, version: SessionEvent.version + 1 }], has_more: False }),
+		Err(InvalidBatch),
+		Err(FetchFailure),
+	].all(
 		|result| {
 			(failed, effect) = Sync.update(fetching, BatchResult(id, result))
 			(_, retry) = Sync.update(failed, Sync)

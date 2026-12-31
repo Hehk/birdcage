@@ -1,1 +1,1 @@
-package [Core, RouterAgent] { events: "../event-protocol/main.roc", pf: platform "../../platform/webserver/main.roc", server: "../sync-server/main.roc", uuid: "../../lib/uuid/main.roc", wire: "../repl-protocol/main.roc" }
+package [Core, RouterAgent, Submit] { events: "../event-protocol/main.roc", http: "../sync-http/main.roc", pf: platform "../../platform/webserver/main.roc", uuid: "../../lib/uuid/main.roc", wire: "../repl-protocol/main.roc" }

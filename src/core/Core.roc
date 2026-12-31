@@ -3,8 +3,8 @@ import AppRuntime
 import Migrations
 import Session
 import Storage
-import server.Feed
-import server.Submit
+import Submit
+import http.Feed
 
 Core := [].{
 	open_storage! : Str => Try(Storage, Str)

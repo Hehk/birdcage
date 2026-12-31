@@ -1,8 +1,7 @@
 import pf.Sqlite
-import server.Feed
-import server.StoredEvent
-import server.Submit
-import events.Conversation
+import Conversation
+import StoredEvent
+import Submit
 import Database
 import Queries
 import Migrations
@@ -33,7 +32,6 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 		}
 	}
 
-	replay_page! : Storage, I64, I64 => Try(List(Feed.EventRow), Error)
 	replay_page! = |Storage.{ db, .. }, after_id, page_size| Database.many!(db, Queries.replay_page({ after_id, page_size }))
 
 	rebuild! : Storage => Try({}, Error)
@@ -134,7 +132,8 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 		},
 	)
 
-	append_events! : Storage, Str, I64, List(SessionEvent.Change) => Try([Appended(List({ id : I64, event : SessionEvent.Event })), AlreadyClosed], Error)
+	TurnChange : [Reply(Conversation.Reply), Result(I64, Str), Succeeded, Failed(Str)]
+	append_events! : Storage, Str, I64, List(TurnChange) => Try([Appended(List({ id : I64, event : SessionEvent.Event })), AlreadyClosed], Error)
 	append_events! = |Storage.{ db, .. }, session, turn, changes| transaction!(
 		db,
 		|| {
@@ -145,7 +144,7 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 			var $parent = state.tail_id
 			var $appended = []
 			for change in changes {
-				event = SessionEvent.turn_event(session, turn, state.input_id, $parent, change)
+				event = turn_event(session, turn, state.input_id, $parent, change)
 				$parent = append!(db, event)?
 				$appended = $appended.append({ id: $parent, event })
 			}
@@ -271,6 +270,16 @@ Storage := { db : Sqlite.Connection, directory : Str }.{
 	}
 }
 
+turn_event : Str, I64, I64, I64, Storage.TurnChange -> SessionEvent.Event
+turn_event = |session_id, turn_id, input_id, parent_id, change| match change {
+	Reply(Assistant(content, phase)) => AssistantMessage({ session_id, turn_id, parent_id, content, phase })
+	Reply(Reasoning(content)) => ReasoningReceived({ session_id, turn_id, parent_id, content })
+	Reply(ToolCall({ call_id, tool })) => ToolCalled({ session_id, turn_id, parent_id, call_id, tool })
+	Result(call_event_id, output) => ToolReturned({ session_id, turn_id, parent_id, call_event_id, output })
+	Succeeded => TurnSucceeded({ session_id, turn_id, parent_id, input_id })
+	Failed(detail) => TurnFailed({ session_id, turn_id, parent_id, input_id, detail })
+}
+
 append_pair! = |db, first, second| {
 	id = append!(db, first)?
 	append!(db, second(id))
@@ -316,7 +325,7 @@ apply_event! = |db, event_id, stamp, event| match event {
 	SessionRenamed({ session_id, title }) => Database.one!(db, Queries.rename_session({ id: session_id, title, stamp })).map_ok(|_| {})
 	SessionDeleted({ session_id }) => Database.one!(db, Queries.delete_session({ id: session_id, stamp })).map_ok(|_| {})
 	UserReceived({ session_id, content, .. }) => receive!(db, session_id, event_id, "user", content, None)
-	ReportReceived(report) => receive!(db, report.session_id, event_id, "worker", SessionEvent.report_text(report), None)
+	ReportReceived(report) => receive!(db, report.session_id, event_id, "worker", Conversation.report_text(report), None)
 	InstructionReceived({ session_id, content, source, .. }) => receive!(db, session_id, event_id, "user", content, Some(source))
 	DirectSubmitted({ session_id, content, .. }) => save!(db, message_row(event_id, session_id, "user", content))
 	TurnStarted({ session_id, input_id }) => {

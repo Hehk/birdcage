@@ -1,7 +1,7 @@
 import core.Core
 import pf.HttpServer
 import pf.Stderr
-import server.Feed
+import http.Feed
 
 Events := [].{
 	list! = |storage, query| {
