@@ -185,15 +185,31 @@ fn generateQueries(roc: Roc, config: *std.Build.Step, migrations: *std.Build.Ste
     stage.addFileArg(plugin);
     stage.addArg("build/sqlc-gen-roc");
 
-    const sqlc = b.addSystemCommand(&.{ ".tools/sqlc", "generate" });
+    const inputs = b.addWriteFiles();
+    inputs.step.dependOn(config);
+    _ = inputs.addCopyFile(b.path("sqlc.yaml"), "sqlc.yaml");
+    for ([_][]const u8{ "src/core/sql", "migrations" }) |dir| {
+        _ = inputs.addCopyDirectory(b.path(dir), dir, .{});
+    }
+
+    const sqlc = b.addSystemCommand(&.{
+        "sh", "-c", "rm -f build/Queries.roc && \"$1\" generate && cp build/Queries.roc \"$2\"", "sqlc",
+    });
+    sqlc.setName("generate SQL queries");
     sqlc.setCwd(b.path("."));
-    sqlc.step.dependOn(config);
     sqlc.step.dependOn(migrations);
     sqlc.step.dependOn(&stage.step);
+    sqlc.addFileArg(b.path(".tools/sqlc"));
+    const queries = sqlc.addOutputFileArg("Queries.roc");
+    // Zig hashes the path of a directory argument; this snapshot's path tracks its contents.
+    sqlc.addDirectoryArg(inputs.getDirectory());
+    sqlc.addFileInput(plugin);
+    sqlc.addFileInput(b.path(".tools/roc/roc"));
 
-    const copy = b.addSystemCommand(&.{ "install", "-C", "-m644", "build/Queries.roc", "src/core/Queries.roc" });
+    const copy = b.addSystemCommand(&.{ "install", "-C", "-m644" });
     copy.setCwd(b.path("."));
-    copy.step.dependOn(&sqlc.step);
+    copy.addFileArg(queries);
+    copy.addArg("src/core/Queries.roc");
     return &copy.step;
 }
 
