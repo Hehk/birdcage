@@ -4,8 +4,11 @@ pub fn build(b: *std.Build) void {
     const roc = Roc.init(b);
     const config_only = b.option(bool, "config-only", "Configure without server dependencies") orelse false;
     const config = b.step("config", "Generate or check project configuration");
-    config.dependOn(runConfig(roc, config_only));
-    if (config_only) return;
+    config.dependOn(runConfig(roc));
+    if (config_only) {
+        b.default_step = config;
+        return;
+    }
 
     const pkg_config = envOr(b, "PKG_CONFIG", "pkg-config");
     requirePkg(b, pkg_config, "libcurl", "7.85");
@@ -30,7 +33,7 @@ pub fn build(b: *std.Build) void {
     addTests(b, install, wasm_tests, roc);
 }
 
-fn runConfig(roc: Roc, forward_args: bool) *std.Build.Step {
+fn runConfig(roc: Roc) *std.Build.Step {
     const b = roc.b;
     const host = b.addObject(.{
         .name = "roc-config-host",
@@ -54,7 +57,7 @@ fn runConfig(roc: Roc, forward_args: bool) *std.Build.Step {
     run.setName("render project config");
     run.addArg("--opt=interpreter");
     run.addFileArg(b.path("config/main.roc"));
-    if (forward_args) run.addPassthruArgs();
+    run.addPassthruArgs();
     run.step.dependOn(&stage.step);
     return &run.step;
 }
