@@ -192,19 +192,25 @@ fn generateQueries(roc: Roc, config: *std.Build.Step, migrations: *std.Build.Ste
         _ = inputs.addCopyDirectory(b.path(dir), dir, .{});
     }
 
-    const sqlc = b.addSystemCommand(&.{
-        "sh", "-c", "rm -f build/Queries.roc && \"$1\" generate && cp build/Queries.roc \"$2\"", "sqlc",
-    });
+    const generate =
+        \\work=$(mktemp -d)
+        \\trap 'rm -rf -- "$work"' EXIT
+        \\cp -R . "$work"
+        \\mkdir -p "$work/build" "$work/.tools/roc"
+        \\ln -s "$2" "$work/build/sqlc-gen-roc"
+        \\ln -s "$3" "$work/.tools/roc/roc"
+        \\(cd "$work" && "$1" generate)
+        \\cp "$work/build/Queries.roc" "$4"
+    ;
+    const sqlc = b.addSystemCommand(&.{ "sh", "-ec", generate, "sqlc" });
     sqlc.setName("generate SQL queries");
-    sqlc.setCwd(b.path("."));
+    sqlc.setCwd(inputs.getDirectory());
     sqlc.step.dependOn(migrations);
     sqlc.step.dependOn(&stage.step);
-    sqlc.addFileArg(b.path(".tools/sqlc"));
+    sqlc.addFileArg2(b.path(".tools/sqlc"), .{ .make_absolute = true });
+    sqlc.addFileArg2(plugin, .{ .make_absolute = true });
+    sqlc.addFileArg2(b.path(".tools/roc/roc"), .{ .make_absolute = true });
     const queries = sqlc.addOutputFileArg("Queries.roc");
-    // Zig hashes the path of a directory argument; this snapshot's path tracks its contents.
-    sqlc.addDirectoryArg(inputs.getDirectory());
-    sqlc.addFileInput(plugin);
-    sqlc.addFileInput(b.path(".tools/roc/roc"));
 
     const copy = b.addSystemCommand(&.{ "install", "-C", "-m644" });
     copy.setCwd(b.path("."));
