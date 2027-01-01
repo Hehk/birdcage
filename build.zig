@@ -1,6 +1,12 @@
 const std = @import("std");
 
 pub fn build(b: *std.Build) void {
+    const roc = Roc.init(b);
+    const config_only = b.option(bool, "config-only", "Configure without server dependencies") orelse false;
+    const config = b.step("config", "Generate or check project configuration");
+    config.dependOn(runConfig(roc, config_only));
+    if (config_only) return;
+
     const pkg_config = envOr(b, "PKG_CONFIG", "pkg-config");
     requirePkg(b, pkg_config, "libcurl", "7.85");
     requirePkg(b, pkg_config, "sqlite3", "3.53.0");
@@ -8,7 +14,6 @@ pub fn build(b: *std.Build) void {
     const wasm_lib = requiredEnv(b, "WASMTIME_LIB");
     const wasm_api = wasmtimeApi(b);
     const install = b.getInstallStep();
-    const roc = Roc.init(b);
 
     const archive = rocServerArchive(roc);
     const host = nativeHost(b, pkg_config, wasm_api, roc);
@@ -21,6 +26,35 @@ pub fn build(b: *std.Build) void {
 
     const wasm_tests = addWasmTests(b, wasm_api, wasm_lib);
     addTests(b, install, wasm_tests, roc);
+}
+
+fn runConfig(roc: Roc, forward_args: bool) *std.Build.Step {
+    const b = roc.b;
+    const host = b.addObject(.{
+        .name = "roc-config-host",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("lib/roc-config/host.zig"),
+            .target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .musl }),
+            .optimize = .ReleaseSmall,
+            .imports = &.{.{ .name = "abi", .module = b.createModule(.{
+                .root_source_file = roc.bindings("lib/roc-config"),
+            }) }},
+        }),
+    });
+    host.bundle_compiler_rt = true;
+
+    const stage = b.addSystemCommand(&.{ "install", "-DC", "-m644" });
+    stage.setCwd(b.path("."));
+    stage.addFileArg(host.getEmittedBin());
+    stage.addArg("lib/roc-config/targets/x64musl/host.o");
+
+    const run = roc.command("run");
+    run.setName("render project config");
+    run.addArg("--opt=interpreter");
+    run.addFileArg(b.path("config/main.roc"));
+    if (forward_args) run.addPassthruArgs();
+    run.step.dependOn(&stage.step);
+    return &run.step;
 }
 
 fn nativeHost(b: *std.Build, pkg_config: []const u8, wasm_api: *std.Build.Module, roc: Roc) *std.Build.Step.Compile {

@@ -4,9 +4,8 @@ setup:
     @bash scripts/setup.sh
 
 [positional-arguments]
-config *args: setup
-    @ROC=.tools/roc/roc .tools/roc/roc lib/roc-config/build.roc config/main.roc build/roc-config
-    @build/roc-config "$@"
+config *args:
+    @zig build config -Dconfig-only -- "$@"
 
 build:
     @zig build
@@ -31,4 +30,4 @@ lint: setup
     @.tools/roc/roc scripts/lint.roc
 
 clean:
-    @rm -rf build .zig-cache zig-out
+    @rm -rf build .zig-cache zig-out lib/roc-config/targets
