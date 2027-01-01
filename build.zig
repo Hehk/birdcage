@@ -1,10 +1,68 @@
 const std = @import("std");
 
 pub fn build(b: *std.Build) void {
+    const roc = Roc.init(b);
+    const config_only = b.option(bool, "config-only", "Configure without server dependencies") orelse false;
+    const config = b.step("config", "Generate or check project configuration");
+    config.dependOn(runConfig(roc));
+    if (config_only) {
+        b.default_step = config;
+        return;
+    }
+
     const pkg_config = envOr(b, "PKG_CONFIG", "pkg-config");
     requirePkg(b, pkg_config, "libcurl", "7.85");
     requirePkg(b, pkg_config, "sqlite3", "3.53.0");
 
+    const wasm_lib = requiredEnv(b, "WASMTIME_LIB");
+    const wasm_api = wasmtimeApi(b);
+    const install = b.getInstallStep();
+
+    const archive = rocServerArchive(roc, config);
+    const host = nativeHost(b, pkg_config, wasm_api, roc);
+    const name = "birdcage-server";
+    const server = linkWithHost(b, pkg_config, wasm_lib, host, archive, name);
+    install.dependOn(&b.addInstallFileWithDir(server, .prefix, name).step);
+
+    const bridge = wasmBridge(b, roc);
+    const bridge_install = b.addInstallFileWithDir(bridge, .prefix, "repl/wasm-host.o");
+    bridge_install.step.dependOn(config);
+    install.dependOn(&bridge_install.step);
+
+    const wasm_tests = addWasmTests(b, wasm_api, wasm_lib);
+    addTests(b, install, wasm_tests, roc);
+}
+
+fn runConfig(roc: Roc) *std.Build.Step {
+    const b = roc.b;
+    const host = b.addObject(.{
+        .name = "roc-config-host",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("lib/roc-config/host.zig"),
+            .target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .musl }),
+            .optimize = .ReleaseSmall,
+            .imports = &.{.{ .name = "abi", .module = b.createModule(.{
+                .root_source_file = roc.bindings("lib/roc-config"),
+            }) }},
+        }),
+    });
+    host.bundle_compiler_rt = true;
+
+    const stage = b.addSystemCommand(&.{ "install", "-DC", "-m644" });
+    stage.setCwd(b.path("."));
+    stage.addFileArg(host.getEmittedBin());
+    stage.addArg("lib/roc-config/targets/x64musl/host.o");
+
+    const run = roc.command("run");
+    run.setName("render project config");
+    run.addArg("--opt=interpreter");
+    run.addFileArg(b.path("config/main.roc"));
+    run.addPassthruArgs();
+    run.step.dependOn(&stage.step);
+    return &run.step;
+}
+
+fn nativeHost(b: *std.Build, pkg_config: []const u8, wasm_api: *std.Build.Module, roc: Roc) *std.Build.Step.Compile {
     const native = b.addTranslateC(.{
         .root_source_file = b.path("platform/webserver/native.h"),
         .target = b.graph.host,
@@ -13,12 +71,8 @@ pub fn build(b: *std.Build) void {
     native.addCFlags(pkgFlags(b, pkg_config, "--cflags"));
 
     const abi = b.createModule(.{
-        .root_source_file = b.path("build/roc_platform_abi.zig"),
+        .root_source_file = roc.bindings("platform/webserver"),
     });
-    const wasm_bridge = wasmBridge(b);
-    b.getInstallStep().dependOn(&b.addInstallFileWithDir(wasm_bridge, .prefix, "repl/wasm-host.o").step);
-    const wasm_lib = requiredEnv(b, "WASMTIME_LIB");
-    const wasm_api = wasmtimeApi(b);
     const host = b.addObject(.{
         .name = "birdcage-host",
         .root_module = b.createModule(.{
@@ -34,12 +88,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     host.bundle_compiler_rt = true;
-
-    const name = "birdcage-server";
-    const server = linkWithHost(b, pkg_config, wasm_lib, host, b.path("build/libserver.a"), name);
-    const install = b.addInstallFileWithDir(server, .prefix, name);
-    b.getInstallStep().dependOn(&install.step);
-    addWasmTests(b, wasm_api, wasm_lib);
+    return host;
 }
 
 fn linkWithHost(b: *std.Build, pkg_config: []const u8, wasm_lib: []const u8, host: *std.Build.Step.Compile, app: std.Build.LazyPath, name: []const u8) std.Build.LazyPath {
@@ -63,7 +112,32 @@ fn wasmtimeApi(b: *std.Build) *std.Build.Module {
     return api.createModule();
 }
 
-fn addWasmTests(b: *std.Build, api: *std.Build.Module, libs: []const u8) void {
+fn addTests(b: *std.Build, install: *std.Build.Step, wasm_tests: *std.Build.Step, roc: Roc) void {
+    const step = b.step("test", "Run the Birdcage test suite");
+    step.dependOn(wasm_tests);
+
+    for ([_][]const u8{
+        "config/main.roc",
+        "scripts/sqlc_gen_roc.roc",
+        "src/core/main.roc",
+        "src/webserver/main.roc",
+        "src/repl-protocol/ToolRequest.roc",
+    }) |root| {
+        const run = roc.command("test");
+        run.setName(b.fmt("roc test {s}", .{root}));
+        run.addFileArg(b.path(root));
+        run.step.dependOn(install);
+        step.dependOn(&run.step);
+    }
+
+    const scheduler = b.addSystemCommand(&.{ "timeout", "60", b.graph.zig_exe, "test", "-lc" });
+    scheduler.setName("test scheduler");
+    scheduler.setCwd(b.path("."));
+    scheduler.addFileArg(b.path("platform/webserver/scheduler_test.zig"));
+    step.dependOn(&scheduler.step);
+}
+
+fn addWasmTests(b: *std.Build, api: *std.Build.Module, libs: []const u8) *std.Build.Step {
     const step = b.step("test-wasm", "Test the Wasm runtime");
     const tests = b.createModule(.{
         .root_source_file = b.path("platform/webserver/wasm_runtime.zig"),
@@ -75,27 +149,112 @@ fn addWasmTests(b: *std.Build, api: *std.Build.Module, libs: []const u8) void {
     tests.addRPath(.{ .cwd_relative = libs });
     tests.linkSystemLibrary("wasmtime", .{ .use_pkg_config = .no });
     step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = tests })).step);
+    return step;
 }
 
-fn rocBindings(b: *std.Build, platform: std.Build.LazyPath, inputs: []const std.Build.LazyPath) std.Build.LazyPath {
-    const roc = ".tools/roc/roc";
-    const glue = b.addSystemCommand(&.{ roc, "glue" });
-    glue.addFileInput(b.path(roc));
-    glue.addFileArg(b.path(".tools/roc/ZigGlue.roc"));
-    const bindings = glue.addOutputDirectoryArg("glue").path(b, "roc_platform_abi.zig");
-    glue.addFileArg(platform);
-    for (inputs) |input| glue.addFileInput(input);
-    return bindings;
+fn rocServerArchive(roc: Roc, config: *std.Build.Step) std.Build.LazyPath {
+    const b = roc.b;
+    const migrations = roc.command("run");
+    migrations.addFileArg(b.path("scripts/migration.roc"));
+    migrations.addArg("generate");
+
+    const queries = generateQueries(roc, config, &migrations.step);
+    const snapshot = b.addWriteFiles();
+    snapshot.step.dependOn(queries);
+    for ([_][]const u8{ "src", "platform", "migrations" }) |dir| {
+        _ = snapshot.addCopyDirectory(b.path(dir), dir, .{ .include_extensions = &.{ ".roc", ".sql" } });
+    }
+
+    const compile = roc.command("build");
+    compile.addArgs(&.{ "--opt=dev", "--target=x64glibc" });
+    const archive = compile.addPrefixedOutputFileArg("--output=", "libserver.a");
+    compile.addFileArg(snapshot.getDirectory().path(b, "src/webserver/main.roc"));
+    return archive;
 }
 
-fn wasmBridge(b: *std.Build) std.Build.LazyPath {
+fn generateQueries(roc: Roc, config: *std.Build.Step, migrations: *std.Build.Step) *std.Build.Step {
+    const b = roc.b;
+    const compile = roc.command("build");
+    compile.addFileInput(b.path(".tools/roc/pins"));
+    const plugin = compile.addPrefixedOutputFileArg("--output=", "sqlc-gen-roc");
+    compile.addFileArg(b.path("scripts/sqlc_gen_roc.roc"));
+
+    // sqlc.yaml uses a fixed plugin path, independent of Zig's install prefix.
+    const stage = b.addSystemCommand(&.{ "install", "-DC", "-m755" });
+    stage.setCwd(b.path("."));
+    stage.addFileArg(plugin);
+    stage.addArg("build/sqlc-gen-roc");
+
+    const inputs = b.addWriteFiles();
+    inputs.step.dependOn(config);
+    _ = inputs.addCopyFile(b.path("sqlc.yaml"), "sqlc.yaml");
+    for ([_][]const u8{ "src/core/sql", "migrations" }) |dir| {
+        _ = inputs.addCopyDirectory(b.path(dir), dir, .{});
+    }
+
+    const generate =
+        \\work=$(mktemp -d)
+        \\trap 'rm -rf -- "$work"' EXIT
+        \\cp -R . "$work"
+        \\mkdir -p "$work/build" "$work/.tools/roc"
+        \\ln -s "$2" "$work/build/sqlc-gen-roc"
+        \\ln -s "$3" "$work/.tools/roc/roc"
+        \\(cd "$work" && "$1" generate)
+        \\cp "$work/build/Queries.roc" "$4"
+    ;
+    const sqlc = b.addSystemCommand(&.{ "sh", "-ec", generate, "sqlc" });
+    sqlc.setName("generate SQL queries");
+    sqlc.setCwd(inputs.getDirectory());
+    sqlc.step.dependOn(migrations);
+    sqlc.step.dependOn(&stage.step);
+    sqlc.addFileArg2(b.path(".tools/sqlc"), .{ .make_absolute = true });
+    sqlc.addFileArg2(plugin, .{ .make_absolute = true });
+    sqlc.addFileArg2(b.path(".tools/roc/roc"), .{ .make_absolute = true });
+    const queries = sqlc.addOutputFileArg("Queries.roc");
+
+    const copy = b.addSystemCommand(&.{ "install", "-C", "-m644" });
+    copy.setCwd(b.path("."));
+    copy.addFileArg(queries);
+    copy.addArg("src/core/Queries.roc");
+    return &copy.step;
+}
+
+const Roc = struct {
+    b: *std.Build,
+    setup: *std.Build.Step,
+
+    fn init(b: *std.Build) Roc {
+        const setup = b.addSystemCommand(&.{ "bash", "scripts/setup.sh" });
+        setup.setCwd(b.path("."));
+        setup.setName("set up Roc and sqlc");
+        return .{ .b = b, .setup = &setup.step };
+    }
+
+    fn command(self: Roc, verb: []const u8) *std.Build.Step.Run {
+        const roc = ".tools/roc/roc";
+        const run = self.b.addSystemCommand(&.{ roc, verb });
+        run.setCwd(self.b.path("."));
+        run.addFileInput(self.b.path(roc));
+        run.step.dependOn(self.setup);
+        return run;
+    }
+
+    fn bindings(self: Roc, platform_dir: []const u8) std.Build.LazyPath {
+        const b = self.b;
+        const sources = b.addWriteFiles().addCopyDirectory(b.path(platform_dir), "platform", .{
+            .include_extensions = &.{ ".roc", ".sql" },
+        });
+        const glue = self.command("glue");
+        glue.addFileArg(b.path(".tools/roc/ZigGlue.roc"));
+        const generated = glue.addOutputDirectoryArg("glue").path(b, "roc_platform_abi.zig");
+        glue.addFileArg(sources.path(b, "main.roc"));
+        return generated;
+    }
+};
+
+fn wasmBridge(b: *std.Build, roc: Roc) std.Build.LazyPath {
     // Both platforms have the same entrypoint and wire ABI; one bridge serves both.
-    const platform = b.path("platform/repl/worker/main.roc");
-    const inputs = [_]std.Build.LazyPath{
-        platform,
-        b.path("platform/repl/worker/Tools.roc"),
-    };
-    const bindings = rocBindings(b, platform, &inputs);
+    const bindings = roc.bindings("platform/repl/worker");
 
     const bridge = b.addObject(.{
         .name = "repl-wasm-bridge",

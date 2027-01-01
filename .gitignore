@@ -1,5 +1,6 @@
 # Build output and downloaded tools
 /build/
+/lib/roc-config/targets/
 /target/
 /.tools/
 /.roc_cache/
