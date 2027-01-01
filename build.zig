@@ -15,14 +15,16 @@ pub fn build(b: *std.Build) void {
     const wasm_api = wasmtimeApi(b);
     const install = b.getInstallStep();
 
-    const archive = rocServerArchive(roc);
+    const archive = rocServerArchive(roc, config);
     const host = nativeHost(b, pkg_config, wasm_api, roc);
     const name = "birdcage-server";
     const server = linkWithHost(b, pkg_config, wasm_lib, host, archive, name);
     install.dependOn(&b.addInstallFileWithDir(server, .prefix, name).step);
 
     const bridge = wasmBridge(b, roc);
-    install.dependOn(&b.addInstallFileWithDir(bridge, .prefix, "repl/wasm-host.o").step);
+    const bridge_install = b.addInstallFileWithDir(bridge, .prefix, "repl/wasm-host.o");
+    bridge_install.step.dependOn(config);
+    install.dependOn(&bridge_install.step);
 
     const wasm_tests = addWasmTests(b, wasm_api, wasm_lib);
     addTests(b, install, wasm_tests, roc);
@@ -147,13 +149,13 @@ fn addWasmTests(b: *std.Build, api: *std.Build.Module, libs: []const u8) *std.Bu
     return step;
 }
 
-fn rocServerArchive(roc: Roc) std.Build.LazyPath {
+fn rocServerArchive(roc: Roc, config: *std.Build.Step) std.Build.LazyPath {
     const b = roc.b;
     const migrations = roc.command("run");
     migrations.addFileArg(b.path("scripts/migration.roc"));
     migrations.addArg("generate");
 
-    const queries = generateQueries(roc, &migrations.step);
+    const queries = generateQueries(roc, config, &migrations.step);
     const snapshot = b.addWriteFiles();
     snapshot.step.dependOn(queries);
     for ([_][]const u8{ "src", "platform", "migrations" }) |dir| {
@@ -167,7 +169,7 @@ fn rocServerArchive(roc: Roc) std.Build.LazyPath {
     return archive;
 }
 
-fn generateQueries(roc: Roc, migrations: *std.Build.Step) *std.Build.Step {
+fn generateQueries(roc: Roc, config: *std.Build.Step, migrations: *std.Build.Step) *std.Build.Step {
     const b = roc.b;
     const compile = roc.command("build");
     compile.addFileInput(b.path(".tools/roc/pins"));
@@ -182,6 +184,7 @@ fn generateQueries(roc: Roc, migrations: *std.Build.Step) *std.Build.Step {
 
     const sqlc = b.addSystemCommand(&.{ ".tools/sqlc", "generate" });
     sqlc.setCwd(b.path("."));
+    sqlc.step.dependOn(config);
     sqlc.step.dependOn(migrations);
     sqlc.step.dependOn(&stage.step);
 
