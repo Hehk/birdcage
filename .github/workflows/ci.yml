@@ -19,12 +19,12 @@ jobs:
         with:
           persist-credentials: false
       - uses: "cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877"
-      - run: "mkdir -p ~/.cache build"
+      - run: "mkdir -p ~/.cache"
       - uses: "nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569"
         with:
           primary-key: "nix-default-${{ hashFiles('flake.nix', 'flake.lock', 'scripts/*.patch') }}"
-          paths: "~/.cache/zig\nbuild/zig-cache"
-      - run: "nix develop .#default -c env ZIG_DEBUG_CMD=1 just test"
+          paths: "~/.cache/zig\n.zig-cache"
+      - run: "nix develop .#default -c env ZIG_DEBUG_CMD=1 zig build test"
   lint:
     runs-on: "ubuntu-24.04"
     timeout-minutes: 30
@@ -33,7 +33,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: "cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877"
-      - run: "mkdir -p ~/.cache build"
+      - run: "mkdir -p ~/.cache"
       - uses: "nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569"
         with:
           primary-key: "nix-tools-${{ hashFiles('flake.nix', 'flake.lock', 'scripts/*.patch') }}"
@@ -47,7 +47,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: "cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877"
-      - run: "mkdir -p ~/.cache build"
+      - run: "mkdir -p ~/.cache"
       - uses: "nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569"
         with:
           primary-key: "nix-tools-${{ hashFiles('flake.nix', 'flake.lock', 'scripts/*.patch') }}"
