@@ -27,7 +27,7 @@ main! = |args| match args.map(OsStr.display) {
 
 migrate! = |args| {
 	Cmd.call!("just", ["build"])?
-	Cmd.call!("build/birdcage-server", [OsStr.from_str("migrate")].concat(args))
+	Cmd.call!("zig-out/birdcage-server", [OsStr.from_str("migrate")].concat(args))
 }
 
 valid_name = |name| {

@@ -216,7 +216,7 @@ build! = |agent, source, dir, deadline| {
 		Worker => (worker_main, worker_tools)
 	}
 	roc = File.real_path!(".tools/roc/roc").map_err(io_error)?
-	bridge = File.real_path!("build/repl/wasm-host.o").map_err(io_error)?
+	bridge = File.real_path!("zig-out/repl/wasm-host.o").map_err(io_error)?
 	File.create_dir_all!("${dir}/platform").map_err(io_error)?
 	File.write!("${dir}/platform/main.roc", main.to_utf8()).map_err(io_error)?
 	File.write!("${dir}/platform/Tools.roc", tools.to_utf8()).map_err(io_error)?
