@@ -22,13 +22,6 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     const result = abi.roc_main();
     defer result.decref(&host);
     var failed = false;
-    for (result.files.items()) |*file| {
-        const path = file.path.asSlice();
-        output(path, file.content.asSlice(), check) catch |err| {
-            print("error: {s}: {t}\n", .{ path, err });
-            failed = true;
-        };
-    }
     for (result.issues.items()) |*issue| switch (issue.tag) {
         .Error => {
             print("error: {s}\n", .{issue.payload_error().asSlice()});
@@ -39,6 +32,15 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             if (deny_warnings) failed = true;
         },
     };
+    if (failed) return 1;
+
+    for (result.files.items()) |*file| {
+        const path = file.path.asSlice();
+        output(path, file.content.asSlice(), check) catch |err| {
+            print("error: {s}: {t}\n", .{ path, err });
+            failed = true;
+        };
+    }
     return @intFromBool(failed);
 }
 
@@ -70,21 +72,22 @@ fn output(path: []const u8, content: []const u8, check: bool) !void {
         error.FileNotFound => null,
         else => return err,
     };
-    if (stat != null and stat.?.kind != .file) return error.NotRegularFile;
-    if (check) {
+    if (stat) |existing| {
+        if (existing.kind != .file) return error.NotRegularFile;
         const file = try dir.openFile(io, name, .{ .follow_symlinks = false });
         defer file.close(io);
         const buffer = try allocator.alloc(u8, content.len + 1);
         defer allocator.free(buffer);
         const len = try file.readPositionalAll(io, buffer, 0);
-        if (!eql(u8, buffer[0..len], content)) return error.OutOfDate;
-    } else {
-        var pending = try dir.createFileAtomic(io, name, .{ .replace = true });
-        defer pending.deinit(io);
-        try pending.file.writeStreamingAll(io, content);
-        try pending.replace(io);
-        print("Generated {s}\n", .{path});
-    }
+        if (eql(u8, buffer[0..len], content)) return;
+    } else if (check) return error.FileNotFound;
+    if (check) return error.OutOfDate;
+
+    var pending = try dir.createFileAtomic(io, name, .{ .replace = true });
+    defer pending.deinit(io);
+    try pending.file.writeStreamingAll(io, content);
+    try pending.replace(io);
+    print("Generated {s}\n", .{path});
 }
 
 var env: abi.RocEnv = .{ .allocator = allocator, .roc_io = .default() };
